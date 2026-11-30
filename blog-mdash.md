@@ -2,7 +2,7 @@
 
 ### How m-dash runs leaderboards, rooms, and real-time multiplayer on one MongoDB change stream — and zero Redis
 
-*~8 min read*
+*~9 min read*
 
 ---
 
@@ -73,7 +73,7 @@ The transport layer is where "real-time" usually hides its asterisks. m-dash tri
 
 ## Identity it borrows, never stores
 
-m-dash holds no auth secret of its own. Every request carries the caller's own m-stash credentials, which m-dash forwards to m-stash for a live verdict, then scopes every row and channel to the *verified* `uid` and `appId` — never to anything the client typed. The whole rationale, including why that "missing" secret is a feature and what trade-off it buys, is its own essay: **[The Secret We Never Keep](blog-mstash-auth.md).**
+m-dash holds no auth secret of its own — no copied signing key, no service account, no `sk_`. Every request carries the caller's own m-stash credentials; m-dash forwards them to m-stash for a live verdict, caches that verdict briefly (bounded by the token's own expiry), and scopes every row and channel to the *verified* `uid` and `appId` — never to anything the client typed. The payoff is a blast radius that stops at m-dash's own database: compromise the process and there's still no identity to forge and no secret to leak, because none was ever stored. That trade — borrowing trust per request instead of holding it — has its own companion essay, *The Secret We Never Keep*, linked at the end.
 
 ## The taxes we chose to pay
 
@@ -81,7 +81,9 @@ Every design has a bill, and the honest ones read it aloud.
 
 **Rank is a count, and counts scale linearly.** A player's exact rank comes from counting the entries ahead of them — index-only and fast into the tens of thousands per period, but `O(rank)` past roughly 100k active entries on a single board period. For most games that ceiling never arrives; for the ones that do, the fix is bucketed or approximate ranking, and the time to add it is when the numbers demand it, not before.
 
-**Live trust is coupled to MongoDB's change stream.** If the stream drops, fan-out pauses until it resumes — which is why a reset broadcasts a `resync` and `/readyz` turns red the instant the watcher isn't healthy. We'd rather make the dependency loud and observable than paper over it with a cache that drifts from reality.
+**The change stream is a live dependency with hard edges.** If the stream drops, fan-out pauses until it resumes — a reset broadcasts a `resync` and `/readyz` turns red the instant the watcher isn't healthy. The sharper edge is the oplog: under a heavy write spike, a reader that falls behind can have its resume token age out of the oplog retention window (`ChangeStreamHistoryLost`). m-dash cannot replay what the oplog has already discarded, so instead of silently skipping events it resets the stream from the present, increments `stream_resets`, and tells every subscriber to `resync` — turning an invisible data-loss gap into a visible, recoverable signal. The operational answers are the classic ones: size the oplog for peak write volume, and watch the reset counter as your early-warning gauge rather than waiting for a page.
+
+**Pre-images aren't free.** Kick eviction needs a room's *before* state, which means `changeStreamPreAndPostImages` on the `rooms` collection — and that adds write amplification and storage overhead, because MongoDB now records a pre-image for every mutation it tracks. We pay it deliberately and narrowly: pre-images are enabled on `rooms` **only**, never on the high-churn `scores` or `messages` collections, and the room TTL that reaps closed rooms keeps the pre-image footprint proportional to *live* rooms rather than to all history.
 
 **Cross-node broadcasts cost a write.** Ephemeral in-room relays (cursors, typing, emotes) fan out across instances by riding a 5-second TTL collection through the same change stream — correct across nodes without sticky sessions, at the cost of one tiny insert per broadcast, which is exactly why they're rate-limited. We chose correctness-by-default over a free-but-single-node shortcut.
 
@@ -91,7 +93,7 @@ A real-time backend is only as good as the night it misbehaves, so m-dash is bui
 
 It's split into a library and a thin binary, which is why the full server — router, state, change stream — can be stood up inside a test. The suite pairs fast unit tests for the pure logic (ISO-week math, channel authorization, rate limiting, replay buffers) with integration tests that boot the whole app plus a mock m-stash against a live replica set and exercise the scary paths: concurrent matchmaking, CAS conflicts, tenant isolation, kick eviction over real change streams, and SSE replay over real HTTP. CI runs `cargo fmt --check`, `clippy -D warnings`, that whole suite against a MongoDB service, and a Docker build — on every push.
 
-Operationally it ships what you'd want at 3 a.m.: `/healthz` and `/readyz` that actually check Mongo, the change stream, and m-stash reachability; Prometheus metrics for active connections, verify-cache hit rate, change-stream lag, and rate-limiting; graceful shutdown; a non-root multi-stage container; and a Compose stack that stands up a MongoDB replica set and the service together. The browser SDK (`mdash.js`, with full TypeScript types) handles auto-reconnect, re-subscription, and the SSE fallback, so the client never hand-rolls the protocol.
+Operationally it ships what you'd want at 3 a.m.: `/healthz` and `/readyz` that actually check Mongo, the change stream, and m-stash reachability; Prometheus metrics for active connections, verify-cache hit rate, change-stream throughput and reset count, and rate-limiting; graceful shutdown; a non-root multi-stage container; and a Compose stack that stands up a MongoDB replica set and the service together. The browser SDK (`mdash.js`, with full TypeScript types) handles auto-reconnect, re-subscription, and the SSE fallback, so the client never hand-rolls the protocol.
 
 ## What m-dash is
 
@@ -115,7 +117,7 @@ One write. One stream. Many clients. No Redis.
 
 ### Further reading
 
-- **[The Secret We Never Keep](blog-mstash-auth.md)** — m-dash's secret-less authentication bridge and why the "missing" credential is a security feature.
+- **Companion essay — *The Secret We Never Keep*** — m-dash's secret-less authentication bridge and why the "missing" credential is a security feature. (Published alongside this post.)
 - **MongoDB Change Streams** — the single primitive the whole fan-out is built on: <https://www.mongodb.com/docs/manual/changeStreams/>
 - **Change stream pre- and post-images** — how kick eviction sees a room's *before* state: <https://www.mongodb.com/docs/manual/changeStreams/#change-streams-with-document-pre--and-post-images>
 - **WHATWG Server-Sent Events (`Last-Event-ID`)** — the reconnect-and-replay contract m-dash implements: <https://html.spec.whatwg.org/multipage/server-sent-events.html>
