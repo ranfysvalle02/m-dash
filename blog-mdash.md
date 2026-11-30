@@ -2,7 +2,7 @@
 
 ### How m-dash runs leaderboards, rooms, and real-time multiplayer on one MongoDB change stream — and zero Redis
 
-*~9 min read*
+*~11 min read*
 
 ---
 
@@ -102,6 +102,26 @@ Strip it down and m-dash is a single idea executed without flinching: **the live
 One stream to move the events. Atomic documents to settle the races. A borrowed identity so there's no secret to leak. And a short, honest list of the taxes we chose to pay. That's the whole backend — the second one your game was always going to need, built so the interesting failures happen in tests instead of in production.
 
 ---
+
+### Appendix: room for improvement — the road to a vibecoding platform
+
+m-dash today is a sharp, honest backend for leaderboards, rooms, chat, presence, and real-time fan-out. But the real ambition is bigger: **turn m-dash into the platform where anyone can vibecode a multiplayer game into existence** — describe the game they want, and get a running, authenticated, real-time backend without touching infrastructure. Here's the gap between what we shipped and that future, laid out as honestly as the taxes above.
+
+**Authoritative game logic (sandboxed room hooks).** Today rooms are a shared state blob with optimistic CAS — the clients are trusted to play fair. The next leap is *server-authoritative* rooms: small, sandboxed WASM hooks (via `wasmtime`) that run a developer's turn resolver or tick function with zero database access, so a chess server can reject an illegal move and a card game can keep hands secret. This is the single biggest unlock for "vibecode a real game," because it moves rules enforcement off the client without making the developer stand up a server.
+
+**Matchmaking that's more than FIFO.** Quick-match pairs the oldest open room today. A platform needs skill-based buckets, party/group matching, region and latency hints, and configurable fill rules — all expressible as data, so a creator picks a matchmaking *policy* instead of writing one.
+
+**Durable-to-live bridges.** m-dash owns the live layer and m-stash owns durable ownership; the magic is in the seam. First-class primitives for "persist this leaderboard season into m-stash shared records," "hydrate a room from a saved match," and "award this ranked result to a player's permanent profile" would let creators move state across the boundary declaratively instead of by hand.
+
+**A richer, typed schema layer.** Boards, rooms, and channels are conventions today. A platform wants declarable game schemas — "a `duel` room has these state fields, these events, these limits" — so the SDK can generate typed clients, the server can validate state transitions, and the vibecoding model has a contract to target.
+
+**The vibecoding front door itself.** The endgame is a prompt-to-backend loop: a creator describes "a 2-player speed-chess ladder with global chat and weekly resets," and m-dash provisions the boards, room modes, channels, and limits, hands back a ready `mdash.js` snippet and a live preview, and lets them iterate in natural language. m-stash already has a "vibe lab" shape to borrow from; m-dash's job is to expose its primitives as composable, model-friendly building blocks.
+
+**Scale and cost primitives for the long tail.** To host thousands of tiny creator games cheaply: approximate/bucketed leaderboard ranking past the `O(rank)` ceiling, per-app quotas and fair-use limits, local JWT verification via an m-stash JWKS endpoint to shed the per-request round-trip, and sharded or room-pinned fan-out so a single viral game can't crowd the shared change stream.
+
+**Observability creators can actually read.** Per-game dashboards — concurrent players, match rates, chat volume, p99 state-write latency — surfaced in plain language, because a vibecoder shouldn't need a Prometheus query to know their game is healthy.
+
+None of this changes the spine: one change stream, atomic documents, borrowed identity, taxes named out loud. These are extensions of the same discipline, not a rewrite. **The goal is to keep the dangerous parts boring and the creative parts limitless** — so the only thing a game maker has to think about is the game.
 
 ### Appendix: the life of one event
 
