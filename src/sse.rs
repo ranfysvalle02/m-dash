@@ -2,6 +2,7 @@ use std::{collections::HashSet, sync::atomic::Ordering, time::Duration};
 
 use axum::{
     extract::{Query, State},
+    http::HeaderMap,
     response::sse::{Event as SseEvent, KeepAlive, Sse},
     Json,
 };
@@ -14,7 +15,7 @@ use crate::{
     chat::authorize_channel,
     config::{AppState, MAX_SUBS_PER_CONN},
     error::ApiError,
-    hub::ConnId,
+    hub::{ConnId, ReplayOutcome},
 };
 
 #[derive(Clone, Debug)]
@@ -73,6 +74,7 @@ pub struct LiveQuery {
 
 pub async fn get_live_sse(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<LiveQuery>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, std::convert::Infallible>>>, ApiError>
 {
@@ -96,6 +98,13 @@ pub async fn get_live_sse(
         return Err(ApiError::unauthorized("SSE ticket does not match ?app="));
     }
 
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
     let conn_id: ConnId = rand::random();
     if !state
         .hub
@@ -113,6 +122,23 @@ pub async fn get_live_sse(
         subs.insert(ch.clone());
     }
 
+    let mut replayed: Vec<(String, String)> = Vec::new();
+    let mut replay_gap = false;
+    if let Some(ref last_id) = last_event_id {
+        let mut matched_any = false;
+        for ch in &ticket.channels {
+            if let ReplayOutcome::Replayed(evs) =
+                state.hub.replay_since(&ticket.player.app_id, ch, last_id)
+            {
+                matched_any = true;
+                replayed.extend(evs);
+            }
+        }
+        if !matched_any {
+            replay_gap = true;
+        }
+    }
+
     state.metrics.active_sse.fetch_add(1, Ordering::Relaxed);
     let cleanup_state = state.clone();
     let player = ticket.player.clone();
@@ -121,14 +147,39 @@ pub async fn get_live_sse(
         let ready = json!({ "op": "ack", "ok": true, "channels": ticket.channels }).to_string();
         yield Ok(SseEvent::default().event("ready").data(ready));
 
+        let mut seen_ids = HashSet::new();
+        if replay_gap {
+            if let Some(ref last_id) = last_event_id {
+                let resync = json!({
+                    "op": "event",
+                    "channel": "system",
+                    "event": "resync",
+                    "data": { "reason": "last_event_id_expired", "lastEventId": last_id },
+                })
+                .to_string();
+                yield Ok(SseEvent::default().event("resync").data(resync));
+            }
+        } else {
+            for (eid, msg) in replayed {
+                seen_ids.insert(eid.clone());
+                let parsed: Value = serde_json::from_str(&msg).unwrap_or(Value::Null);
+                let ev_name = parsed["event"].as_str().unwrap_or("event");
+                yield Ok(SseEvent::default().event(ev_name).id(eid).data(msg));
+            }
+        }
+
         while let Some(msg) = rx.recv().await {
             let parsed: Value = serde_json::from_str(&msg).unwrap_or(Value::Null);
-            let ev_name = parsed["event"].as_str().unwrap_or("event");
-            let mut ev = SseEvent::default().event(ev_name).data(msg);
             if let Some(eid) = parsed["eventId"].as_str() {
-                ev = ev.id(eid);
+                if seen_ids.remove(eid) {
+                    continue;
+                }
+                let ev_name = parsed["event"].as_str().unwrap_or("event");
+                yield Ok(SseEvent::default().event(ev_name).id(eid).data(msg));
+            } else {
+                let ev_name = parsed["event"].as_str().unwrap_or("event");
+                yield Ok(SseEvent::default().event(ev_name).data(msg));
             }
-            yield Ok(ev);
         }
 
         cleanup_state.hub.unregister_conn(&player.app_id, &player.uid, conn_id, &subs);

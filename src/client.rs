@@ -188,12 +188,211 @@ export function createDash({ url, app, stash }) {
 }
 "#;
 
-const MDASH_DTS: &str = r#"export interface DashOptions {
+const MDASH_DTS: &str = r#"export interface StashAuthProvider {
+  token: string | null;
+}
+
+export interface DashOptions {
   url: string;
   app: string;
-  stash: { token: string | null };
+  stash: StashAuthProvider;
 }
-export function createDash(opts: DashOptions): any;
+
+export interface AuthAckData {
+  uid: string;
+  username: string;
+  displayName: string;
+}
+
+export type RoomVisibility = "public" | "private";
+export type RoomStatus = "open" | "playing" | "closed";
+export type RoomWritePolicy = "any" | "host";
+export type PresenceStatus = "online" | "away" | "in_game";
+
+export interface BoardEntry {
+  _id: string;
+  appId: string;
+  board: string;
+  period: string;
+  userId: string;
+  username: string;
+  displayName: string;
+  score: number;
+  rank?: number;
+  meta?: Record<string, unknown>;
+  updatedAt: string;
+}
+
+export interface SubmitScoreResult {
+  entry: BoardEntry;
+  rank: number;
+  improved: boolean;
+}
+
+export interface BoardTopOptions {
+  period?: string;
+  limit?: number;
+}
+
+export interface BoardQueryOptions {
+  period?: string;
+}
+
+export interface BoardAroundOptions {
+  period?: string;
+  radius?: number;
+}
+
+export interface BoardTopResult {
+  board: string;
+  period: string;
+  entries: BoardEntry[];
+}
+
+export interface BoardMeResult {
+  entry: BoardEntry | null;
+  rank: number | null;
+  totalEntries: number;
+}
+
+export interface BoardAroundResult {
+  board?: string;
+  period?: string;
+  entries: BoardEntry[];
+}
+
+export interface RoomMember {
+  userId: string;
+  username: string;
+  displayName: string;
+  joinedAt: string;
+}
+
+export interface RoomData<TState = Record<string, unknown>> {
+  _id?: string;
+  appId: string;
+  code: string;
+  mode: string;
+  visibility: RoomVisibility;
+  status: RoomStatus;
+  hostId: string;
+  maxPlayers: number;
+  memberCount: number;
+  members: RoomMember[];
+  writePolicy: RoomWritePolicy;
+  state: TState;
+  stateVersion: number;
+  lastUpdatedBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type RoomSummary<TState = Record<string, unknown>> = Omit<RoomData<TState>, "state">;
+
+export interface CreateRoomOptions<TState = Record<string, unknown>> {
+  mode?: string;
+  visibility?: RoomVisibility;
+  maxPlayers?: number;
+  writePolicy?: RoomWritePolicy;
+  state?: TState;
+}
+
+export interface QuickMatchOptions<TState = Record<string, unknown>> {
+  mode?: string;
+  maxPlayers?: number;
+  initialState?: TState;
+}
+
+export interface ChatMessage {
+  _id: string;
+  appId: string;
+  channel: string;
+  senderId: string;
+  senderName: string;
+  kind: "chat" | "system";
+  text: string;
+  createdAt: string;
+}
+
+export interface ChatHistoryResult {
+  channel: string;
+  messages: ChatMessage[];
+}
+
+export interface PresenceEntry {
+  _id?: string;
+  appId: string;
+  userId: string;
+  username: string;
+  status: PresenceStatus;
+  roomCode?: string;
+  meta?: Record<string, unknown>;
+  updatedAt: string;
+}
+
+export interface RtcSignalEvent<TPayload = unknown> {
+  _id?: string;
+  appId: string;
+  roomCode: string;
+  from: string;
+  to: string;
+  payload: TPayload;
+  createdAt: string;
+}
+
+export interface DashRoom<TState = Record<string, unknown>> extends RoomData<TState> {
+  on(event: "state", fn: (room: RoomData<TState>) => void): () => void;
+  on(event: "chat", fn: (message: ChatMessage) => void): () => void;
+  on<TPayload = unknown>(event: "signal", fn: (signal: RtcSignalEvent<TPayload>) => void): () => void;
+  on<T = unknown>(event: string, fn: (data: T) => void): () => void;
+  setState(
+    state: TState,
+    opts?: { ifVersion?: number }
+  ): Promise<{ state: TState; stateVersion: number }>;
+  chat(text: string): Promise<{ message: ChatMessage }>;
+  signal<TPayload = unknown>(to: string, payload: TPayload): Promise<Record<string, never>>;
+  leave(): Promise<RoomData<TState>>;
+}
+
+export interface DashClient {
+  connect(): Promise<AuthAckData>;
+  subscribe(channel: string): Promise<void>;
+  on<T = unknown>(eventOrChannelKey: string, fn: (data: T) => void): () => void;
+  boards: {
+    submit(
+      board: string,
+      score: number,
+      meta?: Record<string, unknown>
+    ): Promise<SubmitScoreResult>;
+    top(board: string, opts?: BoardTopOptions): Promise<BoardTopResult>;
+    me(board: string, opts?: BoardQueryOptions): Promise<BoardMeResult>;
+    around(board: string, opts?: BoardAroundOptions): Promise<BoardAroundResult>;
+  };
+  rooms: {
+    create<TState = Record<string, unknown>>(
+      opts?: CreateRoomOptions<TState>
+    ): Promise<DashRoom<TState>>;
+    join<TState = Record<string, unknown>>(code: string): Promise<DashRoom<TState>>;
+    quickMatch<TState = Record<string, unknown>>(
+      opts?: QuickMatchOptions<TState>
+    ): Promise<DashRoom<TState>>;
+    list(mode?: string): Promise<{ rooms: RoomSummary[] }>;
+  };
+  chat: {
+    history(channel: string, limit?: number): Promise<ChatHistoryResult>;
+    send(channel: string, text: string): Promise<{ message: ChatMessage }>;
+  };
+  presence: {
+    set(
+      status: PresenceStatus,
+      roomCode?: string,
+      meta?: Record<string, unknown>
+    ): Promise<PresenceEntry>;
+    get(users: string[]): Promise<{ presence: PresenceEntry[] }>;
+  };
+}
+
+export function createDash(opts: DashOptions): DashClient;
 "#;
 
 pub async fn get_mdash_js() -> impl IntoResponse {

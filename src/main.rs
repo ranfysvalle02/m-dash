@@ -25,7 +25,7 @@ use std::{
 
 use axum::{
     extract::State,
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode},
     routing::{get, post, put},
     Json, Router,
 };
@@ -34,8 +34,14 @@ use moka::future::Cache;
 use mongodb::Client;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
-use tower_http::cors::{Any, CorsLayer};
-use tracing::{info, warn};
+use tower_http::{
+    cors::{Any, CorsLayer},
+    limit::RequestBodyLimitLayer,
+    trace::TraceLayer,
+};
+use tracing::{info, info_span, warn};
+
+const MAX_HTTP_BODY_BYTES: usize = 128 * 1024;
 
 use crate::{
     config::{AppState, Config},
@@ -219,6 +225,16 @@ async fn main() {
         .route("/v1/live/ticket", post(sse::post_live_ticket))
         .route("/v1/live", get(sse::get_live_sse))
         .route("/v1/ws", get(ws::get_ws))
+        .layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES))
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|req: &Request<_>| {
+                info_span!(
+                    "http_request",
+                    method = %req.method(),
+                    path = %req.uri().path()
+                )
+            }),
+        )
         .layer(build_cors(&cfg.allowed_origins))
         .with_state(state);
 

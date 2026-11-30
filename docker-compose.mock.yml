@@ -1,0 +1,29 @@
+# Standalone override for local testing without a running m-stash server:
+#   docker compose -f docker-compose.yml -f docker-compose.mock.yml up --build
+services:
+  mock-mstash:
+    image: python:3.12-alpine
+    restart: unless-stopped
+    command: ["python3", "/app/mock-mstash.py"]
+    volumes:
+      - ./dev/mock-mstash.py:/app/mock-mstash.py:ro
+    ports:
+      - "${MOCK_MSTASH_PORT:-4000}:4000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/healthz')",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  m-dash:
+    environment:
+      MSTASH_API_URL: http://mock-mstash:4000
+    depends_on:
+      mock-mstash:
+        condition: service_healthy

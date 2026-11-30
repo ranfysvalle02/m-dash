@@ -431,21 +431,24 @@ m-dash/
 ├── .gitignore
 ├── Dockerfile
 ├── docker-compose.yml
+├── docker-compose.mock.yml
 ├── README.md
+├── dev/
+│   └── mock-mstash.py   # Lightweight mock auth server for standalone Compose testing
 └── src/
     ├── main.rs          # Boot, config, MongoDB indexes, Change Stream task, Axum server + graceful shutdown
     ├── config.rs        # Env parsing & validation
     ├── error.rs         # Unified HTTP + WS error codes mapped cleanly to JSON
     ├── auth.rs          # m-stash /v1/auth/verify & /v1/me/namespace client + TTL cache + Axum extractors
     ├── db.rs            # Mongo client setup, index creation, pre-image config, wire sanitization
-    ├── hub.rs           # In-memory channel subscriptions & backpressure-safe fan-out
+    ├── hub.rs           # In-memory channel subscriptions, SSE replay buffer, & backpressure-safe fan-out
     ├── stream.rs        # Single MongoDB Change Stream watcher + resume token + Hub dispatch
     ├── boards.rs        # Leaderboard config, atomic score upsert, top/me/around/public queries
     ├── rooms.rs         # Create, join, quick-match, leave, kick, CAS state, host migration
     ├── chat.rs          # Channel auth, message persistence, cursor pagination
     ├── presence.rs      # Presence heartbeat leases & batch query
     ├── ws.rs            # WebSocket upgrade, auth timeout, frame dispatcher, keepalive
-    ├── sse.rs           # /v1/live/ticket & /v1/live SSE endpoint
+    ├── sse.rs           # /v1/live/ticket & /v1/live SSE endpoint with Last-Event-ID replay
     ├── limits.rs        # Bounded token-bucket rate limiter
     ├── metrics.rs       # Prometheus counters/gauges
     └── client.rs        # Static served client assets: /mdash.js and /mdash.d.ts
@@ -476,10 +479,17 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 ### Docker & Local Quickstart
 
+With an existing `m-stash` server running (default `MSTASH_API_URL=http://host.docker.internal:4000`):
+
 ```bash
 cp .env.example .env
-# Ensure m-stash is running (default MSTASH_API_URL=http://host.docker.internal:4000)
 docker compose up --build
+```
+
+For standalone local testing without `m-stash` running, use the bundled mock auth override (accepts `X-M-Stash-App: pk_...` and tokens like `user:ada` or `admin:ops`):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.mock.yml up --build
 ```
 
 For local Cargo development & tests:
