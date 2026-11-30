@@ -35,6 +35,10 @@ Or via Docker Compose:
 docker compose up --build
 ```
 
+### 3. Production
+
+[`DEPLOY.md`](./DEPLOY.md) is the runbook for a public deployment (m-dash.dev runs on Render with MongoDB Atlas). It covers environment variables, wildcard DNS and TLS for per-game origins, Atlas roles, verification, and troubleshooting.
+
 ---
 
 ## Starter Games
