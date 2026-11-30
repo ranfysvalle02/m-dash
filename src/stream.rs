@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
@@ -28,7 +28,9 @@ const RECENT_EVENTS: usize = 8192;
 const MAX_AWAIT: Duration = Duration::from_millis(100);
 /// Narrowing the filter is never urgent; do it at most this often.
 const COMPACT_EVERY: Duration = Duration::from_secs(60);
-/// Replayed duplicates arrive within one rebuild window; anything older is stale.
+/// How long replayed ids stay suppressed after the last rebuild. Entries are not
+/// consumed on match: a second rebuild can rewind past an event the first replay
+/// already skipped, and it must be skipped again.
 const DEDUPE_WINDOW: Duration = Duration::from_secs(30);
 
 /// Runs this node's change-stream feeds (see [`Feed`]) until shutdown.
@@ -60,10 +62,7 @@ async fn watch_feed(state: AppState, feed: Feed) {
     let mut shutdown_rx = state.shutdown_tx.subscribe();
     let mut start: Option<StreamCursor> = None;
     let mut active: Option<StreamFilter> = None;
-    let mut recent: VecDeque<(u64, String)> = VecDeque::with_capacity(RECENT_EVENTS);
-    let mut skip: HashSet<String> = HashSet::new();
-    let mut skip_until = Instant::now();
-    let mut seq: u64 = 0;
+    let mut dedupe = ReplayDedupe::default();
     let mut backoff = Duration::from_millis(250);
     let mut failed_opens = 0u32;
     let mut last_compact = Instant::now();
@@ -123,7 +122,7 @@ async fn watch_feed(state: AppState, feed: Feed) {
                 );
                 // A resume point that keeps failing has likely aged out of the oplog.
                 if failed_opens >= 3 && start.is_some() {
-                    reset_stream(&state, &mut start, &mut active, &mut skip, "stream_reset");
+                    reset_stream(&state, &mut start, &mut active, &mut dedupe, "stream_reset");
                 }
                 tokio::select! {
                     _ = tokio::time::sleep(backoff) => {}
@@ -147,16 +146,7 @@ async fn watch_feed(state: AppState, feed: Feed) {
                 let wanted = desired();
                 if !current.covers(&wanted) {
                     let resume = match pending {
-                        Some(p) if recent.front().is_none_or(|(s, _)| *s <= p.seq + 1) => {
-                            skip.extend(
-                                recent
-                                    .iter()
-                                    .filter(|(s, _)| *s > p.seq)
-                                    .map(|(_, id)| id.clone()),
-                            );
-                            skip_until = Instant::now() + DEDUPE_WINDOW;
-                            p
-                        }
+                        Some(p) if dedupe.rewind(p.seq, Instant::now()) => p,
                         // The dedupe window overflowed: resume here and let clients refetch.
                         _ => {
                             hub.broadcast_control(
@@ -166,6 +156,7 @@ async fn watch_feed(state: AppState, feed: Feed) {
                             tracker.cursor()
                         }
                     };
+                    tracker.rebase(resume.clone());
                     start = Some(resume);
                     active = Some(current.union(&wanted, max_keys));
                     continue 'open;
@@ -173,7 +164,7 @@ async fn watch_feed(state: AppState, feed: Feed) {
             }
 
             if interest_mode
-                && skip.is_empty()
+                && dedupe.is_settled()
                 && !tracker.is_dirty()
                 && last_compact.elapsed() >= COMPACT_EVERY
             {
@@ -185,9 +176,7 @@ async fn watch_feed(state: AppState, feed: Feed) {
                     continue 'open;
                 }
             }
-            if !skip.is_empty() && Instant::now() >= skip_until {
-                skip.clear();
-            }
+            dedupe.expire(Instant::now());
 
             match stream.next_if_any().await {
                 Ok(Some(ev)) => {
@@ -196,21 +185,20 @@ async fn watch_feed(state: AppState, feed: Feed) {
                     let anchor = (pos.as_ref() == Some(&ev.id))
                         .then(|| anchor_of(&ev))
                         .flatten();
-                    if skip.remove(&id) {
+                    if dedupe.admit(&id) {
+                        state.metrics.stream_events.fetch_add(1, Ordering::Relaxed);
+                        dispatch_change_event(&hub, &state.wasm, ev, Some(&id));
+                    } else {
                         state
                             .metrics
                             .stream_replay_skips
                             .fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        seq += 1;
-                        if recent.len() == RECENT_EVENTS {
-                            recent.pop_front();
-                        }
-                        recent.push_back((seq, id.clone()));
-                        state.metrics.stream_events.fetch_add(1, Ordering::Relaxed);
-                        dispatch_change_event(&hub, &state.wasm, ev, Some(&id));
                     }
-                    tracker.set_cursor(StreamCursor { pos, anchor, seq });
+                    tracker.set_cursor(StreamCursor {
+                        pos,
+                        anchor,
+                        seq: dedupe.seq(),
+                    });
                 }
                 Ok(None) => {
                     // An empty batch carries a post-batch token: a position with no event to anchor.
@@ -218,7 +206,7 @@ async fn watch_feed(state: AppState, feed: Feed) {
                         tracker.set_cursor(StreamCursor {
                             pos: Some(pos),
                             anchor: None,
-                            seq,
+                            seq: dedupe.seq(),
                         });
                     }
                     if !stream.is_alive() {
@@ -230,11 +218,80 @@ async fn watch_feed(state: AppState, feed: Feed) {
                 Err(e) => {
                     healthy.store(false, Ordering::SeqCst);
                     warn!(feed = feed.name(), "Change stream error, resetting: {e}");
-                    reset_stream(&state, &mut start, &mut active, &mut skip, "stream_reset");
+                    reset_stream(&state, &mut start, &mut active, &mut dedupe, "stream_reset");
                     continue 'open;
                 }
             }
         }
+    }
+}
+
+/// Remembers what this feed already dispatched, so a rebuild that rewinds the
+/// stream delivers every event exactly once.
+///
+/// `seq` numbers dispatched events; a [`StreamCursor`] snapshot records it, so
+/// every dispatched event past a snapshot's position has a larger `seq`.
+#[derive(Default)]
+struct ReplayDedupe {
+    recent: VecDeque<(u64, String)>,
+    /// Ids to suppress, with their `seq`. Entries are not consumed on match: a
+    /// second rebuild can rewind past an event the first replay already skipped.
+    skip: HashMap<String, u64>,
+    skip_until: Option<Instant>,
+    seq: u64,
+}
+
+impl ReplayDedupe {
+    fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// True if the event is new (and is now recorded); false for a replayed duplicate.
+    fn admit(&mut self, id: &str) -> bool {
+        if self.skip.contains_key(id) {
+            return false;
+        }
+        self.seq += 1;
+        if self.recent.len() == RECENT_EVENTS {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((self.seq, id.to_owned()));
+        true
+    }
+
+    /// Prepares a replay from a snapshot taken at `from`. False when the ring
+    /// has already forgotten events past it, so duplicates can't be ruled out.
+    fn rewind(&mut self, from: u64, now: Instant) -> bool {
+        let oldest = match self.recent.front() {
+            Some((s, _)) if *s > from + 1 => return false,
+            Some((s, _)) => *s,
+            None => 0,
+        };
+        // Ids older than the ring can no longer be replayed by a valid rebuild.
+        self.skip.retain(|_, s| *s >= oldest);
+        self.skip.extend(
+            self.recent
+                .iter()
+                .filter(|(s, _)| *s > from)
+                .map(|(s, id)| (id.clone(), *s)),
+        );
+        self.skip_until = Some(now + DEDUPE_WINDOW);
+        true
+    }
+
+    fn expire(&mut self, now: Instant) {
+        if self.skip_until.is_some_and(|until| now >= until) {
+            self.settle();
+        }
+    }
+
+    fn settle(&mut self) {
+        self.skip.clear();
+        self.skip_until = None;
+    }
+
+    fn is_settled(&self) -> bool {
+        self.skip.is_empty()
     }
 }
 
@@ -247,13 +304,13 @@ fn reset_stream(
     state: &AppState,
     start: &mut Option<StreamCursor>,
     active: &mut Option<StreamFilter>,
-    skip: &mut HashSet<String>,
+    dedupe: &mut ReplayDedupe,
     reason: &str,
 ) {
     state.metrics.stream_resets.fetch_add(1, Ordering::Relaxed);
     *start = None;
     *active = None;
-    skip.clear();
+    dedupe.settle();
     state
         .hub
         .broadcast_control("resync", json!({ "reason": reason }));
@@ -474,5 +531,43 @@ pub fn dispatch_change_event(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stacked_rebuilds_skip_replayed_events_every_time() {
+        let now = Instant::now();
+        let mut d = ReplayDedupe::default();
+        for id in ["a", "b", "c", "d"] {
+            assert!(d.admit(id));
+        }
+        // Rebuild 1 rewinds to just after "a"; the replay skips b and c.
+        assert!(d.rewind(1, now));
+        assert!(!d.admit("b"));
+        assert!(!d.admit("c"));
+        // Rebuild 2 rewinds to a snapshot taken mid-replay, just after "b" (seq 4):
+        // c and d come around again and must still be suppressed.
+        assert!(d.rewind(d.seq(), now));
+        assert!(!d.admit("c"));
+        assert!(!d.admit("d"));
+        assert!(d.admit("e"));
+        assert_eq!(d.seq(), 5);
+
+        d.expire(now + DEDUPE_WINDOW);
+        assert!(d.is_settled());
+    }
+
+    #[test]
+    fn rewind_refuses_snapshots_older_than_the_ring() {
+        let mut d = ReplayDedupe::default();
+        for i in 0..RECENT_EVENTS + 2 {
+            d.admit(&i.to_string());
+        }
+        assert!(!d.rewind(0, Instant::now()));
+        assert!(d.rewind(2, Instant::now()));
     }
 }

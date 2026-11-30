@@ -454,11 +454,27 @@ pub struct InterestTracker {
 
 impl InterestTracker {
     pub fn note_added(&self) {
-        let snapshot = self.cursor();
+        // Lock order is always pending → cursor, so a snapshot can never be read
+        // before a `rebase` and recorded after it.
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        // Keep the earliest snapshot: it bounds every addition since the last rebuild.
-        pending.get_or_insert(snapshot);
+        if pending.is_none() {
+            // Keep the earliest snapshot: it bounds every addition since the last rebuild.
+            *pending = Some(self.cursor());
+        }
         self.dirty.store(true, Ordering::Release);
+    }
+
+    /// Called when the feed decides to resume from `start`. A rebuild moves the
+    /// stream *back* to an earlier position, so the published cursor and any
+    /// pending snapshot move back with it: a snapshot must never be ahead of the
+    /// replay that will serve it, or events in between could be skipped or
+    /// delivered out of order.
+    pub fn rebase(&self, start: StreamCursor) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(snapshot) = pending.as_mut() {
+            *snapshot = start.clone();
+        }
+        *self.cursor.lock().unwrap_or_else(|e| e.into_inner()) = start;
     }
 
     pub fn is_dirty(&self) -> bool {

@@ -105,6 +105,20 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             "References another host (CDN, image, font, analytics, or link)",
         ),
         rule(
+            "obfuscation",
+            "security",
+            Block,
+            r"\batob\s*\(|\bString\s*\.\s*fromCharCode\b|\\x[0-9a-fA-F]{2}|\.constructor\b|\bReflect\s*\.|\b(?:window|self|globalThis|frames|document|navigator|location)\s*\[",
+            "Obfuscated or computed access (atob, fromCharCode, hex escapes, .constructor, Reflect, window[...])",
+        ),
+        rule(
+            "navigation",
+            "security",
+            Block,
+            r"\blocation(?:\s*\.\s*href)?\s*=[^=]|\blocation\s*\.\s*(?:assign|replace)\s*\(",
+            "Navigates the page away (a way to carry data off the platform)",
+        ),
+        rule(
             "blocking-dialogs",
             "quality",
             Warn,
@@ -275,10 +289,37 @@ mod tests {
             rules(&page("sessionStorage.getItem('m-stash:token:pk_x')")),
             ["credentials"]
         );
-        assert_eq!(rules(&page("window.top.location = 'x'")), ["escape-page"]);
+        assert_eq!(
+            rules(&page("window.top.location = 'x'")),
+            ["escape-page", "navigation"]
+        );
         assert_eq!(
             rules(&page("document.body.innerHTML += '<iframe>'")),
             ["foreign-frames"]
+        );
+    }
+
+    #[test]
+    fn catches_obfuscated_bypasses() {
+        assert_eq!(rules(&page("window['fe' + 'tch']('/x')")), ["obfuscation"]);
+        assert_eq!(rules(&page("globalThis[k](u)")), ["obfuscation"]);
+        assert_eq!(
+            rules(&page("[].map.constructor('return 1')()")),
+            ["obfuscation"]
+        );
+        assert_eq!(rules(&page("const f = atob('ZmV0Y2g=')")), ["obfuscation"]);
+        assert_eq!(rules(&page(r"const f = '\x66etch'")), ["obfuscation"]);
+        assert_eq!(
+            rules(&page("location.href = '/?t=' + token")),
+            ["navigation"]
+        );
+        assert_eq!(rules(&page("location.assign(next)")), ["navigation"]);
+        // Reading the URL (invite links) is fine.
+        assert!(
+            rules(&page(
+                "const url = new URL(location.href); if (location.href === x) {}"
+            ))
+            .is_empty()
         );
     }
 

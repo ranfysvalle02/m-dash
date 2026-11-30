@@ -50,9 +50,10 @@ services:
       MDASH_CHAT_GLOBAL_TTL: ${MDASH_CHAT_GLOBAL_TTL:-168h}
       MDASH_METRICS_TOKEN: ${MDASH_METRICS_TOKEN:-}
       MDASH_REQUIRE_BOARD_CONFIG: ${MDASH_REQUIRE_BOARD_CONFIG:-false}
-      # Hosted games run on a second origin; locally, 127.0.0.1 vs. localhost (open Studio on localhost).
+      # Every hosted game gets its own origin, {id}.localhost:8090 (browsers resolve
+      # *.localhost to loopback). Open Studio at http://localhost:8090.
       MDASH_PUBLIC_URL: ${MDASH_PUBLIC_URL:-http://localhost:8090}
-      MDASH_SITES_URL: ${MDASH_SITES_URL:-http://127.0.0.1:8090}
+      MDASH_SITES_URL: ${MDASH_SITES_URL:-http://*.localhost:8090}
       # Vibe coding in Studio (optional): GEMINI_API_KEY from your .env.
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       RUST_LOG: ${RUST_LOG:-info}

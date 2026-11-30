@@ -1389,6 +1389,11 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
       // logins and deploys the starter's referee if its room mode has none yet.
       async function prepareStarter(app, starter, origin) {
         await allowOrigin(app, origin);
+        await ensureReferee(app, starter);
+      }
+
+      // Deploys the starter's referee to its room mode if that mode has none yet.
+      async function ensureReferee(app, starter) {
         if (!starter.referee) return;
         const existing = state.hooks.find((h) => h.mode === starter.mode);
         const tpl = state.wasmTemplates.find((t) => t.id === starter.referee);
@@ -1408,7 +1413,16 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
 
       const hostingEnabled = () => Boolean(state.sites.limits && state.sites.limits.enabled);
       const hostingDays = () => Math.round(((state.sites.limits && state.sites.limits.ttlHours) || 120) / 24);
-      const sitesOrigin = () => new URL(state.sites.limits.sitesUrl).origin;
+      const siteOrigin = (site) => new URL(site.url).origin;
+
+      async function disallowOrigin(app, origin) {
+        const origins = app.allowedOrigins || [];
+        if (!origins.includes(origin)) return;
+        await studioApi("PATCH", `/v1/studio/apps/${encodeURIComponent(app.id)}`, {
+          allowedOrigins: origins.filter((o) => o !== origin),
+        });
+        await refreshApps(app.id);
+      }
 
       function expiresIn(ms) {
         const left = Math.max(0, ms - Date.now());
@@ -1417,14 +1431,15 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
         return days ? `${days}d ${hours}h` : `${hours}h ${Math.floor((left % 3600000) / 60000)}m`;
       }
 
-      // Deploys HTML to this game's hosting, wiring the sites origin for player logins.
+      // Deploys HTML to this game's hosting. Every site has its own origin, which
+      // is allowed for player logins once the deploy has assigned it.
       async function deploySite(app, name, html) {
-        await allowOrigin(app, sitesOrigin());
         const res = await studioApi(
           "PUT",
           `/v1/studio/apps/${encodeURIComponent(app.id)}/sites/${encodeURIComponent(name)}`,
           { html }
         );
+        await allowOrigin(app, siteOrigin(res.data));
         await loadInspectorExtras(app.id);
         return res.data;
       }
@@ -1438,7 +1453,7 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
           return `
             <div class="card">
               <div class="section-title"><h3>Hosting is off on this m-dash</h3></div>
-              <p class="hint" style="margin:0">Set <code style="font-family:var(--font-mono)">MDASH_SITES_URL</code> to a second origin (another domain or subdomain) that points at this same m-dash. Hosted games run there, so creator code can never touch Studio sessions.</p>
+              <p class="hint" style="margin:0">Set <code style="font-family:var(--font-mono)">MDASH_SITES_URL</code> to a wildcard such as <code style="font-family:var(--font-mono)">https://*.play.example.com</code> that points at this same m-dash. Every hosted game gets its own subdomain, so creator code can never touch Studio sessions or another game.</p>
             </div>`;
         }
         const days = hostingDays();
@@ -1458,7 +1473,7 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
           <div class="card" style="display:flex;flex-direction:column;gap:16px">
             <div>
               <div class="section-title"><h3>Host a game for ${days} days</h3><span class="hint">${state.sites.list.length} / ${esc(limits.maxSites)} sites</span></div>
-              <p class="hint" style="margin:0">Deploy one HTML file and share the link. Each site lives ${days} days after its last deploy (redeploying the same name keeps the URL and restarts the clock), up to ${esc(limits.maxSites)} per game and ${Math.round(limits.maxBytes / 1024)} KB each. Games run on <code style="font-family:var(--font-mono)">${esc(sitesOrigin())}</code>, which Studio allows for player logins.</p>
+              <p class="hint" style="margin:0">Deploy one HTML file and share the link. Each site lives ${days} days after its last deploy (redeploying the same name keeps the URL and restarts the clock), up to ${esc(limits.maxSites)} per game and ${Math.round(limits.maxBytes / 1024)} KB each. Every site gets its own address under <code style="font-family:var(--font-mono)">${esc(limits.sitesPattern || "")}</code>, so games can't read each other's data; Studio allows each one for player logins.</p>
             </div>
             <form id="siteDeployForm" style="display:grid;grid-template-columns:1fr 1.4fr auto;gap:10px;align-items:end">
               <div class="field" style="margin:0">
@@ -1586,7 +1601,6 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
           status.textContent = VIBE_STAGES[stage] || "Working…";
         }, 500);
         try {
-          await allowOrigin(app, sitesOrigin());
           const { jobId, usage } = await studioApi("POST", `/v1/studio/apps/${encodeURIComponent(app.id)}/vibe`, {
             prompt,
             html: v.html || undefined,
@@ -1607,6 +1621,7 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
             toast(job.error || "Generation failed", true);
             return;
           }
+          await allowOrigin(app, siteOrigin(job.site));
           Object.assign(v, {
             name,
             html: job.html,
@@ -2568,7 +2583,7 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
             const starter = starterById(btn.getAttribute("data-starter-host"));
             const win = window.open("", "_blank");
             try {
-              await prepareStarter(app, starter, sitesOrigin());
+              await ensureReferee(app, starter);
               const site = await deploySite(app, starter.id, starterHtml(starter, app));
               win.location.href = site.url;
               toast(`Hosted for ${hostingDays()} days: ${site.url}`);
@@ -2610,7 +2625,9 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
             const name = btn.getAttribute("data-site-delete");
             if (!confirm(`Take down '${name}'? Its link stops working immediately.`)) return;
             try {
+              const site = state.sites.list.find((s) => s.name === name);
               await studioApi("DELETE", `/v1/studio/apps/${encodeURIComponent(app.id)}/sites/${encodeURIComponent(name)}`);
+              if (site && site.url) await disallowOrigin(app, siteOrigin(site));
               await loadInspectorExtras(app.id);
               toast(`Took down '${name}'`);
             } catch (err) {

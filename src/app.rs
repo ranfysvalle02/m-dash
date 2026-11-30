@@ -184,7 +184,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/mdash.d.ts", get(crate::client::get_mdash_dts))
         // Stateless Studio Control-Plane Bridge (relays to m-stash /v1/builder/*)
         .route("/play/{id}", get(starters::get_play_starter))
-        .route("/s/{id}", get(sites::get_site))
         .route("/v1/studio/apps/{id}/sites", get(sites::get_studio_sites))
         .route("/v1/studio/apps/{id}/vibe", post(vibe::post_studio_vibe))
         .route(

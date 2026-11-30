@@ -60,16 +60,17 @@ Every starter follows the same pattern: `mStash.signup` for a one-click guest pl
 
 ### Hosting: share a game without a server
 
-**Studio → Hosting** deploys any single HTML file (a starter, a download you edited, or something your AI agent wrote) and gives it a public URL, `{MDASH_SITES_URL}/s/{id}`.
+**Studio → Hosting** deploys any single HTML file (a starter, a download you edited, or something your AI agent wrote) and gives it a public URL on its own subdomain: with `MDASH_SITES_URL=https://*.play.example.com`, site `k3x9…` lives at `https://k3x9….play.example.com/`.
 
 | Rule | Value |
 | --- | --- |
 | Lifetime | 5 days after the last deploy (TTL index on `sites`); redeploying the same name keeps the URL and restarts the clock |
 | Sites per game | 5 |
 | Size | 192 KB of HTML per site |
-| Origin | `MDASH_SITES_URL`, never the Studio origin |
+| Origin | One per site (the site id replaces `*` in `MDASH_SITES_URL`), never the Studio origin |
+| Upload check | The deterministic security rules used by vibe coding; a failing page is rejected with `422 unsafe_html` and the findings |
 
-Hosted pages run untrusted creator code, so they live on **their own origin**, and every one is served under a strict, browser-enforced policy:
+Hosted pages run untrusted creator code, so **every site gets its own origin**, and every one is served under a strict, browser-enforced policy:
 
 ```
 Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline' {MDASH_PUBLIC_URL};
@@ -78,7 +79,13 @@ Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline' {MDASH_P
   sandbox allow-scripts allow-same-origin allow-forms allow-modals allow-pointer-lock
 ```
 
-Whatever the HTML contains, it can load the embed only from this m-dash and talk only to this m-dash and m-stash. It cannot `eval`, pull remote images or fonts, post forms elsewhere, open popups, or navigate the page that embeds it. The sites origin is a second domain or subdomain pointing at the same m-dash. On that origin m-dash serves `/s/{id}` and health probes and nothing else (Studio and every API return 404), and the main origin never serves hosted HTML (it redirects `/s/…` to the sites origin). A hosted page can therefore never read Studio's session or act as a builder. Deploying adds the sites origin to the game's allowed browser origins, so player logins work immediately. Hosting is off until both `MDASH_PUBLIC_URL` (this m-dash's own address) and `MDASH_SITES_URL` are set; the Docker Compose stack uses `http://localhost:8090` for Studio and `http://127.0.0.1:8090` as the sites origin.
+Whatever the HTML contains, it can load the embed only from this m-dash and talk only to this m-dash and m-stash. It cannot `eval`, pull remote images or fonts, post forms elsewhere, open popups, or navigate the page that embeds it.
+
+- **Isolated from Studio and from each other.** Point a wildcard DNS record and certificate (`*.play.example.com`) at the same m-dash. On a site's host, m-dash serves that site at `/` plus health probes and nothing else; Studio, every API, and unknown hosts in the zone return 404, and the main origin never serves hosted HTML. A hosted page can never read Studio's session or act as a builder, and one game can never read another game's `localStorage`, IndexedDB, or player session.
+- **Checked on upload.** Manual deploys run the same rules as vibe coding (`vibe_audit.rs`): raw network calls, remote URLs, dynamic code, obfuscated access (`window['fe'+'tch']`, `atob`, `String.fromCharCode`, `\x` escapes, `.constructor`, `Reflect`), credential access, frames, workers, and navigating away. The CSP enforces; the audit tells creators *why* before anything ships.
+- **Logins just work.** Deploying from Studio adds the site's exact origin to the game's allowed browser origins, and deleting the site removes it.
+
+Hosting is off until both `MDASH_PUBLIC_URL` (this m-dash's own address) and `MDASH_SITES_URL` are set, and m-dash refuses a pattern whose zone contains the public URL's host. The Docker Compose stack uses `http://localhost:8090` for Studio and `http://*.localhost:8090` for sites; browsers resolve `*.localhost` to loopback, so local per-site origins need no DNS setup.
 
 ### Vibe coding: describe a game, play it, ship it
 
@@ -88,7 +95,7 @@ Nothing the model writes reaches players unverified. Each request runs as a serv
 
 1. **Generate.** The creator's words go to the model as untrusted data inside delimiters it cannot close, under a system prompt that states the platform contract and security rules and includes a complete working game as the reference. Gemini safety settings and finish reasons are enforced.
 2. **Normalize.** Text around the document is stripped, and exactly one canonical embed tag is forced in.
-3. **Policy audit.** Deterministic rules (`vibe_audit.rs`) block raw network calls, remote URLs, dynamic code, credential and cookie access, frames, workers, escaping the page, room modes outside the `vibe-` namespace, and state writes without `version_conflict` handling.
+3. **Policy audit.** Deterministic rules (`vibe_audit.rs`) block raw network calls, remote URLs, dynamic code, obfuscated property access, credential and cookie access, frames, workers, escaping or navigating the page, room modes outside the `vibe-` namespace, and state writes without `version_conflict` handling.
 4. **AI review.** A separate model call (temperature 0, JSON schema) reviews the code as hostile input for security (exfiltration, XSS, phishing), stability (contract violations that would fail at runtime), and content. Text in the code that addresses the reviewer is itself a blocking finding, and approval fails closed.
 5. **Repair.** Blocking findings go back to the generator, and steps 2–4 repeat, up to 3 rounds. A game that still fails is never deployed; Studio shows why.
 6. **Deploy.** The server fills in `MDASH_PUBLIC_URL` and the game key and hosts the approved page itself, under the CSP above.
@@ -277,6 +284,29 @@ Measured on one laptop core (`cargo test --release --lib -- --ignored bench_ --n
 
 Two `m-dash` nodes sharing one database are covered by an integration test (`nodes_only_read_the_change_events_their_players_watch`): 20 room writes reach the node whose player watches the room and **zero** reach the other node, until one of its players subscribes. A second test writes during a filter rebuild and asserts every event arrives exactly once, in order.
 
+### Multi-node load test
+
+[`tests/load.rs`](./tests/load.rs) starts three `m-dash` nodes on one replica set and drives 60 rooms × 4 WebSocket players. Each room's host writes 40 state versions back to back. Halfway through, a late joiner subscribes on a *different* node, so filters rebuild in the middle of the burst. It runs two placements: **spread** (each room's players spread over all nodes, the worst case) and **affinity** (a room's players share a node, as with room-code routing at the load balancer). Every socket must see every version exactly once and in order, or the test fails.
+
+```bash
+MDASH_TEST_MONGO_URI='mongodb://127.0.0.1:27017/?directConnection=true' \
+  cargo test --release --test load -- --ignored --nocapture
+# knobs: LOAD_NODES LOAD_ROOMS LOAD_PLAYERS LOAD_WRITES LOAD_REBUILD_MS
+```
+
+Result on one Apple M4 Max laptop: all three nodes, the test client, and a single-member MongoDB 8.3 replica set in Docker share 14 cores (300 sockets, 2,400 writes, rebuild throttle 150 ms, median of 3 runs):
+
+| Placement | Writes/s | Write p50 / p99 | Fan-out p50 / p95 / p99 | Deliveries | Change events read per node |
+| --- | --- | --- | --- | --- | --- |
+| spread | ~5,400 | 7.8 / 26 ms | 28 / 55 / 63 ms | 9,600 / 9,600 | 2,460 each (all rooms + late joins) |
+| affinity | ~5,900 | 7.3 / 22 ms | 12 / 89 / 104 ms | 9,600 / 9,600 | ~1,250 each (≈ half) |
+
+How to read it:
+- **Fan-out** is the time from the HTTP write to the frame on each subscriber's socket: MongoDB commit, change stream, filter, serialize, send.
+- **Interest filtering halves each node's reads** with room affinity. A node reads only its own rooms plus the late joiners it hosts, and the other half of the cluster's traffic never leaves MongoDB. With one-third of rooms per node and no late joiners, it would be one-third.
+- **The affinity p95 is the cost of a rebuild.** A late joiner's subscription widens a node's filter, and the reopened stream replays from the subscribe position so nothing is missed. Events in that window arrive up to one throttle interval late. Spread placement already watches every room on every node, so it rarely rebuilds; about one run in three still shows a 250–300 ms p95 when a rebuild lands mid-burst.
+- **It found a real bug.** With `LOAD_REBUILD_MS=25`, stacked rebuilds could rewind past events that an earlier replay had already deduplicated, which duplicated or reordered a single frame in about one run out of three. Rebuilds now rebase the stream cursor and keep replayed ids suppressed until the dedupe window closes. A deterministic unit test pins the case, and `interest_churn_keeps_delivery_exactly_once` (two nodes, 25 ms throttle) runs on every CI push.
+
 **Where the ceiling moves next.**
 - **Database writes.** A single replica set's write throughput is the limit. The routing `_id`s are ready-made shard keys: shard `rooms`, `presence`, and `scores` on `_id` and each app's documents stay contiguous, with no code changes.
 - **Very large per-node room counts.** Past `MDASH_STREAM_FILTER_MAX_KEYS` rooms on one node, its rooms feed widens to whole apps. Routing players by room code at the load balancer keeps every node's room set small and exact.
@@ -292,7 +322,7 @@ Two `m-dash` nodes sharing one database are covered by an integration test (`nod
 - `GET /.well-known/m-dash.json`, `GET /v1/studio/config` — Service & upstream discovery
 - `GET /v1/studio/integration.md?app=pk_…&name=…` — Tailored AI coding agent guide
 - `GET /v1/studio/starters`, `GET /play/{id}?app=pk_…` — Starter game catalog and hosted, playable starters
-- `GET /v1/studio/apps/{id}/sites`, `PUT|DELETE /v1/studio/apps/{id}/sites/{name}`, `GET /s/{id}` (sites origin only) — 5-day game hosting
+- `GET /v1/studio/apps/{id}/sites`, `PUT|DELETE /v1/studio/apps/{id}/sites/{name}`, `GET /` on `{id}.<sites zone>` — 5-day game hosting
 - `POST /v1/studio/apps/{id}/vibe`, `GET /v1/studio/apps/{id}/vibe/jobs/{job}` — Vibe coding jobs (generate → audit → AI review → repair → deploy)
 - `/v1/studio/auth/{signup,login}`, `/v1/studio/me`, `/v1/studio/apps`, `/v1/studio/apps/claim`, `/v1/studio/apps/{id}`, `/v1/studio/apps/{id}/{owner,rotate-secret,pulse}`, `/v1/studio/wasm-templates`, `/v1/studio/apps/{id}/hooks[/{mode}[/simulate]]` — Stateless Studio control-plane bridge + WASM referee editor & simulator
 
@@ -339,7 +369,7 @@ Two `m-dash` nodes sharing one database are covered by an integration test (`nod
 | `MDASH_WASM_FUEL` | No | `1000000` | Deterministic instruction fuel ceiling per WASM room action |
 | `MDASH_WASM_CONCURRENCY` | No | CPU count | Max simultaneous referee executions per process (one blocking thread each) |
 | `MDASH_PUBLIC_URL` | No | unset (hosting off) | This m-dash's public address; hosted pages may only load the embed from and connect to it |
-| `MDASH_SITES_URL` | No | unset (hosting off) | Second origin that serves hosted games (`/s/{id}`); must not be the Studio origin |
+| `MDASH_SITES_URL` | No | unset (hosting off) | Wildcard origin for hosted games, e.g. `https://*.play.example.com`; each site is served at `{id}.play.example.com`. Its zone must not contain the Studio host |
 | `GEMINI_API_KEY` | No | unset (vibe coding off) | Enables Studio vibe coding; never sent to browsers |
 | `MDASH_VIBE_MODEL` / `MDASH_VIBE_JUDGE_MODEL` | No | `gemini-flash-latest` | Generator and reviewer models |
 | `MDASH_VIBE_APP_DAILY_CAP` / `MDASH_VIBE_DAILY_CAP` | No | `40` / `500` | Generations per game per day / across all games per day |

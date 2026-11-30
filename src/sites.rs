@@ -1,17 +1,22 @@
 //! Temporary game hosting. A builder deploys a single HTML file per name; it is
-//! served at `{MDASH_SITES_URL}/s/{id}` and expires 5 days after its last
-//! deploy. Hosted pages run untrusted creator code, so they are only ever
-//! served from the separate sites origin: they can never read Studio's session
-//! or call Studio APIs with a builder's credentials.
+//! served at its own origin, `https://{id}.play.example.com/` (from the
+//! `MDASH_SITES_URL` wildcard), and expires 5 days after its last deploy.
+//!
+//! Hosted pages run untrusted creator code, so isolation comes from the browser:
+//! - Every site is its own origin, so one game can never read another game's
+//!   storage (and with it, that game's player tokens).
+//! - The sites zone serves hosted games and nothing else, so creator code never
+//!   shares an origin with Studio.
+//! - Every page carries a strict CSP + sandbox (see `hosted_page_csp`).
 
 use std::time::Duration;
 
 use axum::{
     Json,
     extract::{Path, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::Next,
-    response::{IntoResponse, Redirect, Response},
+    response::{IntoResponse, Response},
 };
 use bson::{Document, doc};
 use futures_util::StreamExt;
@@ -19,14 +24,15 @@ use mongodb::{
     Collection,
     options::{FindOneAndUpdateOptions, ReturnDocument},
 };
-use rand::{Rng, distributions::Alphanumeric};
+use rand::Rng;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    config::{AppState, bson_after, bson_now, url_origin},
+    config::{AppState, SITE_ID_LEN, bson_after, bson_now, url_origin},
     error::ApiError,
     studio::verify_builder_owns_app,
+    vibe_audit,
 };
 
 pub const SITES: &str = "sites";
@@ -41,9 +47,18 @@ fn sites_coll(state: &AppState) -> Collection<Document> {
 fn site_url(state: &AppState, id: &str) -> Option<String> {
     state
         .cfg
-        .sites_url
+        .sites
         .as_ref()
-        .map(|base| format!("{base}/s/{id}"))
+        .map(|pattern| format!("{}/", pattern.origin_for(id)))
+}
+
+/// A fresh site id: one DNS label, so it works as a subdomain on any host.
+fn new_site_id() -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut rng = rand::thread_rng();
+    (0..SITE_ID_LEN)
+        .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
+        .collect()
 }
 
 fn valid_site_name(name: &str) -> bool {
@@ -57,7 +72,7 @@ fn hosting_disabled() -> ApiError {
     ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "hosting_disabled",
-        "Game hosting is off. Set MDASH_PUBLIC_URL to this m-dash's address and MDASH_SITES_URL to a second origin that points at it.",
+        "Game hosting is off. Set MDASH_PUBLIC_URL to this m-dash's address and MDASH_SITES_URL to a wildcard (https://*.play.example.com) that points at it.",
     )
 }
 
@@ -93,7 +108,7 @@ pub fn site_summary(state: &AppState, doc: &Document) -> Value {
 fn limits(state: &AppState) -> Value {
     json!({
         "enabled": state.cfg.hosting_enabled(),
-        "sitesUrl": state.cfg.sites_url,
+        "sitesPattern": state.cfg.sites.as_ref().map(ToString::to_string),
         "maxSites": MAX_SITES_PER_APP,
         "maxBytes": MAX_SITE_BYTES,
         "ttlHours": SITE_TTL.as_secs() / 3600,
@@ -138,6 +153,21 @@ pub async fn put_studio_site(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     if let Err(resp) = verify_builder_owns_app(&state, &headers, &app_id).await {
         return Ok(resp);
+    }
+    // Uploaded HTML gets the same security rules as AI-generated games. The
+    // contract rules (room-mode namespace and so on) apply only to generated games.
+    let findings = vibe_audit::audit(&req.html);
+    let blocked: Vec<&vibe_audit::Finding> = vibe_audit::blockers(&findings)
+        .filter(|f| f.category == "security")
+        .collect();
+    if !blocked.is_empty() {
+        let details: Vec<&str> = blocked.iter().map(|f| f.detail.as_str()).collect();
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsafe_html",
+            format!("Blocked by security checks: {}", details.join("; ")),
+        )
+        .with_data(json!({ "findings": blocked })));
     }
     let saved = upsert_site(&state, &app_id, &name, &req.html).await?;
     Ok((
@@ -190,11 +220,7 @@ pub async fn upsert_site(
     }
 
     let now = bson_now();
-    let id: String = rand::thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(12)
-        .map(char::from)
-        .collect();
+    let id = new_site_id();
     let saved = coll
         .find_one_and_update(
             doc! { "appId": app_id, "name": name },
@@ -240,16 +266,16 @@ pub async fn delete_studio_site(
     ))
 }
 
-/// `GET /s/{id}`: a hosted game, served only on the sites origin.
-pub async fn get_site(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let found = if id.len() == 12 && id.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        sites_coll(&state)
-            .find_one(doc! { "_id": &id, "expiresAt": { "$gt": bson_now() } })
+/// A hosted game, served at the root of its own origin.
+async fn serve_site(state: &AppState, id: &str) -> Response {
+    let found = if id.is_empty() {
+        None
+    } else {
+        sites_coll(state)
+            .find_one(doc! { "_id": id, "expiresAt": { "$gt": bson_now() } })
             .await
             .ok()
             .flatten()
-    } else {
-        None
     };
     let (status, html) = match found.as_ref().and_then(|d| d.get_str("html").ok()) {
         Some(html) => (StatusCode::OK, html.to_string()),
@@ -281,7 +307,7 @@ pub async fn get_site(State(state): State<AppState>, Path(id): Path<String>) -> 
         html,
     )
         .into_response();
-    match hosted_page_csp(&state).and_then(|csp| HeaderValue::from_str(&csp).ok()) {
+    match hosted_page_csp(state).and_then(|csp| HeaderValue::from_str(&csp).ok()) {
         Some(csp) => {
             response
                 .headers_mut()
@@ -293,41 +319,47 @@ pub async fn get_site(State(state): State<AppState>, Path(id): Path<String>) -> 
     }
 }
 
-/// The sites origin serves hosted games and nothing else; the main origin
-/// never serves them. That separation is what keeps creator code away from
-/// Studio sessions, so it is enforced for every request.
+/// Routes every request by `Host`. Inside the sites zone, a site's origin
+/// serves exactly that site at `/` (plus health probes) and nothing else: no
+/// Studio, no API. Outside the zone, requests reach the normal router, which
+/// never serves hosted HTML.
 pub async fn sites_origin_guard(
     State(state): State<AppState>,
     req: Request,
     next: Next,
 ) -> Response {
-    let (Some(sites_url), Some(sites_host)) = (&state.cfg.sites_url, &state.cfg.sites_host) else {
+    let Some(pattern) = &state.cfg.sites else {
         return next.run(req).await;
     };
-    let host = req
+    let site = req
         .headers()
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
-        .map(|h| {
-            h.rsplit_once(':')
-                .map_or(h, |(name, _)| name)
-                .to_ascii_lowercase()
-        });
-    let on_sites_origin = host.as_deref() == Some(sites_host.as_str());
+        .and_then(|host| pattern.site_in_host(host));
     let path = req.uri().path();
-    if matches!(path, "/healthz" | "/readyz") {
-        return next.run(req).await;
-    }
-    match (on_sites_origin, path.starts_with("/s/")) {
-        (true, true) | (false, false) => next.run(req).await,
-        (true, false) => (StatusCode::NOT_FOUND, "Not found").into_response(),
-        (false, true) => Redirect::permanent(&format!("{sites_url}{path}")).into_response(),
+    match site {
+        None => next.run(req).await,
+        Some(_) if matches!(path, "/healthz" | "/readyz") => next.run(req).await,
+        Some(id) if path == "/" && matches!(*req.method(), Method::GET | Method::HEAD) => {
+            serve_site(&state, &id).await
+        }
+        Some(_) => (StatusCode::NOT_FOUND, "Not found").into_response(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn site_ids_are_single_dns_labels() {
+        let id = new_site_id();
+        assert_eq!(id.len(), SITE_ID_LEN);
+        assert!(
+            id.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        );
+    }
 
     #[test]
     fn site_names_are_url_safe() {

@@ -130,6 +130,8 @@ Every architecture has a bill. Naming the trade-offs upfront is what separates a
 
 **Filters are rebuilt, not streamed.** A node's change-stream filter changes by reopening the cursor, at most every 150 ms by default, and it widens from exact rooms to whole apps once it would exceed 5,000 keys. A brand-new subscription's first events can therefore arrive a rebuild interval late (never lost), and a node hosting tens of thousands of rooms reads its apps' full room traffic. Routing players by room code at the load balancer keeps every node's room set small and exact. The routing `_id`s are also ready-made shard keys for the day one replica set's write throughput is the limit.
 
+The bill is measurable. In the repository's three-node load test (300 WebSockets, 2,400 room writes, one laptop running every node plus MongoDB), room-affinity placement delivered all 9,600 frames exactly once and in order, with a 12 ms median from HTTP write to socket. Each node read about half the cluster's change events. The p95 rose to about 90 ms because late joiners forced filter rebuilds in the middle of the burst. That test also caught a real bug: stacked rebuilds could rewind past events an earlier replay had already deduplicated. That is exactly the kind of failure a design like this has to prove it doesn't have, rather than assume.
+
 **Hidden state costs one splice per private viewer.** Rooms with `secret` or `private` keys serialize the public body once around a random placeholder and splice each viewer's own entry into the bytes; viewers with no private entry share a single frame. Delivering such an update to 64 players takes about 130 µs, down from 3.4 ms when every viewer got a separately projected JSON tree.
 
 ## Where This Goes Next

@@ -51,10 +51,9 @@ pub struct Config {
     /// Public base URL of this m-dash (the Studio/API origin). Hosted pages may
     /// only load the embed from, and talk to, this origin and m-stash.
     pub public_url: Option<String>,
-    /// Public base URL of the separate origin that serves hosted games.
-    pub sites_url: Option<String>,
-    /// Lowercase hostname of `sites_url`.
-    pub sites_host: Option<String>,
+    /// Where hosted games live: every site gets its own origin under this
+    /// wildcard (`https://*.play.example.com`), so their storage is isolated.
+    pub sites: Option<SitesPattern>,
     /// Enables Studio's vibe coding (AI game generation) when set.
     pub gemini_api_key: Option<SecretString>,
     pub gemini_api_url: String,
@@ -127,11 +126,29 @@ impl Config {
             .ok()
             .map(|v| v.trim().trim_end_matches('/').to_string())
             .filter(|v| !v.is_empty());
-        let sites_url = std::env::var("MDASH_SITES_URL")
+        let sites = std::env::var("MDASH_SITES_URL")
             .ok()
-            .map(|v| v.trim().trim_end_matches('/').to_string())
-            .filter(|v| !v.is_empty());
-        let sites_host = sites_url.as_deref().and_then(url_host);
+            .filter(|v| !v.trim().is_empty())
+            .and_then(|v| match SitesPattern::parse(&v) {
+                Some(pattern) => Some(pattern),
+                None => {
+                    tracing::error!(
+                        "MDASH_SITES_URL must be a wildcard like https://*.play.example.com; hosting is off"
+                    );
+                    None
+                }
+            })
+            .filter(|pattern| {
+                // The sites zone only ever serves hosted games, so Studio must live outside it.
+                let clash = public_url
+                    .as_deref()
+                    .and_then(url_host)
+                    .is_some_and(|host| pattern.covers_host(&host));
+                if clash {
+                    tracing::error!("MDASH_PUBLIC_URL is inside the MDASH_SITES_URL zone; hosting is off");
+                }
+                !clash
+            });
         let gemini_api_key = std::env::var("GEMINI_API_KEY")
             .ok()
             .map(|v| v.trim().to_string())
@@ -182,8 +199,7 @@ impl Config {
             stream_rebuild_interval,
             stream_filter_max_keys,
             public_url,
-            sites_url,
-            sites_host,
+            sites,
             gemini_api_key,
             gemini_api_url,
             vibe_model,
@@ -212,10 +228,86 @@ impl std::fmt::Debug for SecretString {
 }
 
 impl Config {
-    /// Hosting needs both origins: the sites origin to serve on, and the
-    /// public origin that hosted pages are allowed to reach.
+    /// Hosting needs both: the sites zone to serve on, and the public origin
+    /// that hosted pages are allowed to reach.
     pub fn hosting_enabled(&self) -> bool {
-        self.sites_url.is_some() && self.public_url.is_some()
+        self.sites.is_some() && self.public_url.is_some()
+    }
+}
+
+/// Length of a hosted site id: one lowercase DNS label of `[a-z0-9]`.
+pub const SITE_ID_LEN: usize = 12;
+
+/// A wildcard origin such as `https://*.play.example.com` or `http://*.localhost:8090`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SitesPattern {
+    scheme: String,
+    /// The part after `*`, including the leading dot (`.play.example.com`).
+    suffix: String,
+    port: Option<u16>,
+}
+
+impl SitesPattern {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim().trim_end_matches('/');
+        let (scheme, rest) = raw.split_once("://")?;
+        if !matches!(scheme, "http" | "https") || rest.contains('/') {
+            return None;
+        }
+        let (host, port) = match rest.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port.parse::<u16>().ok()?)),
+            None => (rest, None),
+        };
+        let suffix = host.strip_prefix('*')?.to_ascii_lowercase();
+        let valid = suffix.len() > 1
+            && suffix.starts_with('.')
+            && suffix[1..].split('.').all(|label| {
+                !label.is_empty()
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+        valid.then(|| Self {
+            scheme: scheme.to_string(),
+            suffix,
+            port,
+        })
+    }
+
+    /// The origin (and URL) of site `id`.
+    pub fn origin_for(&self, id: &str) -> String {
+        let port = self.port.map(|p| format!(":{p}")).unwrap_or_default();
+        format!("{}://{id}{}{port}", self.scheme, self.suffix)
+    }
+
+    /// Whether `host` (no port) is inside the sites zone.
+    pub fn covers_host(&self, host: &str) -> bool {
+        host.to_ascii_lowercase().ends_with(&self.suffix)
+    }
+
+    /// For a request `Host` header: `None` outside the sites zone, otherwise
+    /// `Some(site id)`, where an empty id means "in the zone but not a site".
+    pub fn site_in_host(&self, host_header: &str) -> Option<String> {
+        let host = host_header
+            .rsplit_once(':')
+            .map_or(host_header, |(name, _)| name)
+            .to_ascii_lowercase();
+        let label = host.strip_suffix(&self.suffix)?;
+        let is_site = label.len() == SITE_ID_LEN
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+        Some(if is_site {
+            label.to_string()
+        } else {
+            String::new()
+        })
+    }
+}
+
+impl std::fmt::Display for SitesPattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.origin_for("*"))
     }
 }
 
@@ -305,6 +397,42 @@ pub fn bson_after(dur: Duration) -> BsonDateTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sites_pattern_gives_every_site_its_own_origin() {
+        let p = SitesPattern::parse("https://*.play.example.com/").unwrap();
+        assert_eq!(
+            p.origin_for("abc123def456"),
+            "https://abc123def456.play.example.com"
+        );
+        assert_eq!(p.to_string(), "https://*.play.example.com");
+        assert_eq!(
+            p.site_in_host("ABC123DEF456.play.example.com").as_deref(),
+            Some("abc123def456")
+        );
+        // In the zone but not a site: the zone still refuses to serve anything else.
+        assert_eq!(p.site_in_host("www.play.example.com").as_deref(), Some(""));
+        assert_eq!(p.site_in_host("dash.example.com"), None);
+        assert_eq!(p.site_in_host("play.example.com"), None);
+
+        let local = SitesPattern::parse("http://*.localhost:8090").unwrap();
+        assert_eq!(local.origin_for("x"), "http://x.localhost:8090");
+        assert_eq!(
+            local.site_in_host("abc123def456.localhost:8090").as_deref(),
+            Some("abc123def456")
+        );
+        assert_eq!(local.site_in_host("localhost:8090"), None);
+
+        for bad in [
+            "https://play.example.com",
+            "ftp://*.x.com",
+            "https://*.x.com/path",
+            "https://*x.com",
+            "https://*.",
+        ] {
+            assert!(SitesPattern::parse(bad).is_none(), "{bad}");
+        }
+    }
 
     #[test]
     fn parses_duration_units() {
