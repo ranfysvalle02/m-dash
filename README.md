@@ -102,10 +102,11 @@
 
 ### 2.3 Trusted Server-Side Writes (`writer: "server"`)
 
-For anti-cheat leaderboards or authoritative match awards, a game's backend needs to write scores without pretending to be a player:
+For anti-cheat leaderboards or authoritative match awards, a game's backend needs to write scores without pretending to be a player. **`m-dash` deliberately holds no m-stash secret of its own** — it is a pure verifier. Trusted writes therefore use a privileged *m-stash identity*, verified live on every call:
 
-- **Works today with zero `m-stash` changes:** Authenticate the game backend using the app's `admin` user JWT (`claims.role == "admin"`). `m-dash` treats `claims.role == "admin"` as trusted for `appId` (same as `m-stash` shared resources).
-- **Recommended `m-stash` addition (Phase 4):** Add `POST /v1/auth/verify-secret` on `m-stash` (accepting `X-M-Stash-App: pk_...` + `Authorization: Bearer sk_...` and calling `matchesAppSecret`) returning `{ active: true, claims: { uid: "000000000000000000000000", role: "service", appId: "..." } }`. Then `m-dash` can verify `sk_...` tokens identically to JWTs without exposing bcrypt hashes or `SecretKeyHash`.
+- **Works today with zero `m-stash` changes, zero stored secrets:** Authenticate the game backend using the app's **admin** m-stash login (a normal 7-day bearer token with `claims.role == "admin"`). `m-dash` accepts `admin`/`service`/`builder`/`operator` as privileged for that `appId` via [`VerifiedPlayer::is_privileged()`](src/auth.rs), scopes the write to the verified `claims.appId`, and requires an explicit `userId`. The same `GET /v1/auth/verify` round-trip that authorizes players authorizes the backend — there is no second credential system to leak or rotate.
+- **Why not an `sk_` secret key?** m-stash's `sk_` is *mutation-only* and is validated **only inside m-stash** on `/v1/shared/resources` writes (`matchesAppSecret`); there is no endpoint for a third party like `m-dash` to verify someone else's `sk_`, and `GET /v1/auth/verify` only accepts HS256 **user JWTs**. Rather than embed a shared secret in `m-dash` (which would reintroduce exactly the cross-service secret the architecture avoids), trusted writes ride the admin identity. See [blog-mstash-auth.md](blog-mstash-auth.md) for the full rationale — why the "missing secret" is a security feature, not a gap.
+- **Optional future `m-stash` addition:** a `POST /v1/auth/verify-secret` endpoint (accepting `Authorization: Bearer sk_...`, calling `matchesAppSecret`, returning `{ active: true, claims: { role: "service", appId } }`) would let `m-dash` verify `sk_` tokens exactly like JWTs — still without `m-dash` ever storing the secret. The `"service"` role is already whitelisted, so no `m-dash` change beyond routing would be needed.
 
 ### 2.4 Recommended Future `m-stash` Enhancements (Non-Blocking)
 

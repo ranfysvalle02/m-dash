@@ -7,6 +7,9 @@ use m_dash::{app, config::Config, stream};
 
 #[tokio::main]
 async fn main() {
+    // Load .env for local runs; a no-op when absent (e.g. in Docker, which injects env).
+    let _ = dotenvy::dotenv();
+
     tracing_subscriber::fmt()
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
         .init();

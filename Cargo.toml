@@ -10,6 +10,7 @@ async-stream = "0.3"
 axum = { version = "0.8", features = ["ws", "macros"] }
 bson = "2"
 dashmap = "6"
+dotenvy = "0.15"
 futures-util = "0.3"
 moka = { version = "0.12", features = ["future", "sync"] }
 mongodb = "3"
