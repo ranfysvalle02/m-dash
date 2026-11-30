@@ -1,8 +1,5 @@
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
@@ -32,7 +29,9 @@ use crate::{
     hub::Hub,
     limits::RateLimiter,
     metrics::Metrics,
-    presence, rooms, sse, studio,
+    presence,
+    rooms::{self, RoomLanes},
+    sse, starters, studio,
     wasm::{self, WasmRuntime},
     ws,
 };
@@ -50,7 +49,11 @@ async fn get_readyz(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
         .await
         .map_err(|e| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "mongo_down", e.to_string()))?;
 
-    if !state.stream_healthy.load(Ordering::SeqCst) {
+    if !state
+        .stream_healthy
+        .iter()
+        .all(|healthy| healthy.load(Ordering::SeqCst))
+    {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "changestream_down",
@@ -156,10 +159,11 @@ pub async fn init_state(
             .max_capacity(20_000)
             .build(),
         hub: Arc::new(Hub::new()),
-        wasm: Arc::new(WasmRuntime::new()?),
+        room_lanes: Arc::new(RoomLanes::default()),
+        wasm: Arc::new(WasmRuntime::with_concurrency(cfg.wasm_concurrency)?),
         limiter: Arc::new(RateLimiter::new()),
         metrics: Arc::new(Metrics::new()),
-        stream_healthy: Arc::new(AtomicBool::new(false)),
+        stream_healthy: Arc::new(Default::default()),
         shutdown_tx,
     })
 }
@@ -179,6 +183,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/mdash-embed.js", get(crate::client::get_mdash_embed_js))
         .route("/mdash.d.ts", get(crate::client::get_mdash_dts))
         // Stateless Studio Control-Plane Bridge (relays to m-stash /v1/builder/*)
+        .route("/play/{id}", get(starters::get_play_starter))
+        .route("/v1/studio/starters", get(starters::get_starters))
         .route("/v1/studio/config", get(studio::get_studio_config))
         .route("/v1/studio/integration.md", get(studio::get_integration_md))
         .route("/v1/studio/auth/signup", post(studio::post_studio_signup))

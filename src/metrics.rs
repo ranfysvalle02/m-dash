@@ -7,6 +7,9 @@ pub struct Metrics {
     pub verify_misses: AtomicU64,
     pub stream_events: AtomicU64,
     pub stream_resets: AtomicU64,
+    pub stream_rebuilds: AtomicU64,
+    pub stream_replay_skips: AtomicU64,
+    pub stream_filter_keys: [AtomicU64; 2],
     pub rate_limited: AtomicU64,
     pub wasm_executions: AtomicU64,
     pub wasm_rejections: AtomicU64,
@@ -28,6 +31,9 @@ impl Metrics {
             verify_misses: AtomicU64::new(0),
             stream_events: AtomicU64::new(0),
             stream_resets: AtomicU64::new(0),
+            stream_rebuilds: AtomicU64::new(0),
+            stream_replay_skips: AtomicU64::new(0),
+            stream_filter_keys: Default::default(),
             rate_limited: AtomicU64::new(0),
             wasm_executions: AtomicU64::new(0),
             wasm_rejections: AtomicU64::new(0),
@@ -55,6 +61,16 @@ impl Metrics {
              # HELP mdash_changestream_resets_total MongoDB change stream resets\n\
              # TYPE mdash_changestream_resets_total counter\n\
              mdash_changestream_resets_total {}\n\
+             # HELP mdash_changestream_rebuilds_total Change stream (re)opens, including interest-filter rebuilds\n\
+             # TYPE mdash_changestream_rebuilds_total counter\n\
+             mdash_changestream_rebuilds_total {}\n\
+             # HELP mdash_changestream_replay_skips_total Duplicate events skipped after a filter rebuild\n\
+             # TYPE mdash_changestream_replay_skips_total counter\n\
+             mdash_changestream_replay_skips_total {}\n\
+             # HELP mdash_changestream_filter_keys Exact rooms, boards, and channels in this node's stream filter\n\
+             # TYPE mdash_changestream_filter_keys gauge\n\
+             mdash_changestream_filter_keys{{feed=\"rooms\"}} {}\n\
+             mdash_changestream_filter_keys{{feed=\"activity\"}} {}\n\
              # HELP mdash_rate_limited_total Requests or frames rejected due to rate limit\n\
              # TYPE mdash_rate_limited_total counter\n\
              mdash_rate_limited_total {}\n\
@@ -73,6 +89,10 @@ impl Metrics {
             self.verify_misses.load(Ordering::Relaxed),
             self.stream_events.load(Ordering::Relaxed),
             self.stream_resets.load(Ordering::Relaxed),
+            self.stream_rebuilds.load(Ordering::Relaxed),
+            self.stream_replay_skips.load(Ordering::Relaxed),
+            self.stream_filter_keys[0].load(Ordering::Relaxed),
+            self.stream_filter_keys[1].load(Ordering::Relaxed),
             self.rate_limited.load(Ordering::Relaxed),
             self.wasm_executions.load(Ordering::Relaxed),
             self.wasm_rejections.load(Ordering::Relaxed),

@@ -44,6 +44,11 @@ pub struct TestCtx {
 /// Boots a mock m-stash + a full m-dash server. Returns `None` when
 /// `MDASH_TEST_MONGO_URI` is unset so tests can skip gracefully.
 pub async fn setup() -> Option<TestCtx> {
+    setup_with(|_| {}).await
+}
+
+/// Like [`setup`], with a hook to adjust the node's config before boot.
+pub async fn setup_with(tweak: impl FnOnce(&mut Config)) -> Option<TestCtx> {
     let mongo_uri = std::env::var("MDASH_TEST_MONGO_URI").ok()?;
 
     let mstash_addr = spawn_mock_mstash().await;
@@ -55,7 +60,7 @@ pub async fn setup() -> Option<TestCtx> {
         DB_SEQ.fetch_add(1, Ordering::SeqCst)
     );
 
-    let cfg = Arc::new(Config {
+    let mut cfg = Config {
         port: 0,
         mongo_uri,
         mongo_db: unique,
@@ -70,9 +75,25 @@ pub async fn setup() -> Option<TestCtx> {
         metrics_token: String::new(),
         require_board_config: false,
         wasm_fuel: 1_000_000,
+        wasm_concurrency: 4,
+        stream_filter_interest: true,
+        stream_rebuild_interval: Duration::from_millis(150),
+        stream_filter_max_keys: 5_000,
         instance_id: "dash-test".into(),
-    });
+    };
+    tweak(&mut cfg);
+    Some(boot(Arc::new(cfg)).await)
+}
 
+/// Boots another m-dash node on the same database and m-stash, like a second
+/// replica behind a load balancer.
+pub async fn add_node(ctx: &TestCtx, instance_id: &str) -> TestCtx {
+    let mut cfg = (*ctx.state.cfg).clone();
+    cfg.instance_id = instance_id.into();
+    boot(Arc::new(cfg)).await
+}
+
+async fn boot(cfg: Arc<Config>) -> TestCtx {
     let (shutdown_tx, _) = broadcast::channel::<()>(1);
     let state = app::init_state(cfg.clone(), shutdown_tx.clone())
         .await
@@ -90,11 +111,11 @@ pub async fn setup() -> Option<TestCtx> {
     // Give the change stream a moment to open before tests publish events.
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    Some(TestCtx {
+    TestCtx {
         base: format!("http://{addr}"),
         state,
         _shutdown_tx: shutdown_tx,
-    })
+    }
 }
 
 #[derive(Clone, Default)]

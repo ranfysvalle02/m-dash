@@ -557,6 +557,26 @@
     }
     .chip button:hover { color: var(--coral); }
 
+    /* Starter games */
+    .starter-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+      gap: 14px;
+    }
+    .starter-card {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 18px;
+      border-radius: 16px;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+    }
+    .starter-card h3 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: -0.01em; }
+    .starter-card .chip-list { margin: 0; }
+    .starter-card .hint { margin: 0; }
+    .starter-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: auto; }
+
     .banner {
       padding: 13px 16px;
       border-radius: 12px;
@@ -723,6 +743,7 @@
         ownerEmails: [],
         hooks: [],
         wasmTemplates: [],
+        starters: [],
         wasmDraft: {
           mode: "duel",
           name: "Race to 21 — Turn-Alternating Duel",
@@ -861,12 +882,14 @@
 
       async function bootstrap() {
         try {
-          const [cfg, tplRes] = await Promise.all([
+          const [cfg, tplRes, startersRes] = await Promise.all([
             studioApi("GET", "/v1/studio/config"),
             studioApi("GET", "/v1/studio/wasm-templates").catch(() => ({ data: [] })),
+            studioApi("GET", "/v1/studio/starters").catch(() => ({ data: [] })),
           ]);
           state.config = cfg;
           state.wasmTemplates = Array.isArray(tplRes.data) ? tplRes.data : [];
+          state.starters = Array.isArray(startersRes.data) ? startersRes.data : [];
           if (state.wasmTemplates[0] && !state.wasmDraft.wat) {
             applyTemplateToDraft(state.wasmTemplates[0]);
           }
@@ -1286,6 +1309,104 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
         `;
       }
 
+      function renderStartersTab(app) {
+        if (!state.starters.length) {
+          return `<div class="card"><p class="hint" style="margin:0">Starter games are unavailable on this m-dash.</p></div>`;
+        }
+        const cards = state.starters.map((s) => {
+          const refereeNote = !s.referee
+            ? "No referee needed."
+            : state.hooks.some((h) => h.mode === s.mode)
+              ? `Referee live on <code style="font-family:var(--font-mono)">${esc(s.mode)}</code>.`
+              : `Play deploys its referee to <code style="font-family:var(--font-mono)">${esc(s.mode)}</code> for you.`;
+          return `
+            <div class="starter-card">
+              <h3>${esc(s.name)}</h3>
+              <p class="hint">${esc(s.tagline)}</p>
+              <div class="chip-list">${s.features.map((f) => `<span class="chip">${esc(f)}</span>`).join("")}</div>
+              <p class="hint">${refereeNote}</p>
+              <div class="starter-actions">
+                <button class="btn btn-sm btn-primary" data-starter-play="${esc(s.id)}">▶ Play</button>
+                <button class="btn btn-sm btn-cyan" data-starter-codepen="${esc(s.id)}">Open in CodePen</button>
+                <button class="btn btn-sm" data-starter-download="${esc(s.id)}">Download .html</button>
+              </div>
+            </div>
+          `;
+        }).join("");
+        return `
+          <div class="card" style="display:flex;flex-direction:column;gap:16px">
+            <div>
+              <div class="section-title"><h3>Playable in one click, remixable in one file</h3></div>
+              <p class="hint" style="margin:0">Each starter is a complete single-page HTML game on the one-tag embed, wired to <strong>${esc(app.displayName || app.slug)}</strong>. Press <strong>Play</strong>, then open the same link in a second tab to play against yourself. <strong>Open in CodePen</strong> drops it into a live editor with your key filled in; <strong>Download</strong> gives you the file to ship anywhere.</p>
+            </div>
+            <div class="starter-grid">${cards}</div>
+          </div>
+        `;
+      }
+
+      function starterHtml(starter, app) {
+        return starter.html
+          .replaceAll("__MDASH_URL__", window.location.origin)
+          .replaceAll("__APP_KEY__", app.publishableKey);
+      }
+
+      // Makes a starter playable from `origin`: allows that browser origin for player
+      // logins and deploys the starter's referee if its room mode has none yet.
+      async function prepareStarter(app, starter, origin) {
+        const origins = app.allowedOrigins || [];
+        if (!origins.includes(origin)) {
+          await studioApi("PATCH", `/v1/studio/apps/${encodeURIComponent(app.id)}`, {
+            allowedOrigins: [...origins, origin],
+          });
+          await refreshApps(app.id);
+          toast(`Allowed ${origin} for player logins`);
+        }
+        if (!starter.referee) return;
+        const existing = state.hooks.find((h) => h.mode === starter.mode);
+        const tpl = state.wasmTemplates.find((t) => t.id === starter.referee);
+        if (!tpl) throw new Error(`Referee template '${starter.referee}' is unavailable`);
+        if (existing && existing.name === tpl.name) return;
+        if (existing && !confirm(`Rooms in '${starter.mode}' already use the referee "${existing.name}". Replace it with "${tpl.name}"?`)) {
+          return;
+        }
+        await studioApi(
+          "PUT",
+          `/v1/studio/apps/${encodeURIComponent(app.id)}/hooks/${encodeURIComponent(starter.mode)}`,
+          { name: tpl.name, wat: tpl.wat, enforcePolicy: true, initialState: tpl.initialState }
+        );
+        await loadInspectorExtras(app.id);
+        toast(`Deployed "${tpl.name}" to '${starter.mode}' rooms`);
+      }
+
+      // CodePen's prefill API takes separate HTML, CSS, and JS panels.
+      function submitToCodePen(starter, app, target) {
+        const doc = new DOMParser().parseFromString(starterHtml(starter, app), "text/html");
+        const css = [...doc.querySelectorAll("style")].map((el) => el.textContent.trim()).join("\n\n");
+        const inline = [...doc.querySelectorAll("script:not([src])")];
+        const js = inline.map((el) => el.textContent.trim()).join("\n\n");
+        inline.forEach((el) => el.remove());
+        const embed = doc.querySelector('script[src$="/mdash-embed.js"]').outerHTML;
+        const form = document.createElement("form");
+        form.method = "POST";
+        form.action = "https://codepen.io/pen/define";
+        form.target = target;
+        const field = document.createElement("input");
+        field.type = "hidden";
+        field.name = "data";
+        field.value = JSON.stringify({
+          title: `${starter.name} · m-dash`,
+          description: starter.tagline,
+          html: `${embed}\n\n${doc.body.innerHTML.trim()}`,
+          css,
+          js,
+          editors: "101",
+        });
+        form.append(field);
+        document.body.append(form);
+        form.submit();
+        form.remove();
+      }
+
       function renderBenchLogs() {
         if (!state.bench.logs.length) {
           return `<div style="color:var(--text-muted)">Real-time frames (WebSocket acks, scores, room state, chat) will appear here…</div>`;
@@ -1652,12 +1773,14 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
 
               <div class="tabs">
                 <button type="button" class="tab-btn ${state.activeTab === "embed" ? "active" : ""}" data-tab="embed">1-Tag Embed & AI Kit</button>
+                <button type="button" class="tab-btn ${state.activeTab === "starters" ? "active" : ""}" data-tab="starters">Starter Games</button>
                 <button type="button" class="tab-btn ${state.activeTab === "wasm" ? "active" : ""}" data-tab="wasm">WASM Referees</button>
                 <button type="button" class="tab-btn ${state.activeTab === "bench" ? "active" : ""}" data-tab="bench">Live Testbench</button>
                 <button type="button" class="tab-btn ${state.activeTab === "access" ? "active" : ""}" data-tab="access">Origins & Access</button>
               </div>
 
               ${state.activeTab === "embed" ? renderEmbedTab(app) : ""}
+              ${state.activeTab === "starters" ? renderStartersTab(app) : ""}
               ${state.activeTab === "wasm" ? renderWasmTab() : ""}
               ${state.activeTab === "bench" ? renderTestbenchTab(app) : ""}
               ${state.activeTab === "access" ? renderAccessTab(app) : ""}
@@ -1956,6 +2079,50 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
           btn.onclick = () => {
             state.snippetMode = btn.getAttribute("data-snippet-mode");
             render();
+          };
+        });
+
+        // Starter games. Popups open synchronously (inside the click) so browsers
+        // don't block them while setup requests are in flight.
+        const starterById = (id) => state.starters.find((s) => s.id === id);
+        document.querySelectorAll("[data-starter-play]").forEach((btn) => {
+          btn.onclick = async () => {
+            const starter = starterById(btn.getAttribute("data-starter-play"));
+            const win = window.open("", "_blank");
+            try {
+              await prepareStarter(app, starter, window.location.origin);
+              win.location.href = `/play/${encodeURIComponent(starter.id)}?app=${encodeURIComponent(app.publishableKey)}`;
+              render();
+            } catch (err) {
+              win?.close();
+              toast(err.message, true);
+            }
+          };
+        });
+        document.querySelectorAll("[data-starter-codepen]").forEach((btn) => {
+          btn.onclick = async () => {
+            const starter = starterById(btn.getAttribute("data-starter-codepen"));
+            const target = `codepen-${starter.id}-${Date.now()}`;
+            const win = window.open("", target);
+            try {
+              // CodePen runs previews on https://cdpn.io.
+              await prepareStarter(app, starter, "https://cdpn.io");
+              submitToCodePen(starter, app, target);
+              render();
+            } catch (err) {
+              win?.close();
+              toast(err.message, true);
+            }
+          };
+        });
+        document.querySelectorAll("[data-starter-download]").forEach((btn) => {
+          btn.onclick = () => {
+            const starter = starterById(btn.getAttribute("data-starter-download"));
+            const url = URL.createObjectURL(new Blob([starterHtml(starter, app)], { type: "text/html" }));
+            const link = Object.assign(document.createElement("a"), { href: url, download: `${starter.id}.html` });
+            link.click();
+            URL.revokeObjectURL(url);
+            toast(`Downloaded ${starter.id}.html. Add the origin you host it on in Origins & Access.`);
           };
         });
 

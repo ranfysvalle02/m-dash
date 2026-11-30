@@ -15,7 +15,7 @@ use crate::{
     chat::authorize_channel,
     config::{AppState, MAX_SUBS_PER_CONN},
     error::ApiError,
-    hub::{ConnId, ReplayOutcome},
+    hub::{ConnId, Frame, ReplayOutcome},
 };
 
 #[derive(Clone, Debug)]
@@ -117,25 +117,32 @@ pub async fn get_live_sse(
         ));
     }
 
-    let (tx, mut rx) = mpsc::channel::<String>(256);
+    let (tx, mut rx) = mpsc::channel::<Frame>(256);
     let mut subs = HashSet::new();
     for ch in &ticket.channels {
-        state
-            .hub
-            .subscribe(&ticket.player.app_id, ch, conn_id, tx.clone());
+        state.hub.subscribe(
+            &ticket.player.app_id,
+            ch,
+            conn_id,
+            &ticket.player.uid,
+            tx.clone(),
+        );
         subs.insert(ch.clone());
     }
+    drop(tx);
 
-    let mut replayed: Vec<(String, String)> = Vec::new();
+    let mut replayed: Vec<Frame> = Vec::new();
     let mut replay_gap = false;
     if let Some(ref last_id) = last_event_id {
         let mut matched_any = false;
         for ch in &ticket.channels {
-            if let ReplayOutcome::Replayed(evs) =
-                state.hub.replay_since(&ticket.player.app_id, ch, last_id)
+            if let ReplayOutcome::Replayed(frames) =
+                state
+                    .hub
+                    .replay_since(&ticket.player.app_id, ch, last_id, &ticket.player.uid)
             {
                 matched_any = true;
-                replayed.extend(evs);
+                replayed.extend(frames);
             }
         }
         if !matched_any {
@@ -143,14 +150,22 @@ pub async fn get_live_sse(
         }
         // MongoDB resume-token `_data` strings sort monotonically, so ordering by
         // eventId restores chronological order across channels before replay.
-        replayed.sort_by(|a, b| a.0.cmp(&b.0));
+        replayed.sort_by(|a, b| a.event_id.cmp(&b.event_id));
     }
 
     state.metrics.active_sse.fetch_add(1, Ordering::Relaxed);
-    let cleanup_state = state.clone();
-    let player = ticket.player.clone();
+    // Dropping the response stream (client disconnect) runs this guard, so hub
+    // subscriptions and the per-user connection slot are always released.
+    let guard = SseConnGuard {
+        state: state.clone(),
+        app_id: ticket.player.app_id.clone(),
+        uid: ticket.player.uid.clone(),
+        conn_id,
+        subs,
+    };
 
     let stream = async_stream::stream! {
+        let _guard = guard;
         let ready = json!({ "op": "ack", "ok": true, "channels": ticket.channels }).to_string();
         yield Ok(SseEvent::default().event("ready").data(ready));
 
@@ -167,31 +182,53 @@ pub async fn get_live_sse(
                 yield Ok(SseEvent::default().event("resync").data(resync));
             }
         } else {
-            for (eid, msg) in replayed {
-                seen_ids.insert(eid.clone());
-                let parsed: Value = serde_json::from_str(&msg).unwrap_or(Value::Null);
-                let ev_name = parsed["event"].as_str().unwrap_or("event");
-                yield Ok(SseEvent::default().event(ev_name).id(eid).data(msg));
-            }
-        }
-
-        while let Some(msg) = rx.recv().await {
-            let parsed: Value = serde_json::from_str(&msg).unwrap_or(Value::Null);
-            if let Some(eid) = parsed["eventId"].as_str() {
-                if seen_ids.remove(eid) {
-                    continue;
+            for frame in replayed {
+                if let Some(eid) = &frame.event_id {
+                    seen_ids.insert(eid.clone());
                 }
-                let ev_name = parsed["event"].as_str().unwrap_or("event");
-                yield Ok(SseEvent::default().event(ev_name).id(eid).data(msg));
-            } else {
-                let ev_name = parsed["event"].as_str().unwrap_or("event");
-                yield Ok(SseEvent::default().event(ev_name).data(msg));
+                yield Ok(to_sse_event(&frame));
             }
         }
 
-        cleanup_state.hub.unregister_conn(&player.app_id, &player.uid, conn_id, &subs);
-        cleanup_state.metrics.active_sse.fetch_sub(1, Ordering::Relaxed);
+        while let Some(frame) = rx.recv().await {
+            if let Some(eid) = &frame.event_id
+                && seen_ids.remove(eid)
+            {
+                continue;
+            }
+            yield Ok(to_sse_event(&frame));
+        }
     };
 
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+fn to_sse_event(frame: &Frame) -> SseEvent {
+    let mut ev = SseEvent::default()
+        .event(frame.event.as_deref().unwrap_or("event"))
+        .data(frame.json.as_str());
+    if let Some(id) = &frame.event_id {
+        ev = ev.id(id.as_ref());
+    }
+    ev
+}
+
+struct SseConnGuard {
+    state: AppState,
+    app_id: String,
+    uid: String,
+    conn_id: ConnId,
+    subs: HashSet<String>,
+}
+
+impl Drop for SseConnGuard {
+    fn drop(&mut self) {
+        self.state
+            .hub
+            .unregister_conn(&self.app_id, &self.uid, self.conn_id, &self.subs);
+        self.state
+            .metrics
+            .active_sse
+            .fetch_sub(1, Ordering::Relaxed);
+    }
 }

@@ -13,6 +13,7 @@ RUN mkdir -p src \
     && rm -rf src
 
 COPY src ./src
+COPY starters ./starters
 RUN touch src/lib.rs src/main.rs && (cargo build --release --locked 2>/dev/null || cargo build --release)
 
 FROM debian:bookworm-slim AS runtime

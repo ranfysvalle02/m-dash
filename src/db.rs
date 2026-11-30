@@ -3,7 +3,6 @@ use std::{collections::HashSet, time::Duration};
 use bson::{Bson, Document, doc};
 use mongodb::{Database, IndexModel, options::IndexOptions};
 use serde_json::Value;
-use tracing::warn;
 
 pub fn sanitize_doc_for_wire(doc: &Document) -> Value {
     let mut val: Value = bson::from_document(doc.clone()).unwrap_or(Value::Null);
@@ -33,17 +32,14 @@ pub fn extract_member_uids(room_doc: &Document) -> HashSet<String> {
 }
 
 pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
-    // Enable change stream pre-images on `rooms` so kick/leave diffs and deletes carry before-state
+    // Room events need images: pre-images for kick/leave diffs, and exact
+    // per-event post-images so every `room.updated` carries its own version.
     let _ = db.create_collection("rooms").await;
-    if let Err(e) = db
-        .run_command(doc! {
-            "collMod": "rooms",
-            "changeStreamPreAndPostImages": { "enabled": true }
-        })
-        .await
-    {
-        warn!("Could not enable changeStreamPreAndPostImages on rooms: {e}");
-    }
+    db.run_command(doc! {
+        "collMod": "rooms",
+        "changeStreamPreAndPostImages": { "enabled": true }
+    })
+    .await?;
 
     // board_configs
     let board_configs = db.collection::<Document>("board_configs");
@@ -63,16 +59,11 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
         )
         .await?;
 
+    // Fan-out collections are channel-addressed: `_id` is the route (see
+    // routing.rs), so it doubles as the natural-key unique index.
+
     // scores
     let scores = db.collection::<Document>("scores");
-    scores
-        .create_index(
-            IndexModel::builder()
-                .keys(doc! { "appId": 1, "board": 1, "period": 1, "userId": 1 })
-                .options(IndexOptions::builder().unique(true).build())
-                .build(),
-        )
-        .await?;
     scores
         .create_index(
             IndexModel::builder()
@@ -102,14 +93,6 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
 
     // rooms
     let rooms = db.collection::<Document>("rooms");
-    rooms
-        .create_index(
-            IndexModel::builder()
-                .keys(doc! { "appId": 1, "code": 1 })
-                .options(IndexOptions::builder().unique(true).build())
-                .build(),
-        )
-        .await?;
     rooms
         .create_index(
             IndexModel::builder()
@@ -161,14 +144,6 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
 
     // presence
     let presence = db.collection::<Document>("presence");
-    presence
-        .create_index(
-            IndexModel::builder()
-                .keys(doc! { "appId": 1, "userId": 1 })
-                .options(IndexOptions::builder().unique(true).build())
-                .build(),
-        )
-        .await?;
     presence
         .create_index(
             IndexModel::builder()

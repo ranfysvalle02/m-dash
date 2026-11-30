@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Reaction Rush · m-dash starter</title>
+  <!--
+    One tag wires window.mStash (player accounts) and window.mDash (live multiplayer).
+    Opened from m-dash Studio → Starter Games, both values are filled in for you.
+    Otherwise replace __MDASH_URL__ (e.g. https://dash.example.com) and __APP_KEY__ (pk_…).
+  -->
+  <script src="__MDASH_URL__/mdash-embed.js" data-app-key="__APP_KEY__" data-persist="session"></script>
+  <style>
+    :root {
+      --bg: #07080d; --panel: rgba(255, 255, 255, 0.045); --line: rgba(255, 255, 255, 0.09);
+      --text: #eef1f7; --muted: #8b93a7; --pink: #ff4fd8; --cyan: #22d3ee; --mint: #00ed64; --sun: #ffb547; --coral: #ff5d6c;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; padding: 24px;
+      background:
+        radial-gradient(1000px 560px at 50% -20%, rgba(255, 181, 71, 0.13), transparent 60%),
+        radial-gradient(800px 500px at 110% 30%, rgba(255, 79, 216, 0.12), transparent 60%),
+        var(--bg);
+      color: var(--text); font: 15px/1.5 Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    .app { width: min(980px, 100%); margin: 0 auto; display: grid; gap: 16px; }
+    .brand { display: flex; align-items: center; justify-content: space-between; color: var(--muted); font-size: 13px; }
+    .brand b { color: var(--mint); font-weight: 600; letter-spacing: 0.02em; }
+    h1 {
+      margin: 0; font-size: 30px; letter-spacing: -0.02em;
+      background: linear-gradient(120deg, var(--sun), var(--pink)); -webkit-background-clip: text; background-clip: text; color: transparent;
+    }
+    h2 { margin: 0 0 12px; font-size: 14px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+    .card { background: var(--panel); border: 1px solid var(--line); border-radius: 20px; padding: 20px; backdrop-filter: blur(14px); }
+    .grid { display: grid; grid-template-columns: 1.4fr 1fr; gap: 16px; }
+    @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } }
+    .status { min-height: 24px; color: var(--muted); }
+    .status[data-tone="good"] { color: var(--mint); }
+    .status[data-tone="warn"] { color: var(--sun); }
+    button { font: inherit; cursor: pointer; border-radius: 12px; border: 1px solid var(--line); background: transparent; color: var(--text); padding: 11px 16px; }
+    .primary { border: 0; font-weight: 700; color: #07080d; background: linear-gradient(135deg, var(--sun), var(--pink)); }
+    input { font: inherit; width: 100%; padding: 11px 13px; border-radius: 12px; border: 1px solid var(--line); background: rgba(0, 0, 0, 0.3); color: var(--text); }
+    details { color: var(--muted); margin-top: 14px; }
+    details form { display: grid; gap: 10px; margin-top: 12px; }
+    .pad {
+      width: 100%; height: 300px; border-radius: 20px; border: 0; text-align: center;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+      font-size: 28px; font-weight: 800; color: #07080d; user-select: none; transition: background 0.08s;
+      background: linear-gradient(135deg, rgba(34, 211, 238, 0.85), rgba(255, 79, 216, 0.85));
+    }
+    .pad small { display: block; font-size: 14px; font-weight: 600; opacity: 0.75; }
+    .pad[data-phase="wait"] { background: var(--coral); }
+    .pad[data-phase="go"] { background: var(--mint); }
+    .best { margin-top: 12px; color: var(--muted); font-size: 14px; }
+    .best strong { color: var(--text); }
+    ol { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+    ol li { display: flex; justify-content: space-between; padding: 8px 12px; border-radius: 10px; background: rgba(255, 255, 255, 0.03); }
+    ol li.me { outline: 1px solid rgba(0, 237, 100, 0.4); }
+    ol li span:first-child { color: var(--muted); }
+    .feed { min-height: 22px; font-size: 13px; color: var(--sun); margin-top: 10px; }
+    .chat { display: grid; gap: 10px; }
+    .messages { height: 180px; overflow-y: auto; display: grid; align-content: start; gap: 4px; font-size: 14px; }
+    .messages b { color: var(--cyan); font-weight: 600; }
+    .chat form { display: flex; gap: 8px; }
+    .side { display: grid; gap: 16px; align-content: start; }
+    .muted { color: var(--muted); font-size: 13px; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <main class="app">
+    <div class="brand"><span><b>m-dash</b> starter</span><span id="who"></span></div>
+    <h1>Reaction Rush</h1>
+
+    <section class="card" data-view="setup" hidden>
+      <p>This starter needs your game key. Open it from <strong>m-dash Studio → Starter Games</strong>,
+        or set <code>src</code> and <code>data-app-key</code> on the m-dash script tag.</p>
+    </section>
+
+    <section class="card" data-view="auth" hidden>
+      <p class="muted">Wait for green, tap as fast as you can, and watch the global leaderboard update live for everyone.</p>
+      <button class="primary" id="guest">Play as guest</button>
+      <details>
+        <summary>Sign in with an account</summary>
+        <form id="login">
+          <input id="email" type="email" placeholder="Email" required autocomplete="email" />
+          <input id="password" type="password" placeholder="Password" required minlength="12" autocomplete="current-password" />
+          <button>Sign in</button>
+        </form>
+      </details>
+    </section>
+
+    <section class="grid" data-view="game" hidden>
+      <div class="card">
+        <button class="pad" id="pad" data-phase="idle">Tap to start<small>or press space</small></button>
+        <div class="best">Your best: <strong id="best">–</strong> · <button id="signout" style="padding:4px 10px">Sign out</button></div>
+        <div class="feed" id="feed" aria-live="polite"></div>
+      </div>
+      <div class="side">
+        <div class="card"><h2>Fastest hands · live</h2><ol id="top"></ol></div>
+        <div class="card chat">
+          <h2>Global chat</h2>
+          <div class="messages" id="messages"></div>
+          <form id="chat"><input id="text" maxlength="500" placeholder="Talk trash politely…" autocomplete="off" /><button>Send</button></form>
+        </div>
+      </div>
+    </section>
+
+    <p class="status" id="status" aria-live="polite"></p>
+  </main>
+
+  <script>
+    const BOARD = "reaction";
+    const CHAT = "global";
+    // The default board keeps each player's highest score, so store 1000 − ms (higher is faster).
+    const toScore = (ms) => 1000 - ms;
+    const toMs = (score) => Math.round(1000 - score);
+
+    const $ = (sel) => document.querySelector(sel);
+    const view = (name) => document.querySelectorAll("[data-view]").forEach((el) => (el.hidden = el.dataset.view !== name));
+    function say(text, tone = "") {
+      $("#status").textContent = text;
+      $("#status").dataset.tone = tone;
+    }
+
+    // ---- Player identity (m-stash) ---------------------------------------
+    const ID_KEY = `m-dash-starter:${window.mDash?.appKey}`;
+    const me = () => JSON.parse(sessionStorage.getItem(ID_KEY) || "null");
+    function remember(res, fallbackName) {
+      const player = { uid: res.user?.id ?? null, name: res.namespace?.slug ?? fallbackName };
+      sessionStorage.setItem(ID_KEY, JSON.stringify(player));
+      return player;
+    }
+    async function playAsGuest() {
+      for (let attempt = 0; ; attempt++) {
+        const name = `guest-${Math.random().toString(36).slice(2, 7)}`;
+        try {
+          const res = await mStash.signup({ email: `${name}@guest.m-dash.dev`, password: crypto.randomUUID(), username: name });
+          return remember(res, name);
+        } catch (err) {
+          if (err.status !== 409 || attempt === 2) throw err;
+        }
+      }
+    }
+    function signOut(message = "") {
+      mStash.logout();
+      sessionStorage.removeItem(ID_KEY);
+      view("auth");
+      say(message);
+    }
+    function fail(err) {
+      if (err.status === 401) return signOut("Your session expired. Sign in again.");
+      say(err.message, "warn");
+    }
+
+    // ---- Live leaderboard + chat -----------------------------------------
+    let player = null;
+
+    async function start() {
+      player = me();
+      $("#who").textContent = player.name;
+      view("game");
+      say("");
+      try {
+        await Promise.all([mDash.subscribe(`board:${BOARD}`), mDash.subscribe(CHAT)]);
+        await Promise.all([refreshTop(), loadChat(), loadBest()]);
+      } catch (err) {
+        fail(err);
+      }
+    }
+
+    async function refreshTop() {
+      const { entries } = await mDash.boards.top(BOARD, { limit: 10 });
+      $("#top").replaceChildren(...(entries.length ? entries : [null]).map((entry) => {
+        const li = document.createElement("li");
+        if (!entry) {
+          li.textContent = "No times yet. Be the first.";
+          return li;
+        }
+        li.className = entry.username === player.name ? "me" : "";
+        li.innerHTML = `<span>#${entry.rank} ${escapeHtml(entry.username)}</span><strong>${toMs(entry.score)} ms</strong>`;
+        return li;
+      }));
+    }
+
+    async function loadBest() {
+      const { entry } = await mDash.boards.me(BOARD);
+      $("#best").textContent = entry ? `${toMs(entry.score)} ms` : "–";
+    }
+
+    async function loadChat() {
+      const { messages } = await mDash.chat.history(CHAT, 30);
+      $("#messages").replaceChildren();
+      messages.forEach(addMessage);
+    }
+
+    function addMessage(msg) {
+      const line = document.createElement("div");
+      line.innerHTML = `<b>${escapeHtml(msg.senderName)}</b> ${escapeHtml(msg.text)}`;
+      $("#messages").append(line);
+      $("#messages").scrollTop = $("#messages").scrollHeight;
+    }
+
+    function escapeHtml(text) {
+      return String(text ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+    }
+
+    // ---- The game: wait for green, then tap ------------------------------
+    let phase = "idle";
+    let goAt = 0;
+    let timer = null;
+
+    function setPad(next, label, hint = "") {
+      phase = next;
+      $("#pad").dataset.phase = next;
+      $("#pad").innerHTML = `${label}${hint ? `<small>${hint}</small>` : ""}`;
+    }
+
+    async function tap() {
+      if (phase === "idle" || phase === "result") {
+        setPad("wait", "Wait for green…");
+        timer = setTimeout(() => {
+          goAt = performance.now();
+          setPad("go", "TAP!");
+        }, 1200 + Math.random() * 2600);
+      } else if (phase === "wait") {
+        clearTimeout(timer);
+        setPad("result", "Too soon!", "tap to try again");
+      } else if (phase === "go") {
+        const ms = Math.round(performance.now() - goAt);
+        setPad("result", `${ms} ms`, "tap to go again");
+        if (ms < 1000) submit(ms);
+      }
+    }
+
+    async function submit(ms) {
+      try {
+        const { improved, rank } = await mDash.boards.submit(BOARD, toScore(ms));
+        if (improved) {
+          $("#best").textContent = `${ms} ms`;
+          say(`New personal best! You're #${rank}.`, "good");
+        }
+      } catch (err) {
+        fail(err);
+      }
+    }
+
+    // ---- Wiring -----------------------------------------------------------
+    $("#pad").addEventListener("pointerdown", tap);
+    document.addEventListener("keydown", (event) => {
+      if (event.code === "Space" && document.activeElement?.tagName !== "INPUT" && !$("#pad").closest("[hidden]")) {
+        event.preventDefault();
+        tap();
+      }
+    });
+    $("#chat").onsubmit = (event) => {
+      event.preventDefault();
+      const text = $("#text").value.trim();
+      if (!text) return;
+      $("#text").value = "";
+      mDash.chat.send(CHAT, text).catch(fail);
+    };
+    $("#guest").onclick = () => playAsGuest().then(start).catch(fail);
+    $("#login").onsubmit = (event) => {
+      event.preventDefault();
+      mStash.login({ email: $("#email").value, password: $("#password").value })
+        .then((res) => remember(res, $("#email").value.split("@")[0]))
+        .then(start)
+        .catch(fail);
+    };
+    $("#signout").onclick = () => signOut();
+
+    if (!window.mDash) view("setup");
+    else {
+      // Every player's new best fans out to everyone watching the board, in real time.
+      mDash.on(`board:${BOARD}:board.score`, (entry) => {
+        $("#feed").textContent = `⚡ ${entry.username} is at ${toMs(entry.score)} ms`;
+        refreshTop().catch(() => {});
+      });
+      mDash.on(`${CHAT}:chat.message`, addMessage);
+      mDash.on("resync", () => player && Promise.all([refreshTop(), loadChat()]).catch(() => {}));
+      mStash.token && me() ? start() : view("auth");
+    }
+  </script>
+</body>
+</html>

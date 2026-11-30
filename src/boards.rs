@@ -18,6 +18,7 @@ use crate::{
     config::{AppState, MAX_BOARD_META_BYTES, bson_after, bson_now, now_unix_secs},
     db::sanitize_doc_for_wire,
     error::ApiError,
+    routing,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -308,13 +309,8 @@ pub async fn post_board_score(
     };
 
     let (period, expires_at) = resolve_period_and_expiry(&cfg.reset, cfg.retain_periods, None);
-    let scores: Collection<Document> = state.db.collection("scores");
-    let filter = doc! {
-        "appId": &player.app_id,
-        "board": &board,
-        "period": &period,
-        "userId": &target_uid,
-    };
+    let scores: Collection<Document> = state.db.collection(routing::SCORES);
+    let filter = doc! { "_id": routing::score_id(&player.app_id, &board, &period, &target_uid) };
 
     let now = bson_now();
     let mut set_doc = doc! {
@@ -458,7 +454,7 @@ async fn fetch_board_top_internal(
     let offset = q.offset.unwrap_or(0);
     let sort_dir = if cfg.order == "asc" { 1 } else { -1 };
 
-    let scores: Collection<Document> = state.db.collection("scores");
+    let scores: Collection<Document> = state.db.collection(routing::SCORES);
     let mut cursor = scores
         .find(doc! { "appId": app_id, "board": board, "period": &period })
         .sort(doc! { "score": sort_dir, "updatedAt": 1 })
@@ -492,7 +488,7 @@ pub async fn get_board_me(
     let cfg = load_board_config(&state, &player.app_id, &board).await?;
     let (period, _) =
         resolve_period_and_expiry(&cfg.reset, cfg.retain_periods, q.period.as_deref());
-    let scores: Collection<Document> = state.db.collection("scores");
+    let scores: Collection<Document> = state.db.collection(routing::SCORES);
 
     let total = scores
         .count_documents(doc! { "appId": &player.app_id, "board": &board, "period": &period })
@@ -500,12 +496,7 @@ pub async fn get_board_me(
         .map_err(|e| ApiError::internal(e.to_string()))?;
 
     let entry_doc = scores
-        .find_one(doc! {
-            "appId": &player.app_id,
-            "board": &board,
-            "period": &period,
-            "userId": &player.uid,
-        })
+        .find_one(doc! { "_id": routing::score_id(&player.app_id, &board, &period, &player.uid) })
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
 
@@ -551,15 +542,10 @@ pub async fn get_board_around(
         resolve_period_and_expiry(&cfg.reset, cfg.retain_periods, q.period.as_deref());
     let radius = q.radius.unwrap_or(5).clamp(1, 25) as u64;
     let sort_dir = if cfg.order == "asc" { 1 } else { -1 };
-    let scores: Collection<Document> = state.db.collection("scores");
+    let scores: Collection<Document> = state.db.collection(routing::SCORES);
 
     let Some(me_doc) = scores
-        .find_one(doc! {
-            "appId": &player.app_id,
-            "board": &board,
-            "period": &period,
-            "userId": &player.uid,
-        })
+        .find_one(doc! { "_id": routing::score_id(&player.app_id, &board, &period, &player.uid) })
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
     else {

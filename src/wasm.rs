@@ -6,24 +6,28 @@ use std::{
 use axum::{
     Json,
     extract::{Path, State},
+    http::StatusCode,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bson::{Binary, Bson, Document, doc, spec::BinarySubtype};
 use futures_util::StreamExt;
 use moka::sync::Cache as SyncCache;
 use mongodb::{Collection, options::ReplaceOptions};
+use rand::{RngCore, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 use wasmtime::{
-    Caller, Config as WasmConfig, Engine, Extern, Linker, Memory, Module, Store, StoreLimits,
-    StoreLimitsBuilder,
+    Caller, Config as WasmConfig, Engine, Extern, InstanceAllocationStrategy, InstancePre, Linker,
+    Memory, Module, PoolingAllocationConfig, Store, StoreLimits, StoreLimitsBuilder,
 };
 
 use crate::{
     auth::AuthedUser,
     config::{AppState, MAX_ROOM_STATE_BYTES, bson_now},
     error::ApiError,
+    projection::{PRIVATE_KEY, SECRET_KEY, project_state},
 };
 
 pub const MAX_WASM_BYTES: usize = 256 * 1024;
@@ -34,6 +38,8 @@ const MAX_WASM_OUTPUT_BYTES: usize = 40 * 1024;
 const MAX_BOARD_CELLS: usize = 4096;
 const MAX_KEY_BYTES: usize = 64;
 const MAX_REJECT_BYTES: usize = 256;
+const MAX_OBJECT_KEYS: usize = 256;
+const EXEC_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub struct ActiveHookMeta {
@@ -68,6 +74,8 @@ pub struct ActionExecContext {
     pub state_version: i64,
     pub current_state: Value,
     pub action: Value,
+    /// Seeds `mdash.random_u32`; fresh per live action, fixed in tests/simulator replays.
+    pub seed: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -80,31 +88,149 @@ pub struct ActionVerdict {
 
 struct HookHostState {
     limits: StoreLimits,
-    input_json: Vec<u8>,
+    memory: Option<Memory>,
+    /// Serialized lazily: most referees only use the typed getters, so the full
+    /// input document is built only if the guest calls `input_len`/`read_input`.
+    input_json: Option<Arc<[u8]>>,
+    input_meta: InputMeta,
     caller_seat: i32,
     member_count: i32,
+    members: Vec<String>,
+    rng: StdRng,
     action: Value,
     working_state: Value,
-    state_dirty: bool,
     explicit_output: Option<Value>,
     next_room_status: Option<String>,
     rejected_reason: Option<String>,
 }
 
+struct InputMeta {
+    room_code: String,
+    mode: String,
+    host_id: String,
+    caller_id: String,
+    caller_username: String,
+    state_version: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InputView<'a> {
+    room_code: &'a str,
+    mode: &'a str,
+    host_id: &'a str,
+    caller_id: &'a str,
+    caller_username: &'a str,
+    caller_seat: i32,
+    member_count: i32,
+    members: &'a [String],
+    state_version: i64,
+    state: &'a Value,
+    action: &'a Value,
+}
+
+impl HookHostState {
+    /// Must run before the first state mutation so the guest sees the pre-action state.
+    fn ensure_input(&mut self) -> Arc<[u8]> {
+        if let Some(bytes) = &self.input_json {
+            return bytes.clone();
+        }
+        let view = InputView {
+            room_code: &self.input_meta.room_code,
+            mode: &self.input_meta.mode,
+            host_id: &self.input_meta.host_id,
+            caller_id: &self.input_meta.caller_id,
+            caller_username: &self.input_meta.caller_username,
+            caller_seat: self.caller_seat,
+            member_count: self.member_count,
+            members: &self.members,
+            state_version: self.input_meta.state_version,
+            state: &self.working_state,
+            action: &self.action,
+        };
+        let bytes: Arc<[u8]> = serde_json::to_vec(&view).unwrap_or_default().into();
+        self.input_json = Some(bytes.clone());
+        bytes
+    }
+
+    /// Copy-on-write entry point for every state mutation.
+    fn state_map_mut(&mut self) -> &mut Map<String, Value> {
+        self.ensure_input();
+        if !self.working_state.is_object() {
+            self.working_state = Value::Object(Map::new());
+        }
+        match &mut self.working_state {
+            Value::Object(map) => map,
+            _ => unreachable!("working_state was just made an object"),
+        }
+    }
+}
+
+/// A validated module pre-linked against the sandboxed host API. Import resolution
+/// and type checks happen once here, so each action only allocates a fresh store.
+#[derive(Clone)]
+pub struct CompiledHook {
+    pre: InstancePre<HookHostState>,
+}
+
 pub struct WasmRuntime {
     engine: Engine,
     linker: Arc<Linker<HookHostState>>,
-    modules_by_sha: SyncCache<String, Module>,
+    modules_by_sha: SyncCache<String, CompiledHook>,
     meta_cache: SyncCache<(String, String), Option<ActiveHookMeta>>,
+    exec_permits: Arc<Semaphore>,
+    concurrency: usize,
+    pooled: bool,
+}
+
+pub fn default_wasm_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .max(2)
+}
+
+fn engine_config(pooling_slots: Option<u32>) -> WasmConfig {
+    let mut cfg = WasmConfig::new();
+    cfg.consume_fuel(true);
+    cfg.max_wasm_stack(MAX_WASM_STACK_BYTES);
+    if let Some(slots) = pooling_slots {
+        // Pre-reserved instance/memory slots: instantiation reuses warm memory instead
+        // of mmap/munmap per action. Slots exceed the executor permits so a store is
+        // never refused while a permit is held.
+        let mut pool = PoolingAllocationConfig::new();
+        pool.total_core_instances(slots)
+            .total_memories(slots)
+            .total_tables(slots * 2)
+            .max_memories_per_module(1)
+            .max_tables_per_module(2)
+            .max_memory_size(MAX_WASM_MEMORY_BYTES)
+            .table_elements(10_000);
+        cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+    }
+    cfg
 }
 
 impl WasmRuntime {
     pub fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let mut cfg = WasmConfig::new();
-        cfg.consume_fuel(true);
-        cfg.max_wasm_stack(MAX_WASM_STACK_BYTES);
+        Self::with_concurrency(default_wasm_concurrency())
+    }
 
-        let engine = Engine::new(&cfg)?;
+    /// `concurrency` caps simultaneous referee executions per process (one blocking
+    /// thread each). Throughput scales with cores per node and with node count, since
+    /// referees are stateless functions of (state, action).
+    pub fn with_concurrency(
+        concurrency: usize,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let concurrency = concurrency.clamp(1, 1024);
+        let slots = (concurrency * 2 + 2) as u32;
+        let (engine, pooled) = match Engine::new(&engine_config(Some(slots))) {
+            Ok(engine) => (engine, true),
+            Err(e) => {
+                tracing::warn!(error = %e, "WASM pooling allocator unavailable; using on-demand");
+                (Engine::new(&engine_config(None))?, false)
+            }
+        };
         let linker = Arc::new(build_sandboxed_linker(&engine)?);
 
         Ok(Self {
@@ -118,7 +244,55 @@ impl WasmRuntime {
                 .max_capacity(10_000)
                 .time_to_live(Duration::from_secs(30))
                 .build(),
+            exec_permits: Arc::new(Semaphore::new(concurrency)),
+            concurrency,
+            pooled,
         })
+    }
+
+    pub fn concurrency(&self) -> usize {
+        self.concurrency
+    }
+
+    pub fn is_pooled(&self) -> bool {
+        self.pooled
+    }
+
+    /// Compiles (on cache miss) and runs a hook on Tokio's blocking pool. A semaphore
+    /// sized to the CPU count caps concurrent referees, so heavy hooks queue instead of
+    /// starving the async workers that serve every other request.
+    pub async fn run_isolated(
+        self: &Arc<Self>,
+        cache_sha256: Option<String>,
+        module_bytes: Arc<Vec<u8>>,
+        ctx: ActionExecContext,
+        fuel_limit: u64,
+    ) -> Result<Result<ActionVerdict, WasmRunError>, ApiError> {
+        let permit = tokio::time::timeout(
+            EXEC_QUEUE_TIMEOUT,
+            self.exec_permits.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "wasm_busy",
+                "WASM referees are saturated; retry shortly",
+            )
+        })?
+        .map_err(|_| ApiError::internal("WASM executor unavailable"))?;
+
+        let runtime = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let module = match cache_sha256 {
+                Some(sha) => runtime.get_or_compile(&sha, &module_bytes)?,
+                None => runtime.compile_and_validate(&module_bytes)?,
+            };
+            Ok(runtime.run_module(&module, ctx, fuel_limit))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("WASM executor task failed: {e}")))?
     }
 
     pub fn invalidate_hook(&self, app_id: &str, mode: &str) {
@@ -130,7 +304,7 @@ impl WasmRuntime {
         self.meta_cache.invalidate_all();
     }
 
-    pub fn compile_and_validate(&self, raw_bytes: &[u8]) -> Result<Module, ApiError> {
+    pub fn compile_and_validate(&self, raw_bytes: &[u8]) -> Result<CompiledHook, ApiError> {
         if raw_bytes.is_empty() || raw_bytes.len() > MAX_WASM_BYTES {
             return Err(ApiError::bad_request(format!(
                 "WASM module must be between 1 byte and {} KB",
@@ -156,10 +330,15 @@ impl WasmRuntime {
             ));
         }
 
-        Ok(module)
+        let pre = self.linker.instantiate_pre(&module).map_err(|e| {
+            ApiError::bad_request(format!(
+                "Module imports do not match the mdash host API: {e}"
+            ))
+        })?;
+        Ok(CompiledHook { pre })
     }
 
-    pub fn get_or_compile(&self, sha256: &str, raw_bytes: &[u8]) -> Result<Module, ApiError> {
+    pub fn get_or_compile(&self, sha256: &str, raw_bytes: &[u8]) -> Result<CompiledHook, ApiError> {
         if let Some(cached) = self.modules_by_sha.get(sha256) {
             return Ok(cached);
         }
@@ -171,8 +350,8 @@ impl WasmRuntime {
 
     pub fn run_module(
         &self,
-        module: &Module,
-        ctx: &ActionExecContext,
+        module: &CompiledHook,
+        ctx: ActionExecContext,
         fuel_limit: u64,
     ) -> Result<ActionVerdict, WasmRunError> {
         let started = Instant::now();
@@ -184,27 +363,8 @@ impl WasmRuntime {
             .unwrap_or(-1);
         let member_count = ctx.members.len() as i32;
 
-        let input_payload = json!({
-            "roomCode": ctx.room_code,
-            "mode": ctx.mode,
-            "hostId": ctx.host_id,
-            "callerId": ctx.caller_id,
-            "callerUsername": ctx.caller_username,
-            "callerSeat": caller_seat,
-            "memberCount": member_count,
-            "members": ctx.members,
-            "stateVersion": ctx.state_version,
-            "state": ctx.current_state,
-            "action": ctx.action,
-        });
-        let input_json = serde_json::to_vec(&input_payload).unwrap_or_default();
-
-        let working_state = if ctx.current_state.is_object() {
-            ctx.current_state.clone()
-        } else {
-            json!({})
-        };
-
+        // The pre-action state moves into the store untouched; the first write
+        // promotes it to the working copy (see `state_map_mut`).
         let host_state = HookHostState {
             limits: StoreLimitsBuilder::new()
                 .memory_size(MAX_WASM_MEMORY_BYTES)
@@ -212,12 +372,22 @@ impl WasmRuntime {
                 .memories(1)
                 .tables(2)
                 .build(),
-            input_json,
+            memory: None,
+            input_json: None,
+            input_meta: InputMeta {
+                room_code: ctx.room_code,
+                mode: ctx.mode,
+                host_id: ctx.host_id,
+                caller_id: ctx.caller_id,
+                caller_username: ctx.caller_username,
+                state_version: ctx.state_version,
+            },
             caller_seat,
             member_count,
-            action: ctx.action.clone(),
-            working_state,
-            state_dirty: false,
+            members: ctx.members,
+            rng: StdRng::seed_from_u64(ctx.seed),
+            action: ctx.action,
+            working_state: ctx.current_state,
             explicit_output: None,
             next_room_status: None,
             rejected_reason: None,
@@ -229,7 +399,7 @@ impl WasmRuntime {
             .set_fuel(fuel_limit)
             .map_err(|e| WasmRunError::Trap(e.to_string(), 0, 0))?;
 
-        let instance = self.linker.instantiate(&mut store, module).map_err(|e| {
+        let instance = module.pre.instantiate(&mut store).map_err(|e| {
             let used = fuel_limit.saturating_sub(store.get_fuel().unwrap_or(0));
             WasmRunError::Trap(
                 format!("Instantiation failed: {e}"),
@@ -276,13 +446,8 @@ impl WasmRuntime {
             ));
         }
 
-        let next_state = if let Some(explicit) = data.explicit_output {
-            explicit
-        } else if data.state_dirty {
-            data.working_state
-        } else {
-            ctx.current_state.clone()
-        };
+        // Untouched state is returned as-is (moved, never cloned).
+        let next_state = data.explicit_output.unwrap_or(data.working_state);
 
         validate_state_value(&next_state)
             .map_err(|msg| WasmRunError::Trap(msg, fuel_used, duration_us))?;
@@ -340,7 +505,9 @@ fn build_sandboxed_linker(
     linker.func_wrap(
         "mdash",
         "input_len",
-        |caller: Caller<'_, HookHostState>| -> i32 { caller.data().input_json.len() as i32 },
+        |mut caller: Caller<'_, HookHostState>| -> i32 {
+            caller.data_mut().ensure_input().len() as i32
+        },
     )?;
 
     linker.func_wrap(
@@ -350,10 +517,10 @@ fn build_sandboxed_linker(
             if dst_ptr < 0 {
                 return -1;
             }
-            let Some(Extern::Memory(mem)) = caller.get_export("memory") else {
+            let Some(mem) = guest_memory(&mut caller) else {
                 return -1;
             };
-            let input = caller.data().input_json.clone();
+            let input = caller.data_mut().ensure_input();
             let dst = dst_ptr as usize;
             let slice = mem.data_mut(&mut caller);
             let Some(end) = dst.checked_add(input.len()) else {
@@ -456,19 +623,12 @@ fn build_sandboxed_linker(
             if !is_safe_bson_key(&key) {
                 return -1;
             }
-            let data = caller.data_mut();
-            if !data.working_state.is_object() {
-                data.working_state = Value::Object(Map::new());
+            let map = caller.data_mut().state_map_mut();
+            if map.len() >= MAX_OBJECT_KEYS && !map.contains_key(&key) {
+                return -1;
             }
-            if let Some(map) = data.working_state.as_object_mut() {
-                if map.len() >= 256 && !map.contains_key(&key) {
-                    return -1;
-                }
-                map.insert(key, json!(val));
-                data.state_dirty = true;
-                return 0;
-            }
-            -1
+            map.insert(key, json!(val));
+            0
         },
     )?;
 
@@ -480,6 +640,83 @@ fn build_sandboxed_linker(
                 return default;
             };
             extract_json_i64(caller.data().action.get(&key)).unwrap_or(default)
+        },
+    )?;
+
+    // Server-generated randomness (seeded per action) for shuffles and dice.
+    linker.func_wrap(
+        "mdash",
+        "random_u32",
+        |mut caller: Caller<'_, HookHostState>| -> i32 { caller.data_mut().rng.next_u32() as i32 },
+    )?;
+
+    // `state.secret.<key>` — readable by the referee, never sent to any client.
+    linker.func_wrap(
+        "mdash",
+        "secret_get_i64",
+        |mut caller: Caller<'_, HookHostState>, key_ptr: i32, key_len: i32, default: i64| -> i64 {
+            let Some(key) = read_guest_key(&mut caller, key_ptr, key_len) else {
+                return default;
+            };
+            let state = &caller.data().working_state;
+            extract_json_i64(state.get(SECRET_KEY).and_then(|s| s.get(&key))).unwrap_or(default)
+        },
+    )?;
+
+    linker.func_wrap(
+        "mdash",
+        "secret_set_i64",
+        |mut caller: Caller<'_, HookHostState>, key_ptr: i32, key_len: i32, val: i64| -> i32 {
+            let Some(key) = read_guest_key(&mut caller, key_ptr, key_len) else {
+                return -1;
+            };
+            set_nested_i64(caller.data_mut(), &[SECRET_KEY], &key, val)
+        },
+    )?;
+
+    // `state.private.<uid of seat>.<key>` — visible only to the player in that seat.
+    linker.func_wrap(
+        "mdash",
+        "private_get_i64",
+        |mut caller: Caller<'_, HookHostState>,
+         seat: i32,
+         key_ptr: i32,
+         key_len: i32,
+         default: i64|
+         -> i64 {
+            let Some(key) = read_guest_key(&mut caller, key_ptr, key_len) else {
+                return default;
+            };
+            let data = caller.data();
+            let Some(uid) = seat_uid(&data.members, seat) else {
+                return default;
+            };
+            extract_json_i64(
+                data.working_state
+                    .get(PRIVATE_KEY)
+                    .and_then(|p| p.get(uid))
+                    .and_then(|u| u.get(&key)),
+            )
+            .unwrap_or(default)
+        },
+    )?;
+
+    linker.func_wrap(
+        "mdash",
+        "private_set_i64",
+        |mut caller: Caller<'_, HookHostState>,
+         seat: i32,
+         key_ptr: i32,
+         key_len: i32,
+         val: i64|
+         -> i32 {
+            let Some(key) = read_guest_key(&mut caller, key_ptr, key_len) else {
+                return -1;
+            };
+            let Some(uid) = seat_uid(&caller.data().members, seat).map(str::to_string) else {
+                return -1;
+            };
+            set_nested_i64(caller.data_mut(), &[PRIVATE_KEY, &uid], &key, val)
         },
     )?;
 
@@ -523,13 +760,7 @@ fn build_sandboxed_linker(
                 return -1;
             }
             let idx = idx as usize;
-            let data = caller.data_mut();
-            if !data.working_state.is_object() {
-                data.working_state = Value::Object(Map::new());
-            }
-            let Some(map) = data.working_state.as_object_mut() else {
-                return -1;
-            };
+            let map = caller.data_mut().state_map_mut();
             let entry = map
                 .entry("board".to_string())
                 .or_insert_with(|| Value::Array(Vec::new()));
@@ -541,7 +772,6 @@ fn build_sandboxed_linker(
                     arr.resize(idx + 1, json!(0));
                 }
                 arr[idx] = json!(val);
-                data.state_dirty = true;
                 return 0;
             }
             -1
@@ -566,6 +796,19 @@ fn build_sandboxed_linker(
     Ok(linker)
 }
 
+/// The exported memory, resolved once per store instead of by name on every host call.
+fn guest_memory(caller: &mut Caller<'_, HookHostState>) -> Option<Memory> {
+    if let Some(mem) = caller.data().memory {
+        return Some(mem);
+    }
+    let mem = match caller.get_export("memory") {
+        Some(Extern::Memory(m)) => m,
+        _ => return None,
+    };
+    caller.data_mut().memory = Some(mem);
+    Some(mem)
+}
+
 fn read_guest_slice(
     caller: &mut Caller<'_, HookHostState>,
     ptr: i32,
@@ -575,10 +818,7 @@ fn read_guest_slice(
     if ptr < 0 || len < 0 || (len as usize) > max_len {
         return None;
     }
-    let mem: Memory = match caller.get_export("memory") {
-        Some(Extern::Memory(m)) => m,
-        _ => return None,
-    };
+    let mem = guest_memory(caller)?;
     let start = ptr as usize;
     let end = start.checked_add(len as usize)?;
     let slice = mem.data(&*caller);
@@ -591,6 +831,41 @@ fn read_guest_slice(
 fn read_guest_key(caller: &mut Caller<'_, HookHostState>, ptr: i32, len: i32) -> Option<String> {
     let bytes = read_guest_slice(caller, ptr, len, MAX_KEY_BYTES)?;
     String::from_utf8(bytes).ok().filter(|s| !s.is_empty())
+}
+
+fn seat_uid(members: &[String], seat: i32) -> Option<&str> {
+    usize::try_from(seat)
+        .ok()
+        .and_then(|i| members.get(i))
+        .map(String::as_str)
+}
+
+/// Writes `val` at `state.<path...>.<key>`, creating intermediate objects as needed.
+fn set_nested_i64(data: &mut HookHostState, path: &[&str], key: &str, val: i64) -> i32 {
+    if !is_safe_bson_key(key) || path.iter().any(|p| !is_safe_bson_key(p)) {
+        return -1;
+    }
+    let mut map = data.state_map_mut();
+    for segment in path {
+        if map.len() >= MAX_OBJECT_KEYS && !map.contains_key(*segment) {
+            return -1;
+        }
+        let child = map
+            .entry(segment.to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !child.is_object() {
+            *child = Value::Object(Map::new());
+        }
+        let Some(next) = child.as_object_mut() else {
+            return -1;
+        };
+        map = next;
+    }
+    if map.len() >= MAX_OBJECT_KEYS && !map.contains_key(key) {
+        return -1;
+    }
+    map.insert(key.to_string(), json!(val));
+    0
 }
 
 fn extract_json_i64(val: Option<&Value>) -> Option<i64> {
@@ -831,12 +1106,15 @@ pub async fn execute_mode_hook(
             ApiError::not_found(format!("No WASM referee configured for room mode '{mode}'"))
         })?;
 
-    let module = state
-        .wasm
-        .get_or_compile(&meta.sha256, &meta.module_bytes)?;
     let verdict = state
         .wasm
-        .run_module(&module, &ctx, state.cfg.wasm_fuel)
+        .run_isolated(
+            Some(meta.sha256.clone()),
+            meta.module_bytes.clone(),
+            ctx,
+            state.cfg.wasm_fuel,
+        )
+        .await?
         .map_err(|err| err.into_api_error(state))?;
 
     state
@@ -855,6 +1133,7 @@ pub struct SimulateHookReq {
     pub action: Option<Value>,
     pub caller_seat: Option<usize>,
     pub member_count: Option<usize>,
+    pub seed: Option<u64>,
 }
 
 pub async fn simulate_hook_internal(
@@ -863,7 +1142,7 @@ pub async fn simulate_hook_internal(
     mode: &str,
     req: SimulateHookReq,
 ) -> Result<Value, ApiError> {
-    let module = if req.wat.is_some() || req.wasm_base64.is_some() {
+    let (cache_sha256, module_bytes) = if req.wat.is_some() || req.wasm_base64.is_some() {
         let upsert_like = UpsertHookReq {
             name: None,
             wat: req.wat,
@@ -872,19 +1151,14 @@ pub async fn simulate_hook_internal(
             initial_state: None,
         };
         let (bytes, _, _) = decode_module_source(&upsert_like)?;
-        let runtime = state.wasm.clone();
-        tokio::task::spawn_blocking(move || runtime.compile_and_validate(&bytes))
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))??
+        (None, Arc::new(bytes))
     } else {
         let meta = get_active_hook_meta(state, app_id, mode)
             .await?
             .ok_or_else(|| {
                 ApiError::not_found("No saved hook for this mode and no draft provided")
             })?;
-        state
-            .wasm
-            .get_or_compile(&meta.sha256, &meta.module_bytes)?
+        (Some(meta.sha256.clone()), meta.module_bytes.clone())
     };
 
     let member_count = req.member_count.unwrap_or(2).clamp(1, 16);
@@ -892,6 +1166,7 @@ pub async fn simulate_hook_internal(
     let members: Vec<String> = (0..member_count)
         .map(|i| format!("sim-player-{i}"))
         .collect();
+    let seed = req.seed.unwrap_or_else(rand::random);
     let ctx = ActionExecContext {
         room_code: "SIM01".into(),
         mode: mode.to_string(),
@@ -902,10 +1177,15 @@ pub async fn simulate_hook_internal(
         state_version: 1,
         current_state: req.state.unwrap_or_else(|| json!({})),
         action: req.action.unwrap_or_else(|| json!({})),
+        seed,
     };
 
     let fuel_limit = state.cfg.wasm_fuel;
-    match state.wasm.run_module(&module, &ctx, fuel_limit) {
+    let outcome = state
+        .wasm
+        .run_isolated(cache_sha256, module_bytes, ctx, fuel_limit)
+        .await?;
+    match outcome {
         Ok(verdict) => Ok(json!({
             "accepted": true,
             "state": verdict.next_state,
@@ -913,6 +1193,7 @@ pub async fn simulate_hook_internal(
             "fuelUsed": verdict.fuel_used,
             "fuelLimit": fuel_limit,
             "durationUs": verdict.duration_us,
+            "seed": seed.to_string(),
         })),
         Err(WasmRunError::Rejected(reason, fuel, us)) => Ok(json!({
             "accepted": false,
@@ -1029,6 +1310,9 @@ pub async fn get_mode_hook(
         && let Some(obj) = found.as_object_mut()
     {
         obj.remove("watSource");
+        if let Some(init) = obj.get("initialState").cloned() {
+            obj.insert("initialState".into(), project_state(&init, ""));
+        }
     }
     Ok(Json(found))
 }
@@ -1123,6 +1407,7 @@ pub const WAT_TIC_TAC_TOE: &str = r#"(module
   (import "mdash" "board_get" (func $board_get (param i32) (result i64)))
   (import "mdash" "board_set" (func $board_set (param i32 i64) (result i32)))
   (import "mdash" "reject" (func $reject (param i32 i32)))
+  (import "mdash" "set_room_status" (func $set_room_status (param i32) (result i32)))
 
   (memory (export "memory") 1)
   (data (i32.const 0)   "turn")
@@ -1184,13 +1469,91 @@ pub const WAT_TIC_TAC_TOE: &str = r#"(module
           (i32.or (call $line_won (i32.const 0) (i32.const 4) (i32.const 8) (local.get $mark))
                   (call $line_won (i32.const 2) (i32.const 4) (i32.const 6) (local.get $mark))))))
 
+    ;; A decided match closes its room so quick-match never seats anyone into it.
     (if (local.get $won)
-      (then (drop (call $state_set (i32.const 8) (i32.const 6) (local.get $mark))))
+      (then
+        (drop (call $state_set (i32.const 8) (i32.const 6) (local.get $mark)))
+        (drop (call $set_room_status (i32.const 2))))
       (else
         (if (i64.ge_s (local.get $moves) (i64.const 9))
-          (then (drop (call $state_set (i32.const 8) (i32.const 6) (i64.const 3))))
+          (then
+            (drop (call $state_set (i32.const 8) (i32.const 6) (i64.const 3)))
+            (drop (call $set_room_status (i32.const 2))))
           (else (drop (call $state_set (i32.const 0) (i32.const 4)
             (i64.sub (i64.const 1) (i64.extend_i32_s (local.get $seat)))))))))
+
+    (i32.const 0)
+  )
+)"#;
+
+pub const WAT_SEALED_RPS: &str = r#"(module
+  ;; Sealed-Move Rock-Paper-Scissors (hidden information)
+  ;; Each move is stored in state.secret (never sent to clients) and echoed to its
+  ;; owner via state.private; both are revealed only once the second move locks in.
+  ;; Moves: 1 = rock, 2 = paper, 3 = scissors. winner: 1 = seat 0, 2 = seat 1, 3 = draw.
+  (import "mdash" "caller_seat" (func $caller_seat (result i32)))
+  (import "mdash" "member_count" (func $member_count (result i32)))
+  (import "mdash" "state_get_i64" (func $state_get (param i32 i32 i64) (result i64)))
+  (import "mdash" "state_set_i64" (func $state_set (param i32 i32 i64) (result i32)))
+  (import "mdash" "action_get_i64" (func $action_get (param i32 i32 i64) (result i64)))
+  (import "mdash" "secret_get_i64" (func $secret_get (param i32 i32 i64) (result i64)))
+  (import "mdash" "secret_set_i64" (func $secret_set (param i32 i32 i64) (result i32)))
+  (import "mdash" "private_set_i64" (func $private_set (param i32 i32 i32 i64) (result i32)))
+  (import "mdash" "reject" (func $reject (param i32 i32)))
+  (import "mdash" "set_room_status" (func $set_room_status (param i32) (result i32)))
+
+  (memory (export "memory") 1)
+  (data (i32.const 0)   "m0m1")
+  (data (i32.const 8)   "move")
+  (data (i32.const 16)  "locked")
+  (data (i32.const 24)  "winner")
+  (data (i32.const 32)  "reveal0")
+  (data (i32.const 40)  "reveal1")
+  (data (i32.const 64)  "Need exactly 2 players")
+  (data (i32.const 96)  "Match already over")
+  (data (i32.const 128) "Move already locked in")
+  (data (i32.const 160) "Move must be 1, 2, or 3")
+
+  (func (export "on_action") (result i32)
+    (local $seat i32)
+    (local $move i64)
+    (local $locked i64)
+    (local $a i64)
+    (local $b i64)
+
+    (if (i32.ne (call $member_count) (i32.const 2))
+      (then (call $reject (i32.const 64) (i32.const 22)) (return (i32.const 1))))
+    (if (i64.ne (call $state_get (i32.const 24) (i32.const 6) (i64.const 0)) (i64.const 0))
+      (then (call $reject (i32.const 96) (i32.const 18)) (return (i32.const 1))))
+
+    (local.set $seat (call $caller_seat))
+    (local.set $move (call $action_get (i32.const 8) (i32.const 4) (i64.const 0)))
+    (if (i32.or (i64.lt_s (local.get $move) (i64.const 1)) (i64.gt_s (local.get $move) (i64.const 3)))
+      (then (call $reject (i32.const 160) (i32.const 23)) (return (i32.const 1))))
+
+    ;; Secret key "m0" lives at offset 0 and "m1" at offset 2.
+    (if (i64.ne (call $secret_get (i32.mul (local.get $seat) (i32.const 2)) (i32.const 2) (i64.const 0)) (i64.const 0))
+      (then (call $reject (i32.const 128) (i32.const 22)) (return (i32.const 1))))
+
+    (drop (call $secret_set (i32.mul (local.get $seat) (i32.const 2)) (i32.const 2) (local.get $move)))
+    (drop (call $private_set (local.get $seat) (i32.const 8) (i32.const 4) (local.get $move)))
+    (local.set $locked (i64.add (call $state_get (i32.const 16) (i32.const 6) (i64.const 0)) (i64.const 1)))
+    (drop (call $state_set (i32.const 16) (i32.const 6) (local.get $locked)))
+
+    (if (i64.eq (local.get $locked) (i64.const 2))
+      (then
+        (local.set $a (call $secret_get (i32.const 0) (i32.const 2) (i64.const 0)))
+        (local.set $b (call $secret_get (i32.const 2) (i32.const 2) (i64.const 0)))
+        (drop (call $state_set (i32.const 32) (i32.const 7) (local.get $a)))
+        (drop (call $state_set (i32.const 40) (i32.const 7) (local.get $b)))
+        (drop (call $set_room_status (i32.const 2)))
+        (if (i64.eq (local.get $a) (local.get $b))
+          (then (drop (call $state_set (i32.const 24) (i32.const 6) (i64.const 3))))
+          (else
+            ;; a beats b exactly when (a - b) mod 3 == 1
+            (if (i64.eq (i64.rem_u (i64.add (i64.sub (local.get $a) (local.get $b)) (i64.const 3)) (i64.const 3)) (i64.const 1))
+              (then (drop (call $state_set (i32.const 24) (i32.const 6) (i64.const 1))))
+              (else (drop (call $state_set (i32.const 24) (i32.const 6) (i64.const 2)))))))))
 
     (i32.const 0)
   )
@@ -1210,7 +1573,7 @@ pub fn builtin_templates() -> Vec<WasmTemplate> {
         WasmTemplate {
             id: "tic-tac-toe",
             name: "Tic-Tac-Toe 3×3 Referee",
-            summary: "Validates 2-player turn order, board bounds (0..8), empty-square checks, all 8 win lines, and draw detection.",
+            summary: "Validates 2-player turn order, board bounds (0..8), empty-square checks, all 8 win lines, and draw detection; closes the room when the match is decided.",
             suggested_mode: "ttt",
             initial_state: json!({
                 "turn": 0,
@@ -1220,6 +1583,15 @@ pub fn builtin_templates() -> Vec<WasmTemplate> {
             }),
             sample_action: json!({ "cell": 4 }),
             wat: WAT_TIC_TAC_TOE,
+        },
+        WasmTemplate {
+            id: "sealed-rps",
+            name: "Sealed Rock-Paper-Scissors — Hidden Moves",
+            summary: "Hidden information: moves sit in state.secret (never broadcast) and echo to their owner via state.private until both players lock in.",
+            suggested_mode: "rps",
+            initial_state: json!({ "locked": 0, "winner": 0 }),
+            sample_action: json!({ "move": 2 }),
+            wat: WAT_SEALED_RPS,
         },
     ]
 }
@@ -1240,7 +1612,103 @@ mod tests {
             state_version: 1,
             current_state: state,
             action,
+            seed: 42,
         }
+    }
+
+    #[test]
+    fn sealed_rps_keeps_moves_secret_until_both_lock_in() {
+        use crate::projection::project_state;
+
+        let rt = WasmRuntime::new().unwrap();
+        let module = rt.compile_and_validate(WAT_SEALED_RPS.as_bytes()).unwrap();
+
+        let state = json!({ "locked": 0, "winner": 0 });
+        let after_p0 = rt
+            .run_module(&module, sim_ctx(0, state, json!({ "move": 2 })), 200_000)
+            .unwrap()
+            .next_state;
+        assert_eq!(after_p0["secret"]["m0"], 2);
+        assert_eq!(after_p0["private"]["u0"]["move"], 2);
+
+        // The opponent's view carries neither the secret nor u0's private entry.
+        let opp_view = project_state(&after_p0, "u1");
+        assert_eq!(opp_view, json!({ "locked": 1, "winner": 0, "private": {} }));
+
+        let relock = rt.run_module(
+            &module,
+            sim_ctx(0, after_p0.clone(), json!({ "move": 1 })),
+            200_000,
+        );
+        assert!(
+            matches!(relock, Err(WasmRunError::Rejected(msg, _, _)) if msg == "Move already locked in")
+        );
+
+        // Paper (seat 0) beats rock (seat 1).
+        let verdict = rt
+            .run_module(&module, sim_ctx(1, after_p0, json!({ "move": 1 })), 200_000)
+            .unwrap();
+        assert_eq!(verdict.next_status.as_deref(), Some("closed"));
+        let done = verdict.next_state;
+        assert_eq!(done["winner"], 1);
+        assert_eq!(done["reveal0"], 2);
+        assert_eq!(done["reveal1"], 1);
+    }
+
+    #[test]
+    #[ignore = "benchmark: cargo test --release --lib -- --ignored bench_ --nocapture"]
+    fn bench_referee_action_throughput() {
+        let rt = WasmRuntime::new().unwrap();
+        let module = rt.compile_and_validate(WAT_TIC_TAC_TOE.as_bytes()).unwrap();
+        let state = json!({ "turn": 0, "winner": 0, "moves": 0, "board": [0,0,0,0,0,0,0,0,0] });
+        let ctx = sim_ctx(0, state, json!({ "cell": 4 }));
+        for _ in 0..200 {
+            rt.run_module(&module, ctx.clone(), 1_000_000).unwrap();
+        }
+        let iters = 5_000;
+        let started = Instant::now();
+        for _ in 0..iters {
+            rt.run_module(&module, ctx.clone(), 1_000_000).unwrap();
+        }
+        let per = started.elapsed().as_nanos() as f64 / iters as f64 / 1000.0;
+        println!(
+            "BENCH referee tic-tac-toe action: {per:.1} µs/op ({:.0} ops/s/core)",
+            1e6 / per
+        );
+    }
+
+    #[test]
+    fn random_u32_is_reproducible_for_a_given_seed() {
+        let rt = WasmRuntime::new().unwrap();
+        let dice = r#"(module
+          (import "mdash" "random_u32" (func $rand (result i32)))
+          (import "mdash" "state_set_i64" (func $state_set (param i32 i32 i64) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "roll")
+          (func (export "on_action") (result i32)
+            (drop (call $state_set (i32.const 0) (i32.const 4)
+              (i64.extend_i32_u (call $rand))))
+            (i32.const 0)
+          )
+        )"#;
+        let module = rt.compile_and_validate(dice.as_bytes()).unwrap();
+        let mut ctx = sim_ctx(0, json!({}), json!({}));
+        let first = rt
+            .run_module(&module, ctx.clone(), 50_000)
+            .unwrap()
+            .next_state;
+        let again = rt
+            .run_module(&module, ctx.clone(), 50_000)
+            .unwrap()
+            .next_state;
+        assert_eq!(first, again);
+
+        ctx.seed = 7;
+        let other = rt
+            .run_module(&module, ctx.clone(), 50_000)
+            .unwrap()
+            .next_state;
+        assert_ne!(first, other);
     }
 
     #[test]
@@ -1253,7 +1721,7 @@ mod tests {
         // Wrong player (seat 1 on turn 0) is rejected.
         let wrong_turn = rt.run_module(
             &module,
-            &sim_ctx(1, state.clone(), json!({ "cell": 0 })),
+            sim_ctx(1, state.clone(), json!({ "cell": 0 })),
             200_000,
         );
         assert!(
@@ -1261,21 +1729,28 @@ mod tests {
         );
 
         // Play out X winning on top row: X->0, O->3, X->1, O->4, X->2
+        let mut status = None;
         for (seat, cell) in [(0, 0), (1, 3), (0, 1), (1, 4), (0, 2)] {
             let v = rt
                 .run_module(
                     &module,
-                    &sim_ctx(seat, state, json!({ "cell": cell })),
+                    sim_ctx(seat, state, json!({ "cell": cell })),
                     200_000,
                 )
                 .unwrap();
             state = v.next_state;
+            status = v.next_status;
         }
         assert_eq!(state["winner"], 1);
+        assert_eq!(
+            status.as_deref(),
+            Some("closed"),
+            "a decided match closes its room"
+        );
         assert_eq!(state["moves"], 5);
 
         // Further moves after winner is set are rejected.
-        let after_win = rt.run_module(&module, &sim_ctx(1, state, json!({ "cell": 8 })), 200_000);
+        let after_win = rt.run_module(&module, sim_ctx(1, state, json!({ "cell": 8 })), 200_000);
         assert!(
             matches!(after_win, Err(WasmRunError::Rejected(msg, _, _)) if msg == "Match already over")
         );
@@ -1291,7 +1766,7 @@ mod tests {
           )
         )"#;
         let module = rt.compile_and_validate(bomb.as_bytes()).unwrap();
-        let res = rt.run_module(&module, &sim_ctx(0, json!({}), json!({})), 10_000);
+        let res = rt.run_module(&module, sim_ctx(0, json!({}), json!({})), 10_000);
         assert!(matches!(res, Err(WasmRunError::FuelExhausted(_, _))));
     }
 
@@ -1308,7 +1783,7 @@ mod tests {
           )
         )"#;
         let module = rt.compile_and_validate(mem_probe.as_bytes()).unwrap();
-        let res = rt.run_module(&module, &sim_ctx(0, json!({}), json!({})), 50_000);
+        let res = rt.run_module(&module, sim_ctx(0, json!({}), json!({})), 50_000);
         assert!(matches!(res, Err(WasmRunError::Rejected(msg, _, _)) if msg.contains("code 7")));
     }
 
@@ -1331,13 +1806,46 @@ mod tests {
         )"#;
         let module = rt.compile_and_validate(raw_json_wat.as_bytes()).unwrap();
         let verdict = rt
-            .run_module(
-                &module,
-                &sim_ctx(0, json!({}), json!({ "ping": 1 })),
-                50_000,
-            )
+            .run_module(&module, sim_ctx(0, json!({}), json!({ "ping": 1 })), 50_000)
             .unwrap();
         assert_eq!(verdict.next_state, json!({ "custom": 42 }));
         assert_eq!(verdict.next_status.as_deref(), Some("playing"));
+    }
+
+    #[test]
+    fn input_snapshot_is_pre_action_state_even_after_writes() {
+        let rt = WasmRuntime::new().unwrap();
+        // Writes first, then echoes the raw input back as the whole next state.
+        let wat = r#"(module
+          (import "mdash" "state_set_i64" (func $state_set (param i32 i32 i64) (result i32)))
+          (import "mdash" "input_len" (func $input_len (result i32)))
+          (import "mdash" "read_input" (func $read_input (param i32) (result i32)))
+          (import "mdash" "set_output" (func $set_output (param i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "x")
+          (func (export "on_action") (result i32)
+            (drop (call $state_set (i32.const 0) (i32.const 1) (i64.const 5)))
+            (drop (call $read_input (i32.const 64)))
+            (drop (call $set_output (i32.const 64) (call $input_len)))
+            (i32.const 0)
+          )
+        )"#;
+        let module = rt.compile_and_validate(wat.as_bytes()).unwrap();
+        let echoed = rt
+            .run_module(&module, sim_ctx(0, json!({ "orig": 1 }), json!({})), 50_000)
+            .unwrap()
+            .next_state;
+        assert_eq!(echoed["state"], json!({ "orig": 1 }));
+        assert_eq!(echoed["callerSeat"], 0);
+    }
+
+    #[test]
+    fn unknown_host_imports_are_rejected_at_upload() {
+        let rt = WasmRuntime::new().unwrap();
+        let wat = r#"(module
+          (import "mdash" "open_socket" (func (result i32)))
+          (func (export "on_action") (result i32) (i32.const 0))
+        )"#;
+        assert!(rt.compile_and_validate(wat.as_bytes()).is_err());
     }
 }

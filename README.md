@@ -2,7 +2,7 @@
 
 **Ship real-time rooms, matchmaking, leaderboards, chat, and presence in one `<script>` tag—powered by Rust, MongoDB Change Streams, and m-stash.**
 
-`m-dash` is the live multiplayer companion to [`m-stash`](https://github.com/ranfysvalle02/m-stash). Where `m-stash` owns *who you are and what you keep* (accounts, personal saves, app-wide records), `m-dash` owns *what happens between players right now*: atomic rooms, compare-and-swap (CAS) match state, ranked leaderboards, chat, presence leases, WebRTC signaling, and real-time WebSocket/SSE fan-out over a single MongoDB Change Stream—with **zero Redis** and **zero stored `m-stash` secrets**.
+`m-dash` is the live multiplayer companion to [`m-stash`](https://github.com/ranfysvalle02/m-stash). Where `m-stash` owns *who you are and what you keep* (accounts, personal saves, app-wide records), `m-dash` owns *what happens between players right now*: atomic rooms, compare-and-swap (CAS) match state, ranked leaderboards, chat, presence leases, WebRTC signaling, and real-time WebSocket/SSE fan-out over MongoDB change streams that each node filters down to its own players—with **zero Redis** and **zero stored `m-stash` secrets**.
 
 The same single binary also serves **m-dash Studio** (`/studio`) and a framework-neutral **one-tag browser embed** (`/mdash-embed.js`) that works across plain HTML, TypeScript, React, and Vue without separate SDK packages.
 
@@ -18,7 +18,7 @@ Boot MongoDB 8 (single-node replica set), a local mock `m-stash`, and `m-dash` i
 docker compose -f docker-compose.yml -f docker-compose.mock.yml up --build
 ```
 
-Open **`http://localhost:8090/studio`**, create a builder account, click **+ New Game**, and playtest rooms, scores, and live WebSockets directly inside the Studio Testbench.
+Open **`http://localhost:8090/studio`**, create a builder account, click **+ New Game**, then open **Starter Games** and press **▶ Play**. Open the same link in a second tab and you are playing yourself in a live, server-refereed match.
 
 ### 2. Against a Live `m-stash` Deployment
 
@@ -34,6 +34,26 @@ Or via Docker Compose:
 ```bash
 docker compose up --build
 ```
+
+---
+
+## Starter Games
+
+Three complete games, each **one HTML file** with no build step and no backend code, built on the one-tag embed. Fork one and you have a working multiplayer game in minutes.
+
+| Starter | What it shows | Room mode | Referee |
+| --- | --- | --- | --- |
+| [**Neon Tic-Tac-Toe**](./starters/tic-tac-toe.html) | Quick-match, live rooms, a server-side WASM referee that rejects out-of-turn moves even from devtools | `ttt` | `tic-tac-toe` |
+| [**Sealed Rock-Paper-Scissors**](./starters/sealed-rps.html) | Hidden state: each throw is sealed on the server and only revealed when both players lock in | `rps` | `sealed-rps` |
+| [**Reaction Rush**](./starters/reaction-rush.html) | A global leaderboard that updates live for every player, plus global chat | — | none |
+
+Three ways to run them:
+
+- **Play hosted.** In Studio → **Starter Games**, press **▶ Play**. Studio allows its own origin for player logins, deploys the starter's referee to its room mode if needed, and opens `/play/{id}?app=pk_…`, served by this m-dash.
+- **Remix in CodePen.** **Open in CodePen** prefills a new pen (HTML, CSS, and JS panels) with your game key and m-dash URL already filled in, and allows CodePen's preview origin (`https://cdpn.io`) for player logins.
+- **Ship the file.** **Download .html** gives you the starter wired to your game. Host it anywhere and add that origin under **Origins & Access**. To use a file straight from this repo, replace `__MDASH_URL__` and `__APP_KEY__` in its `<script>` tag.
+
+Every starter follows the same pattern: `mStash.signup` for a one-click guest player, `mDash.rooms.quickMatch` + `room.on("state")` for live rooms, `room.act(...)` for refereed moves, and `mDash.rooms.get(code)` after subscribing so a join can never slip between the snapshot and the stream. Matches that the referee decides close their room, so quick-match never seats a newcomer in a finished game.
 
 ---
 
@@ -153,10 +173,73 @@ const dash = createDash({ url: "https://m-dash.example", app: "pk_…", stash })
 ## Core Capabilities & MongoDB Guarantees
 
 - **Leaderboards (`board_configs`, `scores`):** Atomic `$max`, `$min`, `$inc`, or `$set` score upserts; `never`, `daily`, `weekly` (true ISO-8601 week), and `monthly` periods with automatic TTL expiration; `client` vs. privileged `server` (`role: "admin"`) write policies; index-backed `top`, `me`, `around`, and opt-in `publicTop` queries.
-- **Rooms, Matchmaking, & Sandboxed WASM Referees (`rooms`, `room_hooks`):** Unambiguous room codes, capacity-safe `$expr` atomic joins, FIFO `quick-match`, aggregation-pipeline host migration on leave, host kick with automatic channel eviction via `rooms` collection pre-images (`changeStreamPreAndPostImages`), optimistic `stateVersion` CAS updates (`409 version_conflict`), and **server-authoritative WebAssembly room referees (`wasmtime`)** with zero WASI, `2 MB` memory ceilings, deterministic instruction fuel metering, and `writePolicy: "wasm"` forgery protection.
+- **Rooms, Matchmaking, & Sandboxed WASM Referees (`rooms`, `room_hooks`):** Unambiguous room codes, capacity-safe `$expr` atomic joins, FIFO `quick-match`, aggregation-pipeline host migration on leave, host kick with automatic channel eviction via `rooms` collection pre-images (`changeStreamPreAndPostImages`), optimistic `stateVersion` CAS updates (`409 version_conflict`), and **server-authoritative WebAssembly room referees (`wasmtime`)** with zero WASI, `2 MB` memory ceilings, instruction fuel metering, and execution on Tokio's blocking pool behind a bounded executor (`MDASH_WASM_CONCURRENCY`, `503 wasm_busy` when saturated).
+
+### Authoritative WASM Rooms
+
+Deploy a referee to a room mode (`PUT /v1/rooms/modes/{mode}/hook`, or **Studio → WASM Referees**). With `enforcePolicy: true` (default):
+
+- Every new room in that mode gets `writePolicy: "wasm"` and starts from the hook's `initialState` (or `{}`); client-supplied starting state is ignored.
+- `PUT /v1/rooms/{code}/state` returns `403`; players call `room.act(action)` (`POST /v1/rooms/{code}/action` or WS `room.action`) and the referee decides the next state.
+- Quick-match only pairs into referee-governed rooms, and actions against rooms opened before enforcement return `403`.
+- Requesting `writePolicy: "wasm"` for a mode with no referee returns `400`.
+
+**Hidden information.** In every room, two top-level state keys are filtered on every outbound path (HTTP, WebSocket/SSE fan-out, and `Last-Event-ID` replay):
+
+| Key | Who sees it | Who writes it |
+| --- | --- | --- |
+| `state.secret` | The referee (`wasm`) or the host (`host`). Never sent to anyone else. | Referee or host. In `any` rooms only the creator can seed it; later member writes cannot touch it. |
+| `state.private[uid]` | The player with that `uid` (plus the host in `host` rooms). Others receive `private: {}` without their entries. | Referee, host, or (in `any` rooms) only that player, merged server-side. |
+
+- **`wasm` rooms** are fully authoritative: only the referee reads `secret`.
+- **`host` rooms** follow the listen-server model: the host receives and writes the full state (deal cards into `private[uid]`), everyone else gets their own view.
+- **`any` rooms** merge member writes in one aggregation-pipeline update: a member can only replace public keys and their own `private[uid]`; `secret` and other players' entries are preserved, and all client values are wrapped in `$literal` so strings like `"$state.secret"` are stored verbatim, never evaluated.
+
+Keys are by `uid` (not seat index) so a player leaving never shifts another player's private data into view. Referees write them with `secret_get_i64` / `secret_set_i64(key, …)` and `private_get_i64` / `private_set_i64(seat, key, …)`, or directly via the raw JSON ABI (`read_input` / `set_output`). `random_u32()` returns server-seeded randomness per action for shuffles and dice. The **Sealed Rock-Paper-Scissors** Studio template shows the pattern end to end.
 - **Chat & Presence (`messages`, `presence`):** Global, `lobby:{mode}`, `room:{code}`, and canonical `dm:{minUid}:{maxUid}` channels with strict subscribe/read/write authorization, rate limits, cursor history, and 45-second presence leases.
-- **Single-Stream Real-Time Engine (`stream.rs`, `hub.rs`):** Exactly **one** MongoDB Change Stream per `m-dash` process watches `rooms`, `scores`, `messages`, `presence`, `signals`, and `ephemeral` (5s TTL cross-node broadcast relay), fanning out through bounded `mpsc::channel(256)` queues so slow clients never stall the watcher.
+- **Interest-Filtered Real-Time Engine (`routing.rs`, `stream.rs`, `hub.rs`):** Each `m-dash` process runs two MongoDB change streams: a **rooms** feed with exact per-event post-images, and an **activity** feed for `scores`, `messages`, `presence`, `signals`, `ephemeral` (5s TTL cross-node broadcast relay), and `room_hooks`. Each feed's server-side filter is exactly what that node's players watch. Events fan out through bounded `mpsc::channel(256)` queues so slow clients never stall the watcher. See [Scaling](#scaling-without-swapping-backends).
 - **WebSocket + Ticketed SSE + WebRTC Signaling:** First-frame WebSocket auth (`GET /v1/ws?app=pk_…`), single-use 30s SSE tickets (`POST /v1/live/ticket` + `GET /v1/live`) with bounded per-channel `Last-Event-ID` replay, and targeted peer-to-peer `rtc.signal` relay so 30–60 Hz game physics stay on WebRTC DataChannels.
+
+---
+
+## Scaling Without Swapping Backends
+
+Every `m-dash` node is stateless: it holds sockets and caches, while MongoDB holds rooms, CAS versions, and the event log. Add nodes behind any load balancer (no sticky sessions); a game that outgrows one box keeps the same API and the same database.
+
+What keeps per-node cost proportional to *local* players instead of global traffic:
+
+- **Channel-addressed documents.** Every document that fans out carries its route in `_id`:
+
+  | Collection | `_id` | Watched by a node when a local player subscribes to |
+  | --- | --- | --- |
+  | `rooms` | `{appId}:r:{code}` | `room:{code}` (exact id) or any `lobby:*` (the app's `:r:` range) |
+  | `presence` | `{appId}:p:{uid}` | `presence` or any `room:*` in that app |
+  | `scores` | `{appId}:b:{board}:{period}:{uid}` | `board:{board}` (the board's prefix range) |
+
+  `documentKey._id` is on every change event, including updates and deletes, and MongoDB evaluates `_id` predicates **inside the oplog scan, before any post-image or `updateLookup` read** (visible in a change stream `explain`). Each node's filter is the exact set of rooms, boards, and apps its players watch, so another app's traffic, or another node's rooms, never costs this node a database read, a network byte, or a decode. Insert-only collections (`messages`, `signals`, `ephemeral`) are filtered on `fullDocument.appId`/`channel`/`roomCode`, which MongoDB also pushes into the oplog scan for inserts. The `_id` doubles as the natural-key unique index, so routing costs no extra index.
+- **Gapless filter rebuilds.** When a channel gets its first local subscriber, the hub records the stream position at that instant. The feed reopens with the widened filter (at most every `MDASH_STREAM_REBUILD_MS`), resuming from that recorded position, so events the old filter skipped are replayed. Events it already delivered are skipped by id. Narrowing happens lazily once a minute. Past `MDASH_STREAM_FILTER_MAX_KEYS` exact keys, a feed widens to whole apps rather than sending huge filters. Operators watch `mdash_changestream_filter_keys{feed}`, `mdash_changestream_rebuilds_total`, and `mdash_changestream_replay_skips_total`.
+- **Lease renewals never leave the database.** Presence writes are pipeline updates that bump `rev` only when a visible field (status, room, username, meta) changes. The stream drops presence updates without `rev` in their delta, so a heartbeat costs one write and zero fan-out. TTL expiry is routed from the `_id` alone and published as `status: "offline"`.
+- **Exact per-event room snapshots.** The rooms feed reads post-images (the pre-image that `rooms` already stores for kick detection plus the oplog delta) instead of `updateLookup`. Every `room.updated` carries its own `stateVersion`, never a later one, and costs no extra collection read.
+- **Interest-gated dispatch.** Even within a feed, the dispatcher checks whether any local socket (or live replay ring) cares about a channel *before* sanitizing or serializing anything.
+- **Serialize once, share by reference.** Each event becomes one immutable frame (`Utf8Bytes`); delivering it to 64 sockets is 64 reference-count bumps, and the WebSocket writer sends it without copying.
+- **Spliced hidden-state frames.** Rooms with `secret`/`private` serialize the public body once with a random placeholder, then splice each viewer's own `private` entry into the byte string. Viewers with no private entry share one frame. No per-viewer JSON tree is ever built.
+- **Per-room action lanes.** Concurrent actions on one room queue in-process (FIFO, 10s timeout → `503 room_busy`) instead of racing the CAS and re-running the referee for nothing. Cross-node races are still settled by the `stateVersion` CAS, so correctness never depends on routing.
+- **Pre-linked, pooled referees.** Uploaded modules are compiled and import-checked once (`InstancePre`, cached by SHA-256), then instantiated from a pooled allocator with pre-reserved memory slots. Input JSON is built only if the guest asks for it, and untouched state moves through without a clone.
+- **Bounded memory.** Replay rings exist only for channels with subscribers and are evicted 5 minutes after the last one leaves; dropped SSE streams release their connection slot and subscriptions immediately; closed subscribers are pruned on the next delivery.
+
+Measured on one laptop core (`cargo test --release --lib -- --ignored bench_ --nocapture`):
+
+| Hot path | Before | After |
+| --- | --- | --- |
+| Tic-Tac-Toe referee action (compile cached) | ~17 µs | ~9–13 µs |
+| Fan-out, 64 subscribers × 9 KB room frame | ~105 µs | ~45–65 µs |
+| Same, hidden-state room (per-viewer frames) | ~3,450 µs | ~125–140 µs |
+
+Two `m-dash` nodes sharing one database are covered by an integration test (`nodes_only_read_the_change_events_their_players_watch`): 20 room writes reach the node whose player watches the room and **zero** reach the other node, until one of its players subscribes. A second test writes during a filter rebuild and asserts every event arrives exactly once, in order.
+
+**Where the ceiling moves next.**
+- **Database writes.** A single replica set's write throughput is the limit. The routing `_id`s are ready-made shard keys: shard `rooms`, `presence`, and `scores` on `_id` and each app's documents stay contiguous, with no code changes.
+- **Very large per-node room counts.** Past `MDASH_STREAM_FILTER_MAX_KEYS` rooms on one node, its rooms feed widens to whole apps. Routing players by room code at the load balancer keeps every node's room set small and exact.
 
 ---
 
@@ -168,11 +251,12 @@ const dash = createDash({ url: "https://m-dash.example", app: "pk_…", stash })
 - `GET /mdash.js`, `GET /mdash.d.ts` — ES Module client and full TypeScript declarations
 - `GET /.well-known/m-dash.json`, `GET /v1/studio/config` — Service & upstream discovery
 - `GET /v1/studio/integration.md?app=pk_…&name=…` — Tailored AI coding agent guide
+- `GET /v1/studio/starters`, `GET /play/{id}?app=pk_…` — Starter game catalog and hosted, playable starters
 - `/v1/studio/auth/{signup,login}`, `/v1/studio/me`, `/v1/studio/apps`, `/v1/studio/apps/claim`, `/v1/studio/apps/{id}`, `/v1/studio/apps/{id}/{owner,rotate-secret,pulse}`, `/v1/studio/wasm-templates`, `/v1/studio/apps/{id}/hooks[/{mode}[/simulate]]` — Stateless Studio control-plane bridge + WASM referee editor & simulator
 
 ### Gameplay Runtime (`X-M-Stash-App: pk_…` + `Authorization: Bearer <jwt>`)
 - **Leaderboards:** `PUT|GET /v1/boards/{board}/config`, `POST /v1/boards/{board}/scores`, `GET /v1/boards/{board}/{top,me,around}`, `GET /v1/public/boards/{board}/top?app=pk_…`
-- **Rooms & WASM Referees:** `POST|GET /v1/rooms`, `POST /v1/rooms/quick-match`, `PUT|GET|DELETE /v1/rooms/modes/{mode}/hook`, `GET /v1/rooms/{code}`, `POST /v1/rooms/{code}/{join,leave,kick,action,status}`, `PUT /v1/rooms/{code}/state`
+- **Rooms & WASM Referees:** `POST|GET /v1/rooms`, `POST /v1/rooms/quick-match`, `PUT|GET|DELETE /v1/rooms/modes/{mode}/hook`, `GET /v1/rooms/{code}` (`mDash.rooms.get`), `POST /v1/rooms/{code}/{join,leave,kick,action,status}`, `PUT /v1/rooms/{code}/state`
 - **Chat & Presence:** `GET|POST /v1/chat/{channel}/messages`, `PUT|GET /v1/presence`
 - **Real-Time:** `POST /v1/live/ticket`, `GET /v1/live?app=pk_…&ticket=sse_…`, `GET /v1/ws?app=pk_…`
 - **Operations:** `GET /healthz`, `GET /readyz`, `GET /metrics`
@@ -185,9 +269,9 @@ const dash = createDash({ url: "https://m-dash.example", app: "pk_…", stash })
 { "id": "4", "op": "room.state", "code": "ABCD", "ifVersion": 12, "state": { "turn": "p2" } }
 { "id": "5", "op": "room.action", "code": "ABCD", "action": { "cell": 4 } }
 { "id": "6", "op": "room.broadcast", "code": "ABCD", "event": "cursor", "data": { "x": 10, "y": 20 } }
-{ "id": "6", "op": "chat.send", "channel": "room:ABCD", "text": "glhf" }
-{ "id": "7", "op": "rtc.signal", "code": "ABCD", "to": "674c...", "payload": { "kind": "offer", "sdp": "..." } }
-{ "id": "8", "op": "presence.set", "status": "in_game", "roomCode": "ABCD" }
+{ "id": "7", "op": "chat.send", "channel": "room:ABCD", "text": "glhf" }
+{ "id": "8", "op": "rtc.signal", "code": "ABCD", "to": "674c...", "payload": { "kind": "offer", "sdp": "..." } }
+{ "id": "9", "op": "presence.set", "status": "in_game", "roomCode": "ABCD" }
 { "op": "ping" }
 ```
 
@@ -198,7 +282,7 @@ const dash = createDash({ url: "https://m-dash.example", app: "pk_…", stash })
 | Variable | Required | Default | Purpose |
 | --- | --- | --- | --- |
 | `MDASH_PORT` | No | `8090` | HTTP / WebSocket listen port |
-| `MDASH_MONGO_URI` | Yes | `mongodb://localhost:27017/?replicaSet=rs0` | MongoDB replica-set or sharded cluster URI |
+| `MDASH_MONGO_URI` | Yes | `mongodb://localhost:27017/?replicaSet=rs0` | MongoDB 6.0+ replica-set or sharded cluster URI (change-stream pre/post-images) |
 | `MDASH_MONGO_DB` | No | `m_dash` | Dedicated `m-dash` database name |
 | `MSTASH_API_URL` | Yes | `http://localhost:4000` | Upstream `m-stash` URL for server-to-server calls |
 | `MSTASH_PUBLIC_URL` | No | `MSTASH_API_URL` | Browser-facing `m-stash` URL stamped into `mdash-embed.js` when `MSTASH_API_URL` is container-internal |
@@ -211,6 +295,10 @@ const dash = createDash({ url: "https://m-dash.example", app: "pk_…", stash })
 | `MDASH_METRICS_TOKEN` | No | `""` | Optional bearer token protecting `GET /metrics` |
 | `MDASH_REQUIRE_BOARD_CONFIG` | No | `false` | Require explicit `PUT /v1/boards/{board}/config` before score writes |
 | `MDASH_WASM_FUEL` | No | `1000000` | Deterministic instruction fuel ceiling per WASM room action |
+| `MDASH_WASM_CONCURRENCY` | No | CPU count | Max simultaneous referee executions per process (one blocking thread each) |
+| `MDASH_STREAM_FILTER` | No | `interest` | `interest` filters each node's change streams to what its players watch; `all` watches everything |
+| `MDASH_STREAM_REBUILD_MS` | No | `150` | Minimum time between change-stream filter rebuilds |
+| `MDASH_STREAM_FILTER_MAX_KEYS` | No | `5000` | Exact rooms/boards/channels per filter before it widens to whole apps |
 
 **Hard runtime bounds:** HTTP body `<= 512 KB`, WASM module `<= 256 KB` (`<= 2 MB` linear memory, `<= 256 KB` stack), WS frame `<= 64 KB`, room `state` `<= 32 KB`, room `action` `<= 8 KB`, WebRTC signal `<= 16 KB`, chat `<= 500` chars, board `meta` `<= 512 B`, presence `meta` `<= 256 B`, max `64` players/room, max `5` concurrent WS connections per `(appId, uid)`, max `20` subscriptions per socket.
 
@@ -234,6 +322,6 @@ CI ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml)) enforces `cargo fm
 
 ## Deep Dives
 
-- **[The Live Layer](./blog-1.md)** — Why multiplayer games need a second backend, and how `m-dash` runs rooms, leaderboards, and fan-out on one MongoDB Change Stream with zero Redis.
+- **[The Live Layer](./blog-1.md)** — Why multiplayer games need a second backend, and how `m-dash` runs rooms, leaderboards, and fan-out on interest-filtered MongoDB change streams with zero Redis.
 - **[One Script Tag, Zero Stored Secrets](./blog-2.md)** — How borrowed trust, `m-dash` Studio, and a framework-neutral browser embed eliminate both developer friction and cross-service credential blast radius.
 

@@ -51,7 +51,7 @@ To keep that tax small and predictable in production, `m-dash` enforces three op
 
 - **Strict `401` vs. `502` separation:** If `m-stash` rejects an expired or tampered token, `m-dash` returns `401 Unauthorized`. If `m-stash` times out, drops TCP, or returns a `5xx` server error, `m-dash` returns `502 Bad Gateway` (`auth_upstream_error`). Conflating the two is a classic production bug—returning `401` during a 5-second upstream deploy tricks frontend clients into wiping valid sessions and logging active players out mid-game.
 - **Hot-path absorption:** Active players hit the SHA-256 verification cache, riding through brief upstream blips untouched.
-- **Honest readiness:** `GET /readyz` probes MongoDB, the active Change Stream watcher, *and* `m-stash` `/healthz`, surfacing upstream degradation immediately to orchestrators. And if scale ever demands zero-round-trip verification for member tokens, `m-stash` can publish an asymmetric Ed25519 public key via `/.well-known/jwks.json`—buying back local verification without ever sharing a private secret.
+- **Honest readiness:** `GET /readyz` probes MongoDB, both change-stream feeds, *and* `m-stash` `/healthz`, surfacing upstream degradation immediately to orchestrators. And if scale ever demands zero-round-trip verification for member tokens, `m-stash` can publish an asymmetric Ed25519 public key via `/.well-known/jwks.json`—buying back local verification without ever sharing a private secret.
 
 ## Creator Studio: Multi-Game Control Without a Master Key
 

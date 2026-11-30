@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Neon Tic-Tac-Toe · m-dash starter</title>
+  <!--
+    One tag wires window.mStash (player accounts) and window.mDash (live multiplayer).
+    Opened from m-dash Studio → Starter Games, both values are filled in for you.
+    Otherwise replace __MDASH_URL__ (e.g. https://dash.example.com) and __APP_KEY__ (pk_…).
+  -->
+  <script src="__MDASH_URL__/mdash-embed.js" data-app-key="__APP_KEY__" data-persist="session"></script>
+  <style>
+    :root {
+      --bg: #07080d; --panel: rgba(255, 255, 255, 0.045); --line: rgba(255, 255, 255, 0.09);
+      --text: #eef1f7; --muted: #8b93a7; --pink: #ff4fd8; --cyan: #22d3ee; --mint: #00ed64; --sun: #ffb547;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
+      background:
+        radial-gradient(900px 520px at 0% -10%, rgba(255, 79, 216, 0.16), transparent 60%),
+        radial-gradient(800px 480px at 110% 0%, rgba(34, 211, 238, 0.13), transparent 60%),
+        var(--bg);
+      color: var(--text); font: 15px/1.5 Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    .app { width: min(460px, 100%); display: grid; gap: 16px; }
+    .brand { display: flex; align-items: center; justify-content: space-between; color: var(--muted); font-size: 13px; }
+    .brand b { color: var(--mint); font-weight: 600; letter-spacing: 0.02em; }
+    h1 {
+      margin: 0; font-size: 30px; letter-spacing: -0.02em;
+      background: linear-gradient(120deg, var(--pink), var(--cyan)); -webkit-background-clip: text; background-clip: text; color: transparent;
+    }
+    .card { background: var(--panel); border: 1px solid var(--line); border-radius: 20px; padding: 22px; backdrop-filter: blur(14px); }
+    .status { min-height: 24px; color: var(--muted); }
+    .status[data-tone="good"] { color: var(--mint); }
+    .status[data-tone="warn"] { color: var(--sun); }
+    button { font: inherit; cursor: pointer; border-radius: 12px; border: 1px solid var(--line); background: transparent; color: var(--text); padding: 11px 16px; }
+    button:disabled { opacity: 0.45; cursor: default; }
+    .primary { border: 0; font-weight: 700; color: #07080d; background: linear-gradient(135deg, var(--pink), var(--cyan)); }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    input { font: inherit; width: 100%; padding: 11px 13px; border-radius: 12px; border: 1px solid var(--line); background: rgba(0, 0, 0, 0.3); color: var(--text); }
+    details { color: var(--muted); margin-top: 14px; }
+    details form { display: grid; gap: 10px; margin-top: 12px; }
+    .board { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 18px 0; }
+    .cell {
+      aspect-ratio: 1; font-size: 46px; font-weight: 800; border-radius: 16px;
+      background: rgba(255, 255, 255, 0.03); transition: transform 0.12s, background 0.12s;
+    }
+    .cell:disabled { opacity: 1; }
+    .cell:not(:disabled):hover { transform: translateY(-2px); background: rgba(255, 255, 255, 0.07); }
+    .cell[data-mark="1"] { color: var(--pink); text-shadow: 0 0 22px rgba(255, 79, 216, 0.55); }
+    .cell[data-mark="2"] { color: var(--cyan); text-shadow: 0 0 22px rgba(34, 211, 238, 0.55); }
+    .players { display: flex; justify-content: space-between; gap: 8px; font-size: 14px; color: var(--muted); }
+    .players strong { color: var(--text); }
+    .muted { color: var(--muted); font-size: 13px; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <main class="app">
+    <div class="brand"><span><b>m-dash</b> starter</span><span id="who"></span></div>
+    <h1>Neon Tic-Tac-Toe</h1>
+
+    <section class="card" data-view="setup" hidden>
+      <p>This starter needs your game key. Open it from <strong>m-dash Studio → Starter Games</strong>,
+        or set <code>src</code> and <code>data-app-key</code> on the m-dash script tag.</p>
+    </section>
+
+    <section class="card" data-view="auth" hidden>
+      <p class="muted">Every move is checked by a WebAssembly referee on the server, so nobody can cheat from devtools.</p>
+      <button class="primary" id="guest">Play as guest</button>
+      <details>
+        <summary>Sign in with an account</summary>
+        <form id="login">
+          <input id="email" type="email" placeholder="Email" required autocomplete="email" />
+          <input id="password" type="password" placeholder="Password" required minlength="12" autocomplete="current-password" />
+          <button>Sign in</button>
+        </form>
+      </details>
+    </section>
+
+    <section class="card" data-view="game" hidden>
+      <div class="players"><span>You: <strong id="you">…</strong></span><span id="room"></span><span>Them: <strong id="them">…</strong></span></div>
+      <div class="board" id="board"></div>
+      <div class="row"><button class="primary" id="again" hidden>Play again</button><button id="signout">Sign out</button></div>
+    </section>
+
+    <p class="status" id="status" aria-live="polite"></p>
+  </main>
+
+  <script>
+    const MODE = "ttt"; // Studio deploys the Tic-Tac-Toe referee to this room mode.
+    const MARKS = ["", "✕", "◯"];
+
+    const $ = (sel) => document.querySelector(sel);
+    const view = (name) => document.querySelectorAll("[data-view]").forEach((el) => (el.hidden = el.dataset.view !== name));
+    function say(text, tone = "") {
+      $("#status").textContent = text;
+      $("#status").dataset.tone = tone;
+    }
+
+    // ---- Player identity (m-stash) ---------------------------------------
+    const ID_KEY = `m-dash-starter:${window.mDash?.appKey}`;
+    const me = () => JSON.parse(sessionStorage.getItem(ID_KEY) || "null");
+    function remember(res, fallbackName) {
+      const player = { uid: res.user?.id ?? null, name: res.namespace?.slug ?? fallbackName };
+      sessionStorage.setItem(ID_KEY, JSON.stringify(player));
+      return player;
+    }
+    async function playAsGuest() {
+      for (let attempt = 0; ; attempt++) {
+        const name = `guest-${Math.random().toString(36).slice(2, 7)}`;
+        try {
+          const res = await mStash.signup({ email: `${name}@guest.m-dash.dev`, password: crypto.randomUUID(), username: name });
+          return remember(res, name);
+        } catch (err) {
+          if (err.status !== 409 || attempt === 2) throw err;
+        }
+      }
+    }
+    function signOut(message = "") {
+      leaveRoom();
+      mStash.logout();
+      sessionStorage.removeItem(ID_KEY);
+      view("auth");
+      say(message);
+    }
+    function fail(err) {
+      if (err.status === 401) return signOut("Your session expired. Sign in again.");
+      say(err.message, "warn");
+    }
+
+    // ---- Match ------------------------------------------------------------
+    let player = null;
+    let room = null;
+    const isMe = (member) => member.userId === player.uid || member.username === player.name;
+
+    async function start() {
+      player = me();
+      $("#who").textContent = player.name;
+      view("game");
+      renderBoard();
+      try {
+        await mDash.rooms.hooks.get(MODE);
+      } catch (err) {
+        if (err.status !== 404) return fail(err);
+        return say(`No referee on mode "${MODE}" yet. In m-dash Studio → Starter Games, press Play: it deploys the referee for you.`, "warn");
+      }
+      findMatch().catch(fail);
+    }
+
+    async function findMatch() {
+      leaveRoom();
+      $("#again").hidden = true;
+      say("Finding an opponent…");
+      room = await mDash.rooms.quickMatch({ mode: MODE, maxPlayers: 2 });
+      room.offs = [room.on("state", apply), room.on("room.closed", apply)];
+      // Subscribe, then snapshot, so a join that lands in between is never missed.
+      await mDash.subscribe(`room:${room.code}`);
+      apply(await mDash.rooms.get(room.code));
+    }
+
+    function apply(doc) {
+      if (!room || doc.code !== room.code || doc.stateVersion < room.stateVersion) return;
+      Object.assign(room, doc);
+      render();
+    }
+
+    function leaveRoom() {
+      if (!room) return;
+      room.offs?.forEach((off) => off());
+      room.leave().catch(() => {});
+      room = null;
+    }
+
+    async function play(cell) {
+      try {
+        const res = await room.act({ cell });
+        apply({ code: room.code, ...res });
+      } catch (err) {
+        fail(err);
+      }
+    }
+
+    // ---- Rendering --------------------------------------------------------
+    function renderBoard(board = Array(9).fill(0), canPlay = false) {
+      $("#board").replaceChildren(...board.map((mark, i) => {
+        const cell = document.createElement("button");
+        cell.className = "cell";
+        cell.dataset.mark = mark;
+        cell.textContent = MARKS[mark] || "";
+        cell.disabled = !canPlay || mark !== 0;
+        cell.onclick = () => play(i);
+        return cell;
+      }));
+    }
+
+    function render() {
+      const members = room.members || [];
+      const seat = members.findIndex(isMe);
+      const themSeat = seat === 0 ? 1 : 0;
+      const them = members[themSeat];
+      const { board = Array(9).fill(0), turn = 0, winner = 0, moves = 0 } = room.state || {};
+      const myTurn = !winner && members.length === 2 && turn === seat;
+      const abandoned = !winner && members.length < 2 && moves > 0;
+
+      $("#room").textContent = `Room ${room.code}`;
+      $("#you").textContent = `${MARKS[seat + 1] || ""} ${player.name}`;
+      $("#them").textContent = them ? `${MARKS[themSeat + 1]} ${them.username}` : "…";
+      renderBoard(board, myTurn);
+      $("#again").hidden = !winner && !abandoned;
+
+      if (winner === 3) say("Draw. Run it back?");
+      else if (winner) say(winner === seat + 1 ? "You win! 🌴" : `${them?.username ?? "They"} won this one.`, winner === seat + 1 ? "good" : "");
+      else if (abandoned) say("Your opponent left. Find a new match?");
+      else if (members.length < 2) say("Waiting for an opponent… open this page in a second tab to play yourself.");
+      else say(myTurn ? "Your move." : `${them.username} is thinking…`, myTurn ? "good" : "");
+    }
+
+    // ---- Wiring -----------------------------------------------------------
+    $("#guest").onclick = () => playAsGuest().then(start).catch(fail);
+    $("#login").onsubmit = (event) => {
+      event.preventDefault();
+      mStash.login({ email: $("#email").value, password: $("#password").value })
+        .then((res) => remember(res, $("#email").value.split("@")[0]))
+        .then(start)
+        .catch(fail);
+    };
+    $("#again").onclick = () => findMatch().catch(fail);
+    $("#signout").onclick = () => signOut();
+    // After a reconnect or a server-side stream reset, refetch the authoritative room.
+    const refresh = () => room && mDash.rooms.get(room.code).then(apply).catch(() => {});
+    document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && refresh());
+
+    if (!window.mDash) view("setup");
+    else {
+      mDash.on("resync", refresh);
+      mStash.token && me() ? start() : view("auth");
+    }
+  </script>
+</body>
+</html>

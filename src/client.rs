@@ -275,6 +275,7 @@ const MDASH_CORE_JS: &str = r#"function createDash({ url, app, stash }) {
         const res = await request("POST", "/v1/rooms/quick-match", opts);
         return wrapRoom(res.room);
       },
+      get: (code) => request("GET", `/v1/rooms/${encodeURIComponent(code)}`),
       list: (mode) => request("GET", `/v1/rooms${mode ? `?mode=${encodeURIComponent(mode)}` : ""}`),
       act: (code, action, { ifVersion } = {}) =>
         request("POST", `/v1/rooms/${encodeURIComponent(code)}/action`, { action, ifVersion }),
@@ -772,8 +773,13 @@ export interface PresenceEntry {
   status: PresenceStatus;
   roomCode?: string;
   meta?: Record<string, unknown>;
+  /** Increments only when a visible field changes; lease renewals leave it untouched. */
+  rev: number;
   updatedAt: string;
 }
+
+/** `presence.update` payload: a visible change, or a lease that expired. */
+export type PresenceUpdate = PresenceEntry | { userId: string; status: "offline" };
 
 export interface RtcSignalEvent<TPayload = unknown> {
   _id?: string;
@@ -878,6 +884,8 @@ export interface DashClient {
     quickMatch<TState = Record<string, unknown>>(
       opts?: QuickMatchOptions<TState>
     ): Promise<DashRoom<TState>>;
+    /** Fresh snapshot of a room you belong to (or a public room). */
+    get<TState = Record<string, unknown>>(code: string): Promise<RoomData<TState>>;
     list(mode?: string): Promise<{ rooms: RoomSummary[] }>;
     act<TState = Record<string, unknown>, TAction = Record<string, unknown>>(
       code: string,

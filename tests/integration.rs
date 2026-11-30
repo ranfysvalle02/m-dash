@@ -1,8 +1,8 @@
 mod common;
 
-use std::time::Duration;
+use std::{sync::atomic::Ordering, time::Duration};
 
-use common::{req, setup};
+use common::{add_node, req, setup, setup_with};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -881,7 +881,7 @@ async fn wasm_infinite_loop_hook_traps_on_fuel_without_wedging_server() {
         APP_A,
         "alice",
     )
-    .json(&json!({ "mode": "spin", "maxPlayers": 2 }))
+    .json(&json!({ "mode": "spin", "maxPlayers": 2, "state": { "winner": 99 } }))
     .send()
     .await
     .unwrap()
@@ -889,6 +889,10 @@ async fn wasm_infinite_loop_hook_traps_on_fuel_without_wedging_server() {
     .await
     .unwrap();
     let code = room["code"].as_str().unwrap();
+    // Regression: an enforced referee with no initialState must still discard the
+    // client's starting state instead of letting a player open a room they've won.
+    assert_eq!(room["writePolicy"], "wasm");
+    assert_eq!(room["state"], json!({}));
 
     let trapped = req(
         &client,
@@ -913,6 +917,652 @@ async fn wasm_infinite_loop_hook_traps_on_fuel_without_wedging_server() {
         .await
         .unwrap();
     assert_eq!(health.status(), 200);
+}
+
+// ---------------------------------------------------------------------------
+// 11. Hidden information: state.secret never leaves the server and each player
+//     sees only their own state.private entry, over HTTP and WebSocket fan-out.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn wasm_hidden_state_is_projected_per_player() {
+    let ctx = ctx_or_skip!();
+    let client = reqwest::Client::new();
+
+    // Requesting a WASM room for a mode with no referee is rejected outright.
+    let no_ref = req(
+        &client,
+        Method::POST,
+        &ctx.base,
+        "/v1/rooms",
+        APP_A,
+        "alice",
+    )
+    .json(&json!({ "mode": "unrefereed", "writePolicy": "wasm" }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(no_ref.status(), 400);
+
+    let deploy = req(
+        &client,
+        Method::PUT,
+        &ctx.base,
+        "/v1/rooms/modes/rps/hook",
+        APP_A,
+        "admin:ops",
+    )
+    .json(&json!({
+        "wat": m_dash::wasm::WAT_SEALED_RPS,
+        "enforcePolicy": true,
+        "initialState": { "locked": 0, "winner": 0, "secret": { "salt": 777 } }
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(deploy.status(), 200);
+
+    // Players cannot read secret seeds baked into the hook's initialState.
+    let hook_view: Value = req(
+        &client,
+        Method::GET,
+        &ctx.base,
+        "/v1/rooms/modes/rps/hook",
+        APP_A,
+        "alice",
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert!(hook_view["initialState"].get("secret").is_none());
+
+    let room: Value = req(
+        &client,
+        Method::POST,
+        &ctx.base,
+        "/v1/rooms",
+        APP_A,
+        "alice",
+    )
+    .json(&json!({ "mode": "rps", "maxPlayers": 2 }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let code = room["code"].as_str().unwrap().to_string();
+    assert!(room["state"].get("secret").is_none());
+    let alice_uid = room["hostId"].as_str().unwrap().to_string();
+
+    req(
+        &client,
+        Method::POST,
+        &ctx.base,
+        &format!("/v1/rooms/{code}/join"),
+        APP_A,
+        "bob",
+    )
+    .send()
+    .await
+    .unwrap();
+
+    // Bob watches the room over WebSocket.
+    let ws_url = format!("{}/v1/ws?app={APP_A}", ctx.base.replace("http://", "ws://"));
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    ws.send(Message::Text(
+        json!({ "id": "1", "op": "auth", "app": APP_A, "token": "bob" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    expect_ws_ack(&mut ws, "1").await;
+    ws.send(Message::Text(
+        json!({ "id": "2", "op": "sub", "channels": [format!("room:{code}")] })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    expect_ws_ack(&mut ws, "2").await;
+
+    // Alice locks in paper; her own response shows it only under her private entry.
+    let alice_move: Value = req(
+        &client,
+        Method::POST,
+        &ctx.base,
+        &format!("/v1/rooms/{code}/action"),
+        APP_A,
+        "alice",
+    )
+    .json(&json!({ "action": { "move": 2 } }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert!(alice_move["state"].get("secret").is_none());
+    assert_eq!(alice_move["state"]["private"][&alice_uid]["move"], 2);
+    assert_eq!(alice_move["state"]["locked"], 1);
+
+    // Bob's live fan-out frame for that move carries no secret and no private data.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut bob_frame = None;
+    while tokio::time::Instant::now() < deadline {
+        match next_ws_json(&mut ws, deadline - tokio::time::Instant::now()).await {
+            Some(v) if v["event"] == "room.updated" && v["data"]["state"]["locked"] == 1 => {
+                bob_frame = Some(v);
+                break;
+            }
+            Some(_) => continue,
+            None => break,
+        }
+    }
+    let bob_frame = bob_frame.expect("bob never received room.updated");
+    assert!(bob_frame["data"]["state"].get("secret").is_none());
+    assert_eq!(bob_frame["data"]["state"]["private"], json!({}));
+
+    // Bob's HTTP view hides Alice's move too.
+    let bob_get: Value = req(
+        &client,
+        Method::GET,
+        &ctx.base,
+        &format!("/v1/rooms/{code}"),
+        APP_A,
+        "bob",
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert!(bob_get["state"].get("secret").is_none());
+    assert!(bob_get["state"]["private"].get(&alice_uid).is_none());
+
+    // Bob locks in rock: both moves are revealed and paper (seat 0) wins.
+    let finale: Value = req(
+        &client,
+        Method::POST,
+        &ctx.base,
+        &format!("/v1/rooms/{code}/action"),
+        APP_A,
+        "bob",
+    )
+    .json(&json!({ "action": { "move": 1 } }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(finale["state"]["winner"], 1);
+    assert_eq!(finale["state"]["reveal0"], 2);
+    assert_eq!(finale["state"]["reveal1"], 1);
+    assert!(finale["state"].get("secret").is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Hidden state in client-writable rooms: `host` rooms are listen servers (the
+// host sees and writes everything); `any` rooms let members write only their
+// own private slot and can never read or clobber the secret.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn client_writable_rooms_protect_hidden_state() {
+    let ctx = ctx_or_skip!();
+    let client = reqwest::Client::new();
+
+    async fn call(
+        client: &reqwest::Client,
+        base: &str,
+        method: Method,
+        path: &str,
+        token: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let mut r = req(client, method, base, path, APP_A, token);
+        if let Some(b) = body {
+            r = r.json(&b);
+        }
+        let resp = r.send().await.unwrap();
+        let status = resp.status().as_u16();
+        (status, resp.json().await.unwrap_or(Value::Null))
+    }
+
+    // --- host room: dealer deals private hands --------------------------------
+    let (_, room) = call(
+        &client,
+        &ctx.base,
+        Method::POST,
+        "/v1/rooms",
+        "dealer",
+        Some(json!({
+            "mode": "cards",
+            "writePolicy": "host",
+            "state": { "round": 1, "secret": { "deck": [4, 5, 6] } }
+        })),
+    )
+    .await;
+    let code = room["code"].as_str().unwrap().to_string();
+    let dealer_uid = room["hostId"].as_str().unwrap().to_string();
+    assert_eq!(room["state"]["secret"]["deck"], json!([4, 5, 6]));
+
+    let (_, joined) = call(
+        &client,
+        &ctx.base,
+        Method::POST,
+        &format!("/v1/rooms/{code}/join"),
+        "punter",
+        None,
+    )
+    .await;
+    assert!(joined["state"].get("secret").is_none());
+    let punter_uid = joined["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["userId"].as_str())
+        .find(|u| *u != dealer_uid)
+        .unwrap()
+        .to_string();
+
+    let dealt = json!({
+        "round": 2,
+        "secret": { "deck": [6] },
+        "private": { &dealer_uid: { "hand": [4] }, &punter_uid: { "hand": [5] } }
+    });
+    let (status, host_view) = call(
+        &client,
+        &ctx.base,
+        Method::PUT,
+        &format!("/v1/rooms/{code}/state"),
+        "dealer",
+        Some(json!({ "state": dealt, "ifVersion": 1 })),
+    )
+    .await;
+    assert_eq!(status, 200, "{host_view}");
+    assert_eq!(host_view["state"], dealt);
+
+    let (_, punter_view) = call(
+        &client,
+        &ctx.base,
+        Method::GET,
+        &format!("/v1/rooms/{code}"),
+        "punter",
+        None,
+    )
+    .await;
+    assert_eq!(
+        punter_view["state"],
+        json!({ "round": 2, "private": { &punter_uid: { "hand": [5] } } })
+    );
+
+    // --- any room: members merge into their own slot only ---------------------
+    let (_, room) = call(
+        &client,
+        &ctx.base,
+        Method::POST,
+        "/v1/rooms",
+        "ann",
+        Some(json!({
+            "mode": "notes",
+            "state": { "turn": 0, "secret": { "answer": 42 } }
+        })),
+    )
+    .await;
+    let code = room["code"].as_str().unwrap().to_string();
+    let ann_uid = room["hostId"].as_str().unwrap().to_string();
+    assert!(
+        room["state"].get("secret").is_none(),
+        "even the creator of an `any` room cannot read the secret back"
+    );
+    call(
+        &client,
+        &ctx.base,
+        Method::POST,
+        &format!("/v1/rooms/{code}/join"),
+        "ben",
+        None,
+    )
+    .await;
+
+    let (status, _) = call(
+        &client,
+        &ctx.base,
+        Method::PUT,
+        &format!("/v1/rooms/{code}/state"),
+        "ann",
+        Some(json!({
+            "state": { "turn": 1, "private": { &ann_uid: { "note": "ann-only" } } },
+            "ifVersion": 1
+        })),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // Ben tries to overwrite the secret, clobber Ann's slot, and smuggle a field
+    // path that would echo the secret if it were evaluated by MongoDB.
+    let (status, ben_view) = call(
+        &client,
+        &ctx.base,
+        Method::PUT,
+        &format!("/v1/rooms/{code}/state"),
+        "ben",
+        Some(json!({
+            "state": {
+                "turn": 2,
+                "leak": "$state.secret",
+                "secret": { "answer": 0 },
+                "private": { &ann_uid: { "note": "hijacked" }, "ben": "ignored" }
+            },
+            "ifVersion": 2
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{ben_view}");
+    assert_eq!(ben_view["state"]["leak"], "$state.secret");
+    assert!(ben_view["state"].get("secret").is_none());
+
+    let stored = ctx
+        .state
+        .db
+        .collection::<bson::Document>("rooms")
+        .find_one(bson::doc! { "code": &code })
+        .await
+        .unwrap()
+        .unwrap();
+    let stored: Value = bson::from_bson(stored.get("state").cloned().unwrap()).unwrap();
+    assert_eq!(stored["turn"], 2);
+    assert_eq!(stored["leak"], "$state.secret");
+    assert_eq!(stored["secret"], json!({ "answer": 42 }));
+    assert_eq!(
+        stored["private"],
+        json!({ &ann_uid: { "note": "ann-only" } })
+    );
+}
+
+// Dropped SSE streams must release their connection slot; otherwise a player who
+// reconnects a few times is locked out by the per-user connection cap.
+#[tokio::test]
+async fn sse_disconnects_release_connection_slots() {
+    let ctx = ctx_or_skip!();
+    let client = reqwest::Client::new();
+
+    for attempt in 0..(m_dash::config::MAX_CONNS_PER_USER * 2) {
+        let ticket: Value = req(
+            &client,
+            Method::POST,
+            &ctx.base,
+            "/v1/live/ticket",
+            APP_A,
+            "flaky-wifi",
+        )
+        .json(&json!({ "channels": ["board:ladder"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        let t = ticket["ticket"].as_str().unwrap();
+        let resp = client
+            .get(format!("{}/v1/live?app={APP_A}&ticket={t}", ctx.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "reconnect #{attempt} was refused");
+        let mut stream = resp.bytes_stream();
+        let _ = tokio::time::timeout(Duration::from_millis(150), stream.next()).await;
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Channel-addressed documents: each node's change stream carries only what its
+// own players watch, and widening that filter never drops or repeats an event.
+// ---------------------------------------------------------------------------
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn ws_subscribed(base: &str, token: &str, channels: &[String]) -> Ws {
+    let url = format!("{}/v1/ws?app={APP_A}", base.replace("http://", "ws://"));
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    ws.send(Message::Text(
+        json!({ "id": "a", "op": "auth", "app": APP_A, "token": token })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    expect_ws_ack(&mut ws, "a").await;
+    ws_sub(&mut ws, "s", channels).await;
+    ws
+}
+
+async fn ws_sub(ws: &mut Ws, id: &str, channels: &[String]) {
+    ws.send(Message::Text(
+        json!({ "id": id, "op": "sub", "channels": channels })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    expect_ws_ack(ws, id).await;
+}
+
+async fn create_room(client: &reqwest::Client, base: &str, token: &str) -> String {
+    let room: Value = req(client, Method::POST, base, "/v1/rooms", APP_A, token)
+        .json(&json!({ "mode": "relay", "state": { "n": 0 } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    room["code"].as_str().unwrap().to_string()
+}
+
+async fn put_state(client: &reqwest::Client, base: &str, token: &str, code: &str, version: i64) {
+    let res = req(
+        client,
+        Method::PUT,
+        base,
+        &format!("/v1/rooms/{code}/state"),
+        APP_A,
+        token,
+    )
+    .json(&json!({ "state": { "n": version }, "ifVersion": version }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+}
+
+/// `(channel, stateVersion)` of every `room.updated` frame received until `quiet` passes without one.
+async fn collect_room_updates(ws: &mut Ws, quiet: Duration) -> Vec<(String, i64)> {
+    let mut seen = Vec::new();
+    while let Some(v) = next_ws_json(ws, quiet).await {
+        if v["event"] == "room.updated" {
+            seen.push((
+                v["channel"].as_str().unwrap_or("").to_string(),
+                v["data"]["stateVersion"].as_i64().unwrap_or(-1),
+            ));
+        }
+    }
+    seen
+}
+
+#[tokio::test]
+async fn nodes_only_read_the_change_events_their_players_watch() {
+    let ctx = ctx_or_skip!();
+    let node_b = add_node(&ctx, "dash-b").await;
+    let client = reqwest::Client::new();
+
+    let code = create_room(&client, &ctx.base, "alice").await;
+    let room_ch = format!("room:{code}");
+    let mut alice = ws_subscribed(&ctx.base, "alice", std::slice::from_ref(&room_ch)).await;
+    let events_b = || node_b.state.metrics.stream_events.load(Ordering::Relaxed);
+    let b_before = events_b();
+
+    for v in 1..=20 {
+        put_state(&client, &ctx.base, "alice", &code, v).await;
+    }
+    let seen = collect_room_updates(&mut alice, Duration::from_secs(3)).await;
+    let versions: Vec<i64> = seen.iter().map(|(_, v)| *v).collect();
+    assert_eq!(versions, (2..=21).collect::<Vec<_>>());
+    assert_eq!(
+        events_b() - b_before,
+        0,
+        "node B has no players in this room, so MongoDB must not send it the room's events"
+    );
+
+    // Once a player on node B watches the room, node B starts receiving it.
+    let joined = req(
+        &client,
+        Method::POST,
+        &node_b.base,
+        &format!("/v1/rooms/{code}/join"),
+        APP_A,
+        "bob",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(joined.status(), 200);
+    let mut bob = ws_subscribed(&node_b.base, "bob", std::slice::from_ref(&room_ch)).await;
+    put_state(&client, &node_b.base, "bob", &code, 21).await;
+    let seen = collect_room_updates(&mut bob, Duration::from_secs(3)).await;
+    assert!(seen.contains(&(room_ch, 22)), "bob saw {seen:?}");
+    assert!(events_b() > b_before);
+}
+
+#[tokio::test]
+async fn filter_rebuilds_replay_skipped_events_without_duplicates() {
+    // A long rebuild interval holds the old, narrower filter open while we write.
+    let Some(ctx) =
+        setup_with(|cfg| cfg.stream_rebuild_interval = Duration::from_millis(1500)).await
+    else {
+        return;
+    };
+    let client = reqwest::Client::new();
+    let room_a = create_room(&client, &ctx.base, "alice").await;
+    let room_b = create_room(&client, &ctx.base, "alice").await;
+    let (ch_a, ch_b) = (format!("room:{room_a}"), format!("room:{room_b}"));
+
+    let mut ws = ws_subscribed(&ctx.base, "alice", std::slice::from_ref(&ch_a)).await;
+    put_state(&client, &ctx.base, "alice", &room_a, 1).await;
+    assert!(wait_for_event(&mut ws, "room.updated", Duration::from_secs(8)).await);
+
+    // Subscribe to B, then write to B (not yet in the stream filter) and to A
+    // (already in it) before the rebuild can happen.
+    ws_sub(&mut ws, "b", std::slice::from_ref(&ch_b)).await;
+    for v in 1..=3 {
+        put_state(&client, &ctx.base, "alice", &room_b, v).await;
+    }
+    put_state(&client, &ctx.base, "alice", &room_a, 2).await;
+
+    let seen = collect_room_updates(&mut ws, Duration::from_secs(4)).await;
+    let only = |ch: &str| -> Vec<i64> {
+        seen.iter()
+            .filter(|(c, _)| c == ch)
+            .map(|(_, v)| *v)
+            .collect()
+    };
+    assert_eq!(
+        only(&ch_b),
+        vec![2, 3, 4],
+        "missed or reordered B events: {seen:?}"
+    );
+    assert_eq!(
+        only(&ch_a),
+        vec![3],
+        "A's event must arrive exactly once: {seen:?}"
+    );
+    assert!(
+        ctx.state
+            .metrics
+            .stream_replay_skips
+            .load(Ordering::Relaxed)
+            >= 1,
+        "the rebuild should have replayed and skipped A's already-delivered event"
+    );
+}
+
+#[tokio::test]
+async fn presence_lease_renewals_never_reach_the_change_stream() {
+    let ctx = ctx_or_skip!();
+    let client = reqwest::Client::new();
+    let mut watcher = ws_subscribed(&ctx.base, "watcher", &["presence".to_string()]).await;
+
+    let put = |status: &'static str| {
+        req(
+            &client,
+            Method::PUT,
+            &ctx.base,
+            "/v1/presence",
+            APP_A,
+            "dana",
+        )
+        .json(&json!({ "status": status }))
+        .send()
+    };
+    for status in ["online", "online", "online", "away", "away"] {
+        assert_eq!(put(status).await.unwrap().status(), 200);
+    }
+
+    let mut statuses = Vec::new();
+    while let Some(v) = next_ws_json(&mut watcher, Duration::from_secs(3)).await {
+        if v["event"] == "presence.update" {
+            statuses.push(v["data"]["status"].as_str().unwrap_or("").to_string());
+        }
+    }
+    assert_eq!(statuses, ["online", "away"], "heartbeats must not fan out");
+}
+
+#[tokio::test]
+async fn starter_games_are_listed_and_playable_with_a_game_key() {
+    let ctx = ctx_or_skip!();
+    let client = reqwest::Client::new();
+
+    let starters: Value = client
+        .get(format!("{}/v1/studio/starters", ctx.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids: Vec<&str> = starters["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert_eq!(ids, ["tic-tac-toe", "sealed-rps", "reaction-rush"]);
+
+    let play = |path: &str| client.get(format!("{}{path}", ctx.base)).send();
+    let page = play("/play/tic-tac-toe?app=pk_app_alpha").await.unwrap();
+    assert_eq!(page.status(), 200);
+    let html = page.text().await.unwrap();
+    assert!(html.contains(r#"<script src="/mdash-embed.js" data-app-key="pk_app_alpha""#));
+
+    assert_eq!(play("/play/tic-tac-toe").await.unwrap().status(), 400);
+    assert_eq!(
+        play("/play/tic-tac-toe?app=pk_<script>")
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        play("/play/nope?app=pk_app_alpha").await.unwrap().status(),
+        404
+    );
 }
 
 // --------------------------- WebSocket helpers -----------------------------

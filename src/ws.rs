@@ -25,9 +25,10 @@ use crate::{
         AppState, MAX_SIGNAL_BYTES, MAX_SUBS_PER_CONN, MAX_WS_FRAME_BYTES, bson_after, bson_now,
     },
     error::ApiError,
-    hub::ConnId,
+    hub::{ConnId, Frame, FrameSender},
     presence::upsert_presence,
     rooms::{apply_room_action, apply_room_state_cas},
+    routing,
 };
 
 #[derive(Deserialize)]
@@ -136,18 +137,18 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, query_app: Str
     }
 
     state.metrics.active_ws.fetch_add(1, Ordering::Relaxed);
-    let (tx, mut rx) = mpsc::channel::<String>(256);
+    let (tx, mut rx) = mpsc::channel::<Frame>(256);
     let subs = Arc::new(Mutex::new(HashSet::<String>::new()));
 
     // Auto-subscribe user inbox for direct signaling and kicks
     let user_ch = format!("user:{}", player.uid);
     state
         .hub
-        .subscribe(&player.app_id, &user_ch, conn_id, tx.clone());
+        .subscribe(&player.app_id, &user_ch, conn_id, &player.uid, tx.clone());
     subs.lock().await.insert(user_ch);
 
     let _ = tx
-        .send(
+        .send(Frame::control(
             json!({
                 "op": "ack",
                 "id": auth_id,
@@ -159,7 +160,7 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, query_app: Str
                 }
             })
             .to_string(),
-        )
+        ))
         .await;
 
     let mut shutdown_rx = state.shutdown_tx.subscribe();
@@ -168,7 +169,7 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, query_app: Str
         loop {
             tokio::select! {
                 Some(frame) = rx.recv() => {
-                    if ws_tx.send(Message::Text(frame.into())).await.is_err() {
+                    if ws_tx.send(Message::Text(frame.json)).await.is_err() {
                         break;
                     }
                 }
@@ -217,7 +218,7 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, query_app: Str
     writer.abort();
 }
 
-fn send_ws_err(tx: &mpsc::Sender<String>, id: Value, code: &str, error: &str, data: Option<Value>) {
+fn send_ws_err(tx: &FrameSender, id: Value, code: &str, error: &str, data: Option<Value>) {
     let mut payload = json!({
         "op": "err",
         "id": id,
@@ -227,11 +228,11 @@ fn send_ws_err(tx: &mpsc::Sender<String>, id: Value, code: &str, error: &str, da
     if let Some(d) = data {
         payload["data"] = d;
     }
-    let _ = tx.try_send(payload.to_string());
+    let _ = tx.try_send(Frame::control(payload.to_string()));
 }
 
-fn send_ws_ack(tx: &mpsc::Sender<String>, id: Value, data: Value) {
-    let _ = tx.try_send(
+fn send_ws_ack(tx: &FrameSender, id: Value, data: Value) {
+    let _ = tx.try_send(Frame::control(
         json!({
             "op": "ack",
             "id": id,
@@ -239,7 +240,7 @@ fn send_ws_ack(tx: &mpsc::Sender<String>, id: Value, data: Value) {
             "data": data,
         })
         .to_string(),
-    );
+    ));
 }
 
 async fn dispatch_ws_frame(
@@ -247,7 +248,7 @@ async fn dispatch_ws_frame(
     player: &VerifiedPlayer,
     profile: &PlayerProfile,
     conn_id: ConnId,
-    tx: &mpsc::Sender<String>,
+    tx: &FrameSender,
     subs: &Arc<Mutex<HashSet<String>>>,
     msg: Value,
 ) {
@@ -256,7 +257,7 @@ async fn dispatch_ws_frame(
 
     match op {
         "ping" => {
-            let _ = tx.try_send(json!({ "op": "pong" }).to_string());
+            let _ = tx.try_send(Frame::control(json!({ "op": "pong" }).to_string()));
         }
         "sub" => {
             let Some(arr) = msg["channels"].as_array() else {
@@ -272,7 +273,9 @@ async fn dispatch_ws_frame(
                 let Some(ch) = item.as_str() else { continue };
                 match authorize_channel(&state.db, player, ch).await {
                     Ok(true) => {
-                        state.hub.subscribe(&player.app_id, ch, conn_id, tx.clone());
+                        state
+                            .hub
+                            .subscribe(&player.app_id, ch, conn_id, &player.uid, tx.clone());
                         guard.insert(ch.to_string());
                         subscribed.push(ch.to_string());
                     }
@@ -414,8 +417,7 @@ async fn dispatch_ws_frame(
             let rooms: Collection<Document> = state.db.collection("rooms");
             let peers_in_room = rooms
                 .find_one(doc! {
-                    "appId": &player.app_id,
-                    "code": &code,
+                    "_id": routing::room_id(&player.app_id, &code),
                     "status": { "$ne": "closed" },
                     "members.userId": { "$all": [&player.uid, to] }
                 })

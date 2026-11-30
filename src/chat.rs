@@ -15,6 +15,7 @@ use crate::{
     config::{AppState, MAX_CHAT_CHARS, bson_after, bson_now},
     db::sanitize_doc_for_wire,
     error::ApiError,
+    routing,
 };
 
 pub fn canonical_dm_channel(a: &str, b: &str) -> String {
@@ -54,8 +55,7 @@ pub async fn authorize_channel(
         let rooms: Collection<Document> = db.collection("rooms");
         let is_member = rooms
             .find_one(doc! {
-                "appId": &player.app_id,
-                "code": &code,
+                "_id": routing::room_id(&player.app_id, &code),
                 "status": { "$ne": "closed" },
                 "members.userId": &player.uid,
             })

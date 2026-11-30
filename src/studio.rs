@@ -509,7 +509,7 @@ fn validate_resource_id(id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn is_valid_app_key(pk: &str) -> bool {
+pub(crate) fn is_valid_app_key(pk: &str) -> bool {
     pk.starts_with("pk_")
         && pk.len() >= 6
         && pk.len() <= 80
@@ -655,8 +655,11 @@ await room.chat("gg!");
 await room.leave();
 ```
 
-- **Authoritative WASM Room Referees:** Configure per-mode WebAssembly hooks (`.wat` or compiled `.wasm`) in **m-dash Studio → WASM Referees** (or `PUT /v1/rooms/modes/{{mode}}/hook` with an admin token). When `enforcePolicy: true`, every room in that mode runs `writePolicy: "wasm"`, preventing clients from forging initial state or bypassing server rules.
-- Also available: `mDash.rooms.create({{ mode, visibility, maxPlayers, writePolicy, state }})`, `mDash.rooms.join(code)`, `mDash.rooms.list(mode)`.
+- **Authoritative WASM Room Referees:** Configure per-mode WebAssembly hooks (`.wat` or compiled `.wasm`) in **m-dash Studio → WASM Referees** (or `PUT /v1/rooms/modes/{{mode}}/hook` with an admin token). When `enforcePolicy: true`, every room in that mode runs `writePolicy: "wasm"`, starts from the referee's own `initialState`, and rejects direct state writes.
+- **Hidden information:** `state.secret` is never sent to players (only the referee in `wasm` rooms, or the host in `host` rooms, sees it), and `state.private[uid]` is delivered only to that player. Render a player's hand from `room.state.private[myUid]`; never expect to read other players' private data or `secret` on the client. In `any` rooms, a player's state write can only change public keys and their own `private[myUid]`.
+- Also available: `mDash.rooms.create({{ mode, visibility, maxPlayers, writePolicy, state }})`, `mDash.rooms.join(code)`, `mDash.rooms.list(mode)`, `mDash.rooms.get(code)`.
+- After joining, `await mDash.subscribe("room:" + code)` and then `mDash.rooms.get(code)` once, so nothing that changed between the join and the subscription is missed. Listen to both `room.on("state", …)` and `room.on("room.closed", …)`: referees close a room when its match is decided.
+- Complete single-file examples: m-dash Studio → Starter Games (Tic-Tac-Toe, Sealed RPS, Reaction Rush).
 - Global/lobby chat: `await mDash.chat.send("global", "anyone up for a match?")`, `await mDash.chat.history("global", 50)`.
 - Presence: `await mDash.presence.set("in_game", room.code, {{ map: "vice-bay" }})`.
 - SSE fallback (when WebSockets are blocked): `const feed = await mDash.live(["board:weekly", "global"])`.

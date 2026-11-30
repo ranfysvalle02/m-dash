@@ -13,8 +13,9 @@ use crate::{
     hub::Hub,
     limits::RateLimiter,
     metrics::Metrics,
+    rooms::RoomLanes,
     sse::SseTicket,
-    wasm::{DEFAULT_WASM_FUEL, WasmRuntime},
+    wasm::{DEFAULT_WASM_FUEL, WasmRuntime, default_wasm_concurrency},
 };
 
 pub const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
@@ -43,6 +44,10 @@ pub struct Config {
     pub metrics_token: String,
     pub require_board_config: bool,
     pub wasm_fuel: u64,
+    pub wasm_concurrency: usize,
+    pub stream_filter_interest: bool,
+    pub stream_rebuild_interval: Duration,
+    pub stream_filter_max_keys: usize,
     pub instance_id: String,
 }
 
@@ -79,6 +84,29 @@ impl Config {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&f| (1_000..=50_000_000).contains(&f))
             .unwrap_or(DEFAULT_WASM_FUEL);
+        let wasm_concurrency = std::env::var("MDASH_WASM_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| (1..=1024).contains(&n))
+            .unwrap_or_else(default_wasm_concurrency);
+        let stream_filter_interest = !matches!(
+            std::env::var("MDASH_STREAM_FILTER")
+                .as_deref()
+                .map(str::trim),
+            Ok("all")
+        );
+        let stream_rebuild_interval = Duration::from_millis(
+            std::env::var("MDASH_STREAM_REBUILD_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&ms| (10..=10_000).contains(&ms))
+                .unwrap_or(150),
+        );
+        let stream_filter_max_keys = std::env::var("MDASH_STREAM_FILTER_MAX_KEYS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| (1..=100_000).contains(&n))
+            .unwrap_or(5_000);
         let instance_id = format!("dash-{:04x}", rand::random::<u16>());
 
         Self {
@@ -96,6 +124,10 @@ impl Config {
             metrics_token,
             require_board_config,
             wasm_fuel,
+            wasm_concurrency,
+            stream_filter_interest,
+            stream_rebuild_interval,
+            stream_filter_max_keys,
             instance_id,
         }
     }
@@ -142,10 +174,12 @@ pub struct AppState {
     pub profile_cache: Cache<(String, String), PlayerProfile>,
     pub sse_tickets: Cache<String, SseTicket>,
     pub hub: Arc<Hub>,
+    pub room_lanes: Arc<RoomLanes>,
     pub wasm: Arc<WasmRuntime>,
     pub limiter: Arc<RateLimiter>,
     pub metrics: Arc<Metrics>,
-    pub stream_healthy: Arc<AtomicBool>,
+    /// One flag per change-stream feed (`routing::Feed`).
+    pub stream_healthy: Arc<[AtomicBool; 2]>,
     pub shutdown_tx: broadcast::Sender<()>,
 }
 

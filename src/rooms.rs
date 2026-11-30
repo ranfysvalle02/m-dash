@@ -1,10 +1,12 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json,
     extract::{Path, Query, State},
+    http::StatusCode,
 };
 use bson::{Bson, DateTime as BsonDateTime, Document, doc};
+use dashmap::DashMap;
 use futures_util::StreamExt;
 use mongodb::{
     Collection,
@@ -13,14 +15,70 @@ use mongodb::{
 use rand::Rng;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::{
     auth::{AuthedUser, PlayerProfile, VerifiedPlayer},
     config::{AppState, MAX_ROOM_PLAYERS, MAX_ROOM_STATE_BYTES, bson_after, bson_now},
     db::{extract_member_uids, sanitize_doc_for_wire},
     error::ApiError,
+    projection::{PRIVATE_KEY, SECRET_KEY, room_doc_for_viewer, state_for_viewer},
+    routing,
     wasm::{self, ActionExecContext},
 };
+
+const ROOM_LANE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Per-room FIFO lanes that serialize authoritative actions within one process.
+#[derive(Default)]
+pub struct RoomLanes {
+    lanes: DashMap<(String, String), Arc<Mutex<()>>>,
+}
+
+pub struct RoomLaneGuard<'a> {
+    lanes: &'a RoomLanes,
+    key: (String, String),
+    lock: Option<OwnedMutexGuard<()>>,
+}
+
+impl RoomLanes {
+    pub async fn acquire(&self, app_id: &str, code: &str) -> Result<RoomLaneGuard<'_>, ApiError> {
+        let key = (app_id.to_string(), code.to_string());
+        let lane = self.lanes.entry(key.clone()).or_default().clone();
+        let lock = tokio::time::timeout(ROOM_LANE_TIMEOUT, lane.lock_owned())
+            .await
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "room_busy",
+                    "Room has too many pending actions; retry shortly",
+                )
+            })?;
+        Ok(RoomLaneGuard {
+            lanes: self,
+            key,
+            lock: Some(lock),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.lanes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lanes.is_empty()
+    }
+}
+
+impl Drop for RoomLaneGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.lock.take());
+        // Remove idle lanes so the map tracks only rooms with in-flight actions.
+        self.lanes
+            .lanes
+            .remove_if(&self.key, |_, lane| Arc::strong_count(lane) == 1);
+    }
+}
 
 fn generate_room_code() -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -71,21 +129,26 @@ pub async fn post_create_room(
     }
 
     let active_hook = wasm::get_active_hook_meta(&state, &player.app_id, &mode).await?;
-    if let Some(hook) = &active_hook
-        && hook.enforce_policy
-    {
+    let enforced = active_hook.as_ref().is_some_and(|h| h.enforce_policy);
+    if enforced {
         write_policy = "wasm".into();
+    } else if write_policy == "wasm" && active_hook.is_none() {
+        return Err(ApiError::bad_request(format!(
+            "writePolicy 'wasm' requires a WASM referee for mode '{mode}'"
+        )));
     }
 
-    let init_state = match (&active_hook, req.state) {
-        (Some(hook), _) if hook.enforce_policy && hook.initial_state.is_some() => {
+    // Under an enforced referee the server alone decides the starting state;
+    // accepting a client blob would let a player open a room they've already won.
+    let init_state = match &active_hook {
+        Some(hook) if hook.enforce_policy => {
             hook.initial_state.clone().unwrap_or_else(|| json!({}))
         }
-        (Some(hook), None) if hook.initial_state.is_some() => {
-            hook.initial_state.clone().unwrap_or_else(|| json!({}))
-        }
-        (_, Some(s)) => s,
-        (_, None) => json!({}),
+        Some(hook) => req
+            .state
+            .or_else(|| hook.initial_state.clone())
+            .unwrap_or_else(|| json!({})),
+        None => req.state.unwrap_or_else(|| json!({})),
     };
     if serde_json::to_vec(&init_state)
         .map(|v| v.len())
@@ -102,6 +165,7 @@ pub async fn post_create_room(
     for _ in 0..5 {
         let code = generate_room_code();
         let room_doc = doc! {
+            "_id": routing::room_id(&player.app_id, &code),
             "appId": &player.app_id,
             "code": &code,
             "mode": &mode,
@@ -120,7 +184,7 @@ pub async fn post_create_room(
         };
 
         match rooms.insert_one(room_doc.clone()).await {
-            Ok(_) => return Ok(Json(sanitize_doc_for_wire(&room_doc))),
+            Ok(_) => return Ok(Json(room_doc_for_viewer(&room_doc, &player.uid))),
             Err(e) if e.to_string().contains("E11000") => continue,
             Err(e) => return Err(ApiError::internal(e.to_string())),
         }
@@ -188,7 +252,7 @@ pub async fn post_quick_match(
     let now = bson_now();
     let exp = bson_after(state.cfg.room_ttl);
 
-    let filter = doc! {
+    let mut filter = doc! {
         "appId": &player.app_id,
         "visibility": "public",
         "status": "open",
@@ -197,6 +261,13 @@ pub async fn post_quick_match(
         "members.userId": { "$ne": &player.uid },
         "$expr": { "$lt": ["$memberCount", "$maxPlayers"] }
     };
+    // Rooms opened before a referee was enforced are unrefereed; never match into them.
+    if wasm::get_active_hook_meta(&state, &player.app_id, &mode)
+        .await?
+        .is_some_and(|h| h.enforce_policy)
+    {
+        filter.insert("writePolicy", "wasm");
+    }
     let update = doc! {
         "$push": { "members": member_bson(&player, &profile, now) },
         "$inc": { "memberCount": 1_i32 },
@@ -214,7 +285,7 @@ pub async fn post_quick_match(
         .map_err(|e| ApiError::internal(e.to_string()))?
     {
         return Ok(Json(
-            json!({ "matched": true, "room": sanitize_doc_for_wire(&joined) }),
+            json!({ "matched": true, "room": room_doc_for_viewer(&joined, &player.uid) }),
         ));
     }
 
@@ -242,7 +313,7 @@ pub async fn get_room(
     let code = code.to_uppercase();
     let rooms: Collection<Document> = state.db.collection("rooms");
     let doc = rooms
-        .find_one(doc! { "appId": &player.app_id, "code": &code })
+        .find_one(doc! { "_id": routing::room_id(&player.app_id, &code) })
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found("Room not found"))?;
@@ -253,7 +324,7 @@ pub async fn get_room(
         return Err(ApiError::forbidden("Private room"));
     }
 
-    let mut wire = sanitize_doc_for_wire(&doc);
+    let mut wire = room_doc_for_viewer(&doc, &player.uid);
     if !is_member && let Some(obj) = wire.as_object_mut() {
         obj.remove("state");
     }
@@ -271,8 +342,7 @@ pub async fn post_join_room(
     let exp = bson_after(state.cfg.room_ttl);
 
     let filter = doc! {
-        "appId": &player.app_id,
-        "code": &code,
+        "_id": routing::room_id(&player.app_id, &code),
         "status": { "$ne": "closed" },
         "members.userId": { "$ne": &player.uid },
         "$expr": { "$lt": ["$memberCount", "$maxPlayers"] }
@@ -294,19 +364,18 @@ pub async fn post_join_room(
         .map_err(|e| ApiError::internal(e.to_string()))?;
 
     match updated {
-        Some(doc) => Ok(Json(sanitize_doc_for_wire(&doc))),
+        Some(doc) => Ok(Json(room_doc_for_viewer(&doc, &player.uid))),
         None => {
             if let Some(existing) = rooms
                 .find_one(doc! {
-                    "appId": &player.app_id,
-                    "code": &code,
+                    "_id": routing::room_id(&player.app_id, &code),
                     "status": { "$ne": "closed" },
                     "members.userId": &player.uid
                 })
                 .await
                 .map_err(|e| ApiError::internal(e.to_string()))?
             {
-                return Ok(Json(sanitize_doc_for_wire(&existing)));
+                return Ok(Json(room_doc_for_viewer(&existing, &player.uid)));
             }
             Err(ApiError::conflict(
                 "room_full_or_closed",
@@ -332,8 +401,7 @@ async fn remove_member_atomic(
     let closed_exp = bson_after(Duration::from_secs(60));
 
     let mut filter = doc! {
-        "appId": app_id,
-        "code": code,
+        "_id": routing::room_id(app_id, code),
         "members.userId": target_uid,
     };
     if let Some(host_uid) = require_host_uid {
@@ -402,7 +470,7 @@ pub async fn post_leave_room(
 ) -> Result<Json<Value>, ApiError> {
     let code = code.to_uppercase();
     let updated = remove_member_atomic(&state, &player.app_id, &code, &player.uid, None).await?;
-    Ok(Json(sanitize_doc_for_wire(&updated)))
+    Ok(Json(room_doc_for_viewer(&updated, &player.uid)))
 }
 
 #[derive(Deserialize)]
@@ -431,7 +499,7 @@ pub async fn post_kick_room(
         Some(&player.uid),
     )
     .await?;
-    Ok(Json(sanitize_doc_for_wire(&updated)))
+    Ok(Json(room_doc_for_viewer(&updated, &player.uid)))
 }
 
 #[derive(Deserialize)]
@@ -439,6 +507,68 @@ pub async fn post_kick_room(
 pub struct UpdateRoomStateReq {
     state: Value,
     if_version: i64,
+}
+
+/// Aggregation expression for the state a client CAS write produces.
+///
+/// - `host` rooms follow a listen-server model: the host is the game's authority
+///   and writes the full state, including `secret` and every player's `private` slot.
+/// - `any` rooms: a member writes public state plus only their own `private` slot.
+///   `secret` and other players' slots are carried over server-side, because the
+///   writer never received them and would otherwise erase them.
+///
+/// Client values are wrapped in `$literal` so strings such as `"$state.secret"` can
+/// never be evaluated as field paths to copy hidden data into public state.
+fn cas_state_expr(new_state: &Value, uid: &str) -> Bson {
+    let literal = |v: &Value| doc! { "$literal": bson::to_bson(v).unwrap_or(Bson::Null) };
+    let Some(obj) = new_state.as_object() else {
+        return Bson::Document(literal(new_state));
+    };
+
+    let mut public = obj.clone();
+    public.remove(SECRET_KEY);
+    let mine = public.remove(PRIVATE_KEY).and_then(|p| p.get(uid).cloned());
+
+    let existing_private = doc! {
+        "$cond": [
+            { "$eq": [{ "$type": "$state.private" }, "object"] },
+            "$state.private",
+            {}
+        ]
+    };
+    let private_expr = match mine {
+        Some(entry) => {
+            let mut slot = Document::new();
+            slot.insert(uid, literal(&entry));
+            Bson::Document(doc! { "$mergeObjects": [existing_private, slot] })
+        }
+        // Expressions that resolve to a missing field are omitted from the object.
+        None => Bson::String("$state.private".into()),
+    };
+
+    let member_write = doc! {
+        "$mergeObjects": [
+            literal(&Value::Object(public)),
+            { "secret": "$state.secret", "private": private_expr }
+        ]
+    };
+    Bson::Document(doc! {
+        "$cond": [{ "$eq": ["$writePolicy", "host"] }, literal(new_state), member_write]
+    })
+}
+
+fn room_state_value(doc: &Document) -> Value {
+    bson::from_bson::<Value>(doc.get("state").cloned().unwrap_or(Bson::Null)).unwrap_or(Value::Null)
+}
+
+/// A room's state as `viewer_uid` may see it.
+pub fn room_state_for_viewer(doc: &Document, viewer_uid: &str) -> Value {
+    state_for_viewer(
+        doc.get_str("writePolicy").unwrap_or("any"),
+        doc.get_str("hostId").unwrap_or(""),
+        &room_state_value(doc),
+        viewer_uid,
+    )
 }
 
 pub async fn apply_room_state_cas(
@@ -458,8 +588,7 @@ pub async fn apply_room_state_cas(
     let exp = bson_after(state.cfg.room_ttl);
 
     let filter = doc! {
-        "appId": &player.app_id,
-        "code": code,
+        "_id": routing::room_id(&player.app_id, code),
         "status": { "$ne": "closed" },
         "members.userId": &player.uid,
         "stateVersion": if_version,
@@ -470,18 +599,18 @@ pub async fn apply_room_state_cas(
         ]
     };
 
-    let update = doc! {
+    let pipeline = vec![doc! {
         "$set": {
-            "state": bson::to_bson(&new_state).unwrap_or(Bson::Document(doc! {})),
-            "lastUpdatedBy": &player.uid,
+            "state": cas_state_expr(&new_state, &player.uid),
+            "lastUpdatedBy": { "$literal": &player.uid },
             "updatedAt": now,
             "expiresAt": exp,
-        },
-        "$inc": { "stateVersion": 1_i64 }
-    };
+            "stateVersion": { "$add": ["$stateVersion", 1_i64] },
+        }
+    }];
 
     let updated = rooms
-        .find_one_and_update(filter, update)
+        .find_one_and_update(filter, pipeline)
         .with_options(
             FindOneAndUpdateOptions::builder()
                 .return_document(ReturnDocument::After)
@@ -495,7 +624,7 @@ pub async fn apply_room_state_cas(
         None => {
             let current = rooms
                 .find_one(
-                    doc! { "appId": &player.app_id, "code": code, "members.userId": &player.uid },
+                    doc! { "_id": routing::room_id(&player.app_id, code), "members.userId": &player.uid },
                 )
                 .await
                 .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -516,7 +645,7 @@ pub async fn apply_room_state_cas(
                         "Room state changed concurrently",
                         json!({
                             "stateVersion": cur.get_i64("stateVersion").unwrap_or(0),
-                            "state": bson::from_bson::<Value>(cur.get("state").cloned().unwrap_or(Bson::Null)).unwrap_or(Value::Null),
+                            "state": room_state_for_viewer(&cur, &player.uid),
                         }),
                     ))
                 }
@@ -535,7 +664,7 @@ pub async fn put_room_state(
     let code = code.to_uppercase();
     let doc = apply_room_state_cas(&state, &player, &code, req.state, req.if_version).await?;
     Ok(Json(json!({
-        "state": bson::from_bson::<Value>(doc.get("state").cloned().unwrap_or(Bson::Null)).unwrap_or(Value::Null),
+        "state": room_state_for_viewer(&doc, &player.uid),
         "stateVersion": doc.get_i64("stateVersion").unwrap_or(0),
     })))
 }
@@ -568,7 +697,7 @@ pub async fn post_room_status(
 
     let updated = rooms
         .find_one_and_update(
-            doc! { "appId": &player.app_id, "code": &code, "hostId": &player.uid },
+            doc! { "_id": routing::room_id(&player.app_id, &code), "hostId": &player.uid },
             doc! { "$set": { "status": &req.status, "updatedAt": now, "expiresAt": exp } },
         )
         .with_options(
@@ -580,7 +709,7 @@ pub async fn post_room_status(
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::forbidden("Host permission required or room not found"))?;
 
-    Ok(Json(sanitize_doc_for_wire(&updated)))
+    Ok(Json(room_doc_for_viewer(&updated, &player.uid)))
 }
 
 #[derive(Deserialize)]
@@ -611,14 +740,18 @@ pub async fn apply_room_action(
         return Err(ApiError::bad_request("Action payload exceeds 8 KB limit"));
     }
 
+    // Same-room actions queue on an in-process lane instead of racing: losers of a
+    // CAS race would otherwise re-run the referee for nothing. Cross-node races are
+    // still settled by the stateVersion CAS below.
+    let _lane = state.room_lanes.acquire(&player.app_id, code).await?;
+
     let rooms: Collection<Document> = state.db.collection("rooms");
     let max_attempts = if if_version.is_some() { 1 } else { 3 };
 
     for attempt in 0..max_attempts {
         let cur = rooms
             .find_one(doc! {
-                "appId": &player.app_id,
-                "code": code,
+                "_id": routing::room_id(&player.app_id, code),
                 "status": { "$ne": "closed" },
                 "members.userId": &player.uid,
             })
@@ -626,6 +759,7 @@ pub async fn apply_room_action(
             .map_err(|e| ApiError::internal(e.to_string()))?
             .ok_or_else(|| ApiError::forbidden("Not a member of an open/playing room"))?;
 
+        let write_policy = cur.get_str("writePolicy").unwrap_or("any").to_string();
         let current_ver = cur.get_i64("stateVersion").unwrap_or(1);
         if let Some(expected) = if_version
             && expected != current_ver
@@ -635,13 +769,23 @@ pub async fn apply_room_action(
                 "Room state changed concurrently",
                 json!({
                     "stateVersion": current_ver,
-                    "state": bson::from_bson::<Value>(cur.get("state").cloned().unwrap_or(Bson::Null)).unwrap_or(Value::Null),
+                    "state": room_state_for_viewer(&cur, &player.uid),
                 }),
             ));
         }
 
         let mode = cur.get_str("mode").unwrap_or("default").to_string();
+        if write_policy != "wasm"
+            && wasm::get_active_hook_meta(state, &player.app_id, &mode)
+                .await?
+                .is_some_and(|h| h.enforce_policy)
+        {
+            return Err(ApiError::forbidden(
+                "Room was opened before this mode's referee was enforced; start a new room",
+            ));
+        }
         let host_id = cur.get_str("hostId").unwrap_or("").to_string();
+        let host_for_view = host_id.clone();
         let members: Vec<String> = cur
             .get_array("members")
             .ok()
@@ -665,6 +809,7 @@ pub async fn apply_room_action(
             state_version: current_ver,
             current_state,
             action: action.clone(),
+            seed: rand::random(),
         };
 
         let verdict = wasm::execute_mode_hook(state, &player.app_id, &mode, ctx).await?;
@@ -689,8 +834,7 @@ pub async fn apply_room_action(
         let updated = rooms
             .find_one_and_update(
                 doc! {
-                    "appId": &player.app_id,
-                    "code": code,
+                    "_id": routing::room_id(&player.app_id, code),
                     "status": { "$ne": "closed" },
                     "members.userId": &player.uid,
                     "stateVersion": current_ver,
@@ -710,7 +854,7 @@ pub async fn apply_room_action(
 
         if let Some(saved) = updated {
             return Ok(json!({
-                "state": verdict.next_state,
+                "state": state_for_viewer(&write_policy, &host_for_view, &verdict.next_state, &player.uid),
                 "stateVersion": saved.get_i64("stateVersion").unwrap_or(current_ver + 1),
                 "status": saved.get_str("status").unwrap_or("open"),
                 "fuelUsed": verdict.fuel_used,
@@ -740,4 +884,37 @@ pub async fn post_room_action(
     let result =
         apply_room_action(&state, &player, &profile, &code, req.action, req.if_version).await?;
     Ok(Json(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn room_lanes_serialize_per_room_and_clean_up() {
+        let lanes = Arc::new(RoomLanes::default());
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let (lanes, active, max_seen) = (lanes.clone(), active.clone(), max_seen.clone());
+            tasks.push(tokio::spawn(async move {
+                let _g = lanes.acquire("app", "ROOM1").await.unwrap();
+                let now = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                max_seen.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(max_seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(lanes.is_empty());
+
+        // Different rooms never wait on each other.
+        let _a = lanes.acquire("app", "A").await.unwrap();
+        let _b = lanes.acquire("app", "B").await.unwrap();
+        assert_eq!(lanes.len(), 2);
+    }
 }

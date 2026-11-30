@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sealed Rock-Paper-Scissors · m-dash starter</title>
+  <!--
+    One tag wires window.mStash (player accounts) and window.mDash (live multiplayer).
+    Opened from m-dash Studio → Starter Games, both values are filled in for you.
+    Otherwise replace __MDASH_URL__ (e.g. https://dash.example.com) and __APP_KEY__ (pk_…).
+  -->
+  <script src="__MDASH_URL__/mdash-embed.js" data-app-key="__APP_KEY__" data-persist="session"></script>
+  <style>
+    :root {
+      --bg: #07080d; --panel: rgba(255, 255, 255, 0.045); --line: rgba(255, 255, 255, 0.09);
+      --text: #eef1f7; --muted: #8b93a7; --pink: #ff4fd8; --cyan: #22d3ee; --mint: #00ed64; --sun: #ffb547;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
+      background:
+        radial-gradient(900px 520px at 100% -10%, rgba(255, 79, 216, 0.15), transparent 60%),
+        radial-gradient(800px 480px at -10% 10%, rgba(0, 237, 100, 0.1), transparent 60%),
+        var(--bg);
+      color: var(--text); font: 15px/1.5 Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    .app { width: min(500px, 100%); display: grid; gap: 16px; }
+    .brand { display: flex; align-items: center; justify-content: space-between; color: var(--muted); font-size: 13px; }
+    .brand b { color: var(--mint); font-weight: 600; letter-spacing: 0.02em; }
+    h1 {
+      margin: 0; font-size: 30px; letter-spacing: -0.02em;
+      background: linear-gradient(120deg, var(--mint), var(--cyan) 55%, var(--pink)); -webkit-background-clip: text; background-clip: text; color: transparent;
+    }
+    .card { background: var(--panel); border: 1px solid var(--line); border-radius: 20px; padding: 22px; backdrop-filter: blur(14px); }
+    .status { min-height: 24px; color: var(--muted); }
+    .status[data-tone="good"] { color: var(--mint); }
+    .status[data-tone="warn"] { color: var(--sun); }
+    button { font: inherit; cursor: pointer; border-radius: 12px; border: 1px solid var(--line); background: transparent; color: var(--text); padding: 11px 16px; }
+    button:disabled { opacity: 0.4; cursor: default; }
+    .primary { border: 0; font-weight: 700; color: #07080d; background: linear-gradient(135deg, var(--mint), var(--cyan)); }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    input { font: inherit; width: 100%; padding: 11px 13px; border-radius: 12px; border: 1px solid var(--line); background: rgba(0, 0, 0, 0.3); color: var(--text); }
+    details { color: var(--muted); margin-top: 14px; }
+    details form { display: grid; gap: 10px; margin-top: 12px; }
+    .arena { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px; margin: 8px 0 20px; text-align: center; }
+    .slot { border: 1px dashed var(--line); border-radius: 18px; padding: 16px 8px; }
+    .slot .hand { font-size: 52px; line-height: 1.2; min-height: 62px; }
+    .slot .name { font-size: 13px; color: var(--muted); }
+    .vs { color: var(--muted); font-weight: 700; }
+    .moves { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+    .move { font-size: 40px; padding: 16px 0; border-radius: 16px; transition: transform 0.12s, border-color 0.12s; }
+    .move:not(:disabled):hover { transform: translateY(-2px); border-color: var(--cyan); }
+    .move small { display: block; font-size: 12px; color: var(--muted); }
+    .sealed { color: var(--muted); font-size: 13px; margin: 12px 0 0; }
+    .muted { color: var(--muted); font-size: 13px; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <main class="app">
+    <div class="brand"><span><b>m-dash</b> starter</span><span id="who"></span></div>
+    <h1>Sealed Rock · Paper · Scissors</h1>
+
+    <section class="card" data-view="setup" hidden>
+      <p>This starter needs your game key. Open it from <strong>m-dash Studio → Starter Games</strong>,
+        or set <code>src</code> and <code>data-app-key</code> on the m-dash script tag.</p>
+    </section>
+
+    <section class="card" data-view="auth" hidden>
+      <p class="muted">Your throw is sealed on the server until both players lock in. Not even your opponent's devtools can peek.</p>
+      <button class="primary" id="guest">Play as guest</button>
+      <details>
+        <summary>Sign in with an account</summary>
+        <form id="login">
+          <input id="email" type="email" placeholder="Email" required autocomplete="email" />
+          <input id="password" type="password" placeholder="Password" required minlength="12" autocomplete="current-password" />
+          <button>Sign in</button>
+        </form>
+      </details>
+    </section>
+
+    <section class="card" data-view="game" hidden>
+      <div class="arena">
+        <div class="slot"><div class="hand" id="myHand">·</div><div class="name" id="myName">you</div></div>
+        <div class="vs">VS</div>
+        <div class="slot"><div class="hand" id="theirHand">·</div><div class="name" id="theirName">…</div></div>
+      </div>
+      <div class="moves" id="moves"></div>
+      <p class="sealed" id="sealed"></p>
+      <div class="row" style="margin-top:16px"><button class="primary" id="again" hidden>Play again</button><button id="signout">Sign out</button></div>
+    </section>
+
+    <p class="status" id="status" aria-live="polite"></p>
+  </main>
+
+  <script>
+    const MODE = "rps"; // Studio deploys the Sealed RPS referee to this room mode.
+    const HANDS = { 1: ["✊", "Rock"], 2: ["✋", "Paper"], 3: ["✌️", "Scissors"] };
+
+    const $ = (sel) => document.querySelector(sel);
+    const view = (name) => document.querySelectorAll("[data-view]").forEach((el) => (el.hidden = el.dataset.view !== name));
+    function say(text, tone = "") {
+      $("#status").textContent = text;
+      $("#status").dataset.tone = tone;
+    }
+
+    // ---- Player identity (m-stash) ---------------------------------------
+    const ID_KEY = `m-dash-starter:${window.mDash?.appKey}`;
+    const me = () => JSON.parse(sessionStorage.getItem(ID_KEY) || "null");
+    function remember(res, fallbackName) {
+      const player = { uid: res.user?.id ?? null, name: res.namespace?.slug ?? fallbackName };
+      sessionStorage.setItem(ID_KEY, JSON.stringify(player));
+      return player;
+    }
+    async function playAsGuest() {
+      for (let attempt = 0; ; attempt++) {
+        const name = `guest-${Math.random().toString(36).slice(2, 7)}`;
+        try {
+          const res = await mStash.signup({ email: `${name}@guest.m-dash.dev`, password: crypto.randomUUID(), username: name });
+          return remember(res, name);
+        } catch (err) {
+          if (err.status !== 409 || attempt === 2) throw err;
+        }
+      }
+    }
+    function signOut(message = "") {
+      leaveRoom();
+      mStash.logout();
+      sessionStorage.removeItem(ID_KEY);
+      view("auth");
+      say(message);
+    }
+    function fail(err) {
+      if (err.status === 401) return signOut("Your session expired. Sign in again.");
+      say(err.message, "warn");
+    }
+
+    // ---- Match ------------------------------------------------------------
+    let player = null;
+    let room = null;
+    const isMe = (member) => member.userId === player.uid || member.username === player.name;
+
+    async function start() {
+      player = me();
+      $("#who").textContent = player.name;
+      $("#myName").textContent = player.name;
+      view("game");
+      renderMoves(false);
+      try {
+        await mDash.rooms.hooks.get(MODE);
+      } catch (err) {
+        if (err.status !== 404) return fail(err);
+        return say(`No referee on mode "${MODE}" yet. In m-dash Studio → Starter Games, press Play: it deploys the referee for you.`, "warn");
+      }
+      findMatch().catch(fail);
+    }
+
+    async function findMatch() {
+      leaveRoom();
+      $("#again").hidden = true;
+      say("Finding an opponent…");
+      room = await mDash.rooms.quickMatch({ mode: MODE, maxPlayers: 2 });
+      room.offs = [room.on("state", apply), room.on("room.closed", apply)];
+      // Subscribe, then snapshot, so a join that lands in between is never missed.
+      await mDash.subscribe(`room:${room.code}`);
+      apply(await mDash.rooms.get(room.code));
+    }
+
+    function apply(doc) {
+      if (!room || doc.code !== room.code || doc.stateVersion < room.stateVersion) return;
+      Object.assign(room, doc);
+      render();
+    }
+
+    function leaveRoom() {
+      if (!room) return;
+      room.offs?.forEach((off) => off());
+      room.leave().catch(() => {});
+      room = null;
+    }
+
+    async function throwHand(move) {
+      try {
+        const res = await room.act({ move });
+        apply({ code: room.code, ...res });
+      } catch (err) {
+        fail(err);
+      }
+    }
+
+    // ---- Rendering --------------------------------------------------------
+    function renderMoves(enabled) {
+      $("#moves").replaceChildren(...[1, 2, 3].map((move) => {
+        const btn = document.createElement("button");
+        btn.className = "move";
+        btn.innerHTML = `${HANDS[move][0]}<small>${HANDS[move][1]}</small>`;
+        btn.disabled = !enabled;
+        btn.onclick = () => throwHand(move);
+        return btn;
+      }));
+    }
+
+    function render() {
+      const members = room.members || [];
+      const seat = members.findIndex(isMe);
+      const them = members[seat === 0 ? 1 : 0];
+      const state = room.state || {};
+      // The server projects state per viewer: `private` only ever holds *your* entry,
+      // and `secret` (both sealed throws) is never sent to any player.
+      const mine = Object.values(state.private || {})[0]?.move;
+      const done = state.winner > 0;
+      const theyLocked = !done && (state.locked || 0) > (mine ? 1 : 0);
+      const abandoned = !done && members.length < 2 && (state.locked || 0) > 0;
+
+      $("#theirName").textContent = them ? them.username : "waiting…";
+      $("#myHand").textContent = mine ? HANDS[mine][0] : done ? HANDS[state[`reveal${seat}`]]?.[0] ?? "·" : "·";
+      $("#theirHand").textContent = done
+        ? HANDS[state[`reveal${seat === 0 ? 1 : 0}`]]?.[0] ?? "·"
+        : theyLocked ? "🔒" : "·";
+      renderMoves(!done && !mine && members.length === 2);
+      $("#again").hidden = !done && !abandoned;
+      $("#sealed").textContent = mine && !done
+        ? `You threw ${HANDS[mine][1].toLowerCase()}. Only you can see that; it's sealed on the server.`
+        : "";
+
+      if (done) {
+        const won = state.winner === seat + 1;
+        say(state.winner === 3 ? "Draw. Great minds…" : won ? "You win! 🌴" : `${them?.username ?? "They"} won this one.`, won ? "good" : "");
+      } else if (abandoned) say("Your opponent left. Find a new match?");
+      else if (members.length < 2) say("Waiting for an opponent… open this page in a second tab to play yourself.");
+      else if (mine) say(theyLocked ? "Both locked in…" : `Waiting for ${them.username} to throw…`);
+      else say(theyLocked ? `${them.username} has locked in. Your throw.` : "Pick your throw.", "good");
+    }
+
+    // ---- Wiring -----------------------------------------------------------
+    $("#guest").onclick = () => playAsGuest().then(start).catch(fail);
+    $("#login").onsubmit = (event) => {
+      event.preventDefault();
+      mStash.login({ email: $("#email").value, password: $("#password").value })
+        .then((res) => remember(res, $("#email").value.split("@")[0]))
+        .then(start)
+        .catch(fail);
+    };
+    $("#again").onclick = () => findMatch().catch(fail);
+    $("#signout").onclick = () => signOut();
+    // After a reconnect or a server-side stream reset, refetch the authoritative room.
+    const refresh = () => room && mDash.rooms.get(room.code).then(apply).catch(() => {});
+    document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && refresh());
+
+    if (!window.mDash) view("setup");
+    else {
+      mDash.on("resync", refresh);
+      mStash.token && me() ? start() : view("auth");
+    }
+  </script>
+</body>
+</html>

@@ -27,6 +27,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let state = app::init_state(cfg.clone(), shutdown_tx.clone()).await?;
 
     tokio::spawn(stream::run_change_stream(state.clone()));
+    {
+        // Replay rings outlive their last subscriber briefly so reconnects can resume.
+        let hub = state.hub.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                tick.tick().await;
+                hub.sweep_idle_replay(std::time::Duration::from_secs(300));
+            }
+        });
+    }
 
     let router = app::build_router(state);
 
