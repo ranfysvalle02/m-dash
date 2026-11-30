@@ -1,0 +1,58 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub struct Metrics {
+    pub active_ws: AtomicU64,
+    pub active_sse: AtomicU64,
+    pub verify_hits: AtomicU64,
+    pub verify_misses: AtomicU64,
+    pub stream_events: AtomicU64,
+    pub stream_resets: AtomicU64,
+    pub rate_limited: AtomicU64,
+}
+
+impl Metrics {
+    pub fn new() -> Self {
+        Self {
+            active_ws: AtomicU64::new(0),
+            active_sse: AtomicU64::new(0),
+            verify_hits: AtomicU64::new(0),
+            verify_misses: AtomicU64::new(0),
+            stream_events: AtomicU64::new(0),
+            stream_resets: AtomicU64::new(0),
+            rate_limited: AtomicU64::new(0),
+        }
+    }
+
+    pub fn render_prometheus(&self) -> String {
+        format!(
+            "# HELP mdash_active_ws_connections Active WebSocket connections\n\
+             # TYPE mdash_active_ws_connections gauge\n\
+             mdash_active_ws_connections {}\n\
+             # HELP mdash_active_sse_connections Active SSE connections\n\
+             # TYPE mdash_active_sse_connections gauge\n\
+             mdash_active_sse_connections {}\n\
+             # HELP mdash_auth_verify_cache_hits Auth verification cache hits\n\
+             # TYPE mdash_auth_verify_cache_hits counter\n\
+             mdash_auth_verify_cache_hits {}\n\
+             # HELP mdash_auth_verify_cache_misses Auth verification cache misses\n\
+             # TYPE mdash_auth_verify_cache_misses counter\n\
+             mdash_auth_verify_cache_misses {}\n\
+             # HELP mdash_changestream_events_total MongoDB change stream events processed\n\
+             # TYPE mdash_changestream_events_total counter\n\
+             mdash_changestream_events_total {}\n\
+             # HELP mdash_changestream_resets_total MongoDB change stream resets\n\
+             # TYPE mdash_changestream_resets_total counter\n\
+             mdash_changestream_resets_total {}\n\
+             # HELP mdash_rate_limited_total Requests or frames rejected due to rate limit\n\
+             # TYPE mdash_rate_limited_total counter\n\
+             mdash_rate_limited_total {}\n",
+            self.active_ws.load(Ordering::Relaxed),
+            self.active_sse.load(Ordering::Relaxed),
+            self.verify_hits.load(Ordering::Relaxed),
+            self.verify_misses.load(Ordering::Relaxed),
+            self.stream_events.load(Ordering::Relaxed),
+            self.stream_resets.load(Ordering::Relaxed),
+            self.rate_limited.load(Ordering::Relaxed),
+        )
+    }
+}

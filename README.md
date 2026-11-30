@@ -425,50 +425,68 @@ JSON text frames (compact, debuggable, zero-build browser friendly):
 ```text
 m-dash/
 ├── Cargo.toml
+├── Cargo.lock
 ├── .env.example
+├── .dockerignore
+├── .gitignore
 ├── Dockerfile
+├── docker-compose.yml
 ├── README.md
 └── src/
     ├── main.rs          # Boot, config, MongoDB indexes, Change Stream task, Axum server + graceful shutdown
     ├── config.rs        # Env parsing & validation
     ├── error.rs         # Unified HTTP + WS error codes mapped cleanly to JSON
     ├── auth.rs          # m-stash /v1/auth/verify & /v1/me/namespace client + TTL cache + Axum extractors
-    ├── db.rs            # Mongo client setup, index creation, app-scoped query helpers
+    ├── db.rs            # Mongo client setup, index creation, pre-image config, wire sanitization
     ├── hub.rs           # In-memory channel subscriptions & backpressure-safe fan-out
     ├── stream.rs        # Single MongoDB Change Stream watcher + resume token + Hub dispatch
-    ├── boards.rs        # Leaderboard config, atomic score upsert, top/me/around queries
+    ├── boards.rs        # Leaderboard config, atomic score upsert, top/me/around/public queries
     ├── rooms.rs         # Create, join, quick-match, leave, kick, CAS state, host migration
     ├── chat.rs          # Channel auth, message persistence, cursor pagination
     ├── presence.rs      # Presence heartbeat leases & batch query
     ├── ws.rs            # WebSocket upgrade, auth timeout, frame dispatcher, keepalive
     ├── sse.rs           # /v1/live/ticket & /v1/live SSE endpoint
-    ├── limits.rs        # Per-connection token bucket + per-app quotas (rooms, WS, msg/min, state bytes)
-    ├── metrics.rs       # Prometheus counters/histograms (active WS, change-stream lag, verify cache hit rate)
-    └── client/          # Static served client assets: /mdash.js and /mdash.d.ts
+    ├── limits.rs        # Bounded token-bucket rate limiter
+    ├── metrics.rs       # Prometheus counters/gauges
+    └── client.rs        # Static served client assets: /mdash.js and /mdash.d.ts
 ```
 
-### Recommended `Cargo.toml` Dependencies
+### `Cargo.toml` Dependencies
 
 ```toml
 [dependencies]
+async-stream = "0.3"
 axum = { version = "0.8", features = ["ws", "macros"] }
-tokio = { version = "1", features = ["full"] }
-tokio-stream = "0.1"
-futures-util = "0.3"
-mongodb = "3"
 bson = "2"
+dashmap = "6"
+futures-util = "0.3"
+moka = { version = "0.12", features = ["future", "sync"] }
+mongodb = "3"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-dashmap = "6"
-moka = { version = "0.12", features = ["future"] }
 sha2 = "0.10"
 hex = "0.4"
-rand = "0.8"
+tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.6", features = ["cors", "trace", "limit"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-prometheus-client = "0.23"
+```
+
+### Docker & Local Quickstart
+
+```bash
+cp .env.example .env
+# Ensure m-stash is running (default MSTASH_API_URL=http://host.docker.internal:4000)
+docker compose up --build
+```
+
+For local Cargo development & tests:
+
+```bash
+cargo test
+cargo run
 ```
 
 ---
@@ -567,55 +585,3 @@ await room.signal(opponentUid, { kind: "offer", sdp });
 - Publish `mdash.js` + `mdash.d.ts` and a playable zero-build multiplayer starter (e.g. Tic-Tac-Toe or real-time P2P Pong).
 - Optional `m-stash` PRs: `POST /v1/auth/guest`, `POST /v1/auth/verify-secret` (`sk_...`), and EdDSA JWKS.
 - Optional `wasmtime` sandbox for authoritative server-tick rooms.
-
-
-
-
-
-**Score: 9 / 10**
-
-This is an exceptionally clean, production-minded architecture spec. It avoids the classic traps of distributed game backends (Redis sprawl, N+1 change streams, client-trusted IDs, race conditions on room joins) and stays ruthlessly disciplined about scope.
-
----
-
-### What Works Really Well
-
-* **Security-by-Construction:** Deriving `appId`, `uid`, and `role` strictly from `m-stash` verification—and explicitly ignoring client-supplied `userId` on client-writable boards—is the exact right posture. Keeping `JWT_SECRET` isolated to `m-stash` and using short-lived SSE tickets + first-frame WebSocket auth prevents credential leakage in URLs and proxy logs.
-* **Zero-Redis Horizontal Scaling:** Using a **single MongoDB Change Stream per process** feeding a bounded in-memory `DashMap` + `mpsc` hub is a huge operational win. Paired with TTL-backed `signals` and `presence` collections, multiple `m-dash` instances coordinate cleanly without extra infrastructure.
-* **Race-Free MongoDB Primitives:** The atomic `findOneAndUpdate` with `$expr: { $lt: ["$memberCount", "$maxPlayers"] }` for room joins/quick-match, optimistic CAS (`stateVersion`) for shared room state, and `$max`/`$min`/`$inc` upserts for leaderboards are textbook MongoDB concurrency patterns.
-* **Pragmatic Latency Tiering:** Separating durable state (`m-stash`), ~2 Hz coordinated state (`m-dash` + Change Streams), and 20–60 Hz action data (WebRTC DataChannels via `rtc.signal`) avoids forcing MongoDB to act like an in-memory tick server.
-
----
-
-### Edge Cases & Tightening Opportunities (What Keeps It From a 10)
-
-1. **Change-Stream Resume Token & Reconnect Gap**
-* `stream.rs` mentions a resume token, but if an `m-dash` instance restarts or experiences a transient network blip, in-memory `Hub` subscribers won't automatically know they missed events unless you emit a `resync` / `gap` control frame when a change stream resets or invalidates (`Invalidate` event / `ChangeStreamHistoryLost`).
-
-
-2. **Leaderboard Rank Query Scale (`countDocuments`)**
-* The index-only `countDocuments` query for `/me` and `/around` works great up to ~50k–100k entries per board period. Above that, `countDocuments` scans index keys linearly (`O(rank)`). Worth documenting a soft cap or note that very large boards (>100k active entries) will eventually want bucketing/skip-list approximation.
-
-
-3. **Room Leave / Kick Race Conditions & Cleanup**
-* In `3.3`, host migration (`promote members[0]`) and empty-room closing (`memberCount == 0` -> `status: "closed"`) are tricky to express in a single atomic MongoDB update if two players leave simultaneously. Using `findOneAndUpdate` with pipeline updates (MongoDB 4.2+) lets you compute `memberCount: { $size: "$members" }`, `hostId`, and `status` atomically in one round trip so a room never gets stuck with a departed `hostId` or stale `memberCount`.
-
-
-4. **In-Memory Profile Cache Stale State**
-* Caching `displayName` and `avatarUrl` in memory per process means if a player updates their profile in `m-stash`, different `m-dash` instances can show different names for up to 5 minutes, and existing `scores` documents still hold denormalized `username`/`displayName`. Totally fine for an MVP—just make sure `displayName` updates refresh on subsequent score submissions.
-
-
-5. **Ephemeral `room.broadcast` Cross-Node Behavior**
-* Section 5.2 notes `room.broadcast` delivers locally immediately and leaves cross-node relay optional. In a multi-instance deployment without sticky sessions, two players in the same room on different `m-dash` nodes would silently miss each other's `room.broadcast` frames. Either route `room.broadcast` through a short-TTL `ephemeral` collection by default or document sticky-session routing by `roomCode` as required for multi-node setups.
-
-
-6. **Guest Accounts Priority**
-* Section 2.4 lists `POST /v1/auth/guest` as a "Future / Non-Blocking" enhancement. For web/indie games—the exact target audience of this stack—frictionless guest play before account linking is usually Day-1 critical. Pulling that into Phase 1 or 2 will dramatically improve developer adoption.
-
-
-
----
-
-### Summary Verdict
-
-The boundaries between `m-stash` (identity + durable storage) and `m-dash` (ephemeral + real-time + ranked state) are razor-sharp, the Rust crate choices (`axum`, `tokio`, `moka`, `dashmap`, `mongodb`) are spot-on, and the phased verification plan tests the exact failure modes that break multiplayer backends (concurrent joins, CAS conflicts, cross-node fan-out). Fix the atomic leave pipeline and change-stream gap handling during implementation, and this is ready to build.

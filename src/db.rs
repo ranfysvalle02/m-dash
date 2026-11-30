@@ -1,0 +1,229 @@
+use std::{collections::HashSet, time::Duration};
+
+use bson::{doc, Bson, Document};
+use mongodb::{options::IndexOptions, Database, IndexModel};
+use serde_json::Value;
+use tracing::warn;
+
+pub fn sanitize_doc_for_wire(doc: &Document) -> Value {
+    let mut val: Value = bson::from_document(doc.clone()).unwrap_or(Value::Null);
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("expiresAt");
+        obj.remove("instanceId");
+        obj.remove("appPk");
+        if let Some(Bson::ObjectId(oid)) = doc.get("_id") {
+            obj.insert("_id".into(), Value::String(oid.to_hex()));
+        }
+    }
+    val
+}
+
+pub fn extract_member_uids(room_doc: &Document) -> HashSet<String> {
+    let mut set = HashSet::new();
+    if let Ok(members) = room_doc.get_array("members") {
+        for m in members {
+            if let Some(d) = m.as_document() {
+                if let Ok(uid) = d.get_str("userId") {
+                    set.insert(uid.to_string());
+                }
+            }
+        }
+    }
+    set
+}
+
+pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
+    // Enable change stream pre-images on `rooms` so kick/leave diffs and deletes carry before-state
+    let _ = db.create_collection("rooms").await;
+    if let Err(e) = db
+        .run_command(doc! {
+            "collMod": "rooms",
+            "changeStreamPreAndPostImages": { "enabled": true }
+        })
+        .await
+    {
+        warn!("Could not enable changeStreamPreAndPostImages on rooms: {e}");
+    }
+
+    // board_configs
+    let board_configs = db.collection::<Document>("board_configs");
+    board_configs
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "appId": 1, "board": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    board_configs
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "appPk": 1, "board": 1, "publicRead": 1 })
+                .build(),
+        )
+        .await?;
+
+    // scores
+    let scores = db.collection::<Document>("scores");
+    scores
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "appId": 1, "board": 1, "period": 1, "userId": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    scores
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "appId": 1, "board": 1, "period": 1, "score": -1, "updatedAt": 1 })
+                .build(),
+        )
+        .await?;
+    scores
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "appId": 1, "board": 1, "period": 1, "score": 1, "updatedAt": 1 })
+                .build(),
+        )
+        .await?;
+    scores
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "expiresAt": 1 })
+                .options(IndexOptions::builder().expire_after(Duration::from_secs(0)).build())
+                .build(),
+        )
+        .await?;
+
+    // rooms
+    let rooms = db.collection::<Document>("rooms");
+    rooms
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "appId": 1, "code": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    rooms
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "appId": 1, "visibility": 1, "status": 1, "mode": 1, "memberCount": 1, "createdAt": 1 })
+                .build(),
+        )
+        .await?;
+    rooms
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "appId": 1, "members.userId": 1 })
+                .build(),
+        )
+        .await?;
+    rooms
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "expiresAt": 1 })
+                .options(IndexOptions::builder().expire_after(Duration::from_secs(0)).build())
+                .build(),
+        )
+        .await?;
+
+    // messages
+    let messages = db.collection::<Document>("messages");
+    messages
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "appId": 1, "channel": 1, "_id": -1 })
+                .build(),
+        )
+        .await?;
+    messages
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "expiresAt": 1 })
+                .options(IndexOptions::builder().expire_after(Duration::from_secs(0)).build())
+                .build(),
+        )
+        .await?;
+
+    // presence
+    let presence = db.collection::<Document>("presence");
+    presence
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "appId": 1, "userId": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    presence
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "appId": 1, "status": 1, "updatedAt": -1 })
+                .build(),
+        )
+        .await?;
+    presence
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "expiresAt": 1 })
+                .options(IndexOptions::builder().expire_after(Duration::from_secs(0)).build())
+                .build(),
+        )
+        .await?;
+
+    // signals & ephemeral TTL buses
+    for coll_name in ["signals", "ephemeral"] {
+        db.collection::<Document>(coll_name)
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! { "expiresAt": 1 })
+                    .options(IndexOptions::builder().expire_after(Duration::from_secs(0)).build())
+                    .build(),
+            )
+            .await?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use bson::oid::ObjectId;
+
+    use super::*;
+
+    #[test]
+    fn sanitizes_internal_fields_from_wire_doc() {
+        let oid = ObjectId::new();
+        let doc = doc! {
+            "_id": oid,
+            "appId": "6749",
+            "appPk": "pk_secret_public_mapping",
+            "instanceId": "dash-01",
+            "expiresAt": bson::DateTime::now(),
+            "score": 100.0,
+        };
+        let wire = sanitize_doc_for_wire(&doc);
+        assert_eq!(wire["_id"], Value::String(oid.to_hex()));
+        assert!(wire.get("expiresAt").is_none());
+        assert!(wire.get("instanceId").is_none());
+        assert!(wire.get("appPk").is_none());
+        assert_eq!(wire["score"], Value::from(100.0));
+    }
+
+    #[test]
+    fn extracts_member_uids() {
+        let doc = doc! {
+            "members": [
+                { "userId": "u1", "username": "ada" },
+                { "userId": "u2", "username": "bob" },
+            ]
+        };
+        let uids = extract_member_uids(&doc);
+        assert!(uids.contains("u1"));
+        assert!(uids.contains("u2"));
+        assert_eq!(uids.len(), 2);
+    }
+}
