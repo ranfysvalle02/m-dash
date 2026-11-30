@@ -79,8 +79,15 @@ pub async fn setup_with(tweak: impl FnOnce(&mut Config)) -> Option<TestCtx> {
         stream_filter_interest: true,
         stream_rebuild_interval: Duration::from_millis(150),
         stream_filter_max_keys: 5_000,
+        public_url: None,
         sites_url: None,
         sites_host: None,
+        gemini_api_key: None,
+        gemini_api_url: String::new(),
+        vibe_model: "test-model".into(),
+        vibe_judge_model: "test-judge".into(),
+        vibe_daily_cap: 500,
+        vibe_app_daily_cap: 40,
         instance_id: "dash-test".into(),
     };
     tweak(&mut cfg);

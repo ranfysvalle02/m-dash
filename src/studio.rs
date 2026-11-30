@@ -83,9 +83,14 @@ pub async fn get_studio_config(State(state): State<AppState>) -> Result<Json<Val
         "service": "m-dash",
         "instanceId": state.cfg.instance_id,
         "mstashApiUrl": state.cfg.mstash_public_url,
+        "publicUrl": state.cfg.public_url,
         "upstreamReachable": upstream_reachable,
         "builderSignupEnabled": builder_signup_enabled,
         "trySandboxEnabled": try_sandbox_enabled,
+        "vibe": {
+            "enabled": state.cfg.gemini_api_key.is_some() && state.cfg.hosting_enabled(),
+            "model": state.cfg.vibe_model,
+        },
         "sdk": {
             "embed": "/mdash-embed.js",
             "module": "/mdash.js",

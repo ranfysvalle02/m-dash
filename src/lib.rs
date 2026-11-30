@@ -18,5 +18,7 @@ pub mod sse;
 pub mod starters;
 pub mod stream;
 pub mod studio;
+pub mod vibe;
+pub mod vibe_audit;
 pub mod wasm;
 pub mod ws;

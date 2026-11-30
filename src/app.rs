@@ -31,7 +31,7 @@ use crate::{
     metrics::Metrics,
     presence,
     rooms::{self, RoomLanes},
-    sites, sse, starters, studio,
+    sites, sse, starters, studio, vibe,
     wasm::{self, WasmRuntime},
     ws,
 };
@@ -186,6 +186,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/play/{id}", get(starters::get_play_starter))
         .route("/s/{id}", get(sites::get_site))
         .route("/v1/studio/apps/{id}/sites", get(sites::get_studio_sites))
+        .route("/v1/studio/apps/{id}/vibe", post(vibe::post_studio_vibe))
+        .route(
+            "/v1/studio/apps/{id}/vibe/jobs/{job}",
+            get(vibe::get_studio_vibe_job),
+        )
         .route(
             "/v1/studio/apps/{id}/sites/{name}",
             put(sites::put_studio_site).delete(sites::delete_studio_site),

@@ -26,6 +26,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 wasmtime = { version = "47.0.4", default-features = false, features = ["runtime", "cranelift", "wat", "pooling-allocator"] }
 base64 = "0.23.1"
+regex = "1"
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws", "macros"] }

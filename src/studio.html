@@ -577,6 +577,18 @@
     .starter-card .hint { margin: 0; }
     .starter-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: auto; }
 
+    /* Vibe coding */
+    .vibe { display: grid; grid-template-columns: minmax(280px, 1fr) 1.3fr; gap: 20px; align-items: start; }
+    @media (max-width: 980px) { .vibe { grid-template-columns: 1fr; } }
+    .vibe-compose { display: flex; flex-direction: column; gap: 12px; }
+    .vibe-compose textarea { width: 100%; resize: vertical; font-family: inherit; font-size: 14px; }
+    .vibe-history { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; max-height: 180px; overflow-y: auto; font-size: 13px; }
+    .vibe-history li { padding: 8px 10px; border-radius: 10px; background: var(--bg-inset); border: 1px solid var(--border-subtle); }
+    .vibe-preview { width: 100%; height: 640px; border-radius: 16px; border: 1px solid var(--border-subtle); background: #07080d; }
+    .vibe-empty { display: grid; place-items: center; color: var(--text-muted); font-size: 14px; }
+    .vibe-report { display: grid; gap: 4px; padding: 12px 14px; border-radius: 12px; font-size: 13px; background: rgba(0, 237, 100, 0.06); border: 1px solid rgba(0, 237, 100, 0.25); }
+    .vibe-report.failed { background: rgba(255, 93, 108, 0.06); border-color: rgba(255, 93, 108, 0.3); }
+
     .banner {
       padding: 13px 16px;
       border-radius: 12px;
@@ -744,6 +756,7 @@
         hooks: [],
         wasmTemplates: [],
         starters: [],
+        vibe: null,
         sites: { list: [], limits: null },
         wasmDraft: {
           mode: "duel",
@@ -1358,9 +1371,7 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
       }
 
       function starterHtml(starter, app) {
-        return starter.html
-          .replaceAll("__MDASH_URL__", window.location.origin)
-          .replaceAll("__APP_KEY__", app.publishableKey);
+        return fillEmbed(starter.html, app);
       }
 
       // Player logins only work from browser origins the game allows.
@@ -1463,6 +1474,322 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
             ${rows ? `<div class="starter-grid">${rows}</div>` : `<p class="hint" style="margin:0">Nothing hosted yet. Deploy a file, or use <strong>🚀 Host</strong> on any starter game.</p>`}
           </div>
         `;
+      }
+
+      // ---- Vibe coding ------------------------------------------------------
+      const VIBE_IDEAS = [
+        "A 2–6 player emoji guessing game: one player picks a secret word, others guess from emoji clues, with invite links and round scores.",
+        "Neon snake with a global leaderboard and a live feed of new high scores.",
+        "A trivia party for up to 8 friends: the host starts rounds, everyone answers within 15 seconds, live scoreboard.",
+        "Two-player Connect Four with invite links, a win animation, and rematches.",
+      ];
+
+      const vibeKey = (app) => `m-dash-studio:vibe:${app.id}`;
+
+      // The work-in-progress game per app survives reloads (it is just one HTML file).
+      function vibeFor(app) {
+        if (state.vibe && state.vibe.appId === app.id) return state.vibe;
+        let saved = null;
+        try {
+          saved = JSON.parse(localStorage.getItem(vibeKey(app)) || "null");
+        } catch {
+          saved = null;
+        }
+        state.vibe = { appId: app.id, name: "vibe", html: null, siteUrl: null, history: [], usage: null, ...(saved || {}) };
+        return state.vibe;
+      }
+
+      function saveVibe(app) {
+        const { busy, ...persisted } = state.vibe;
+        try {
+          localStorage.setItem(vibeKey(app), JSON.stringify(persisted));
+        } catch {
+          // Best-effort persistence.
+        }
+      }
+
+      // The address hosted pages may load the embed from (the CSP allows only this one).
+      const dashOrigin = () => state.config.publicUrl || window.location.origin;
+
+      function fillEmbed(html, app) {
+        return html
+          .replaceAll("__MDASH_URL__", dashOrigin())
+          .replaceAll("__APP_KEY__", app.publishableKey);
+      }
+
+      function renderVibeTab(app) {
+        const cfg = state.config.vibe || {};
+        if (!cfg.enabled) {
+          return `
+            <div class="card">
+              <div class="section-title"><h3>✨ Vibe coding is off on this m-dash</h3></div>
+              <p class="hint" style="margin:0">Set <code style="font-family:var(--font-mono)">GEMINI_API_KEY</code> and enable hosting with <code style="font-family:var(--font-mono)">MDASH_SITES_URL</code>, then restart. Creators describe a game, play it here, and export it as a PWA.</p>
+            </div>`;
+        }
+        const v = vibeFor(app);
+        const ideas = v.html ? "" : `<div class="chip-list">${VIBE_IDEAS.map((idea, i) => `<button type="button" class="chip" data-vibe-idea="${i}" style="cursor:pointer;text-align:left;font-family:inherit">${esc(idea.split(":")[0].split(" with ")[0])}</button>`).join("")}</div>`;
+        const history = v.history.length
+          ? `<ol class="vibe-history">${v.history.map((p, i) => `<li><span class="hint">v${i + 1}</span> ${esc(p)}</li>`).join("")}</ol>`
+          : "";
+        const usage = v.usage ? ` · ${esc(v.usage.today)}/${esc(v.usage.cap)} today` : "";
+        const preview = v.siteUrl
+          ? `<iframe class="vibe-preview" id="vibePreview" src="${esc(v.siteUrl)}" allow="clipboard-write; fullscreen" title="Game preview"></iframe>`
+          : `<div class="vibe-preview vibe-empty"><span>Your game appears here, live and playable.</span></div>`;
+        return `
+          <div class="card vibe">
+            <div class="vibe-compose">
+              <div class="section-title"><h3>✨ Vibe-code a multiplayer game</h3><span class="hint">${esc(cfg.model)}${usage}</span></div>
+              <p class="hint" style="margin:0">Describe a game. AI writes one HTML file wired to <strong>${esc(app.displayName || app.slug)}</strong>: guest accounts, rooms with invite links, live leaderboards, and chat. It's hosted for ${esc(hostingDays())} days so you can play it right here, then export it as an installable PWA.</p>
+              <textarea class="code-editor" id="vibePrompt" rows="5" maxlength="4000" placeholder="${v.html ? "Describe a change: add a timer, support 4 players, neon theme…" : "A 2–6 player drawing-guess game with emoji prompts…"}"></textarea>
+              ${ideas}
+              <div class="row" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                <button class="btn btn-primary" id="btnVibeGo">${v.html ? "✨ Apply change" : "✨ Generate game"}</button>
+                ${v.html ? "" : `<label class="hint" style="display:flex;gap:6px;align-items:center">hosted as <input class="input" id="vibeName" value="${esc(v.name)}" maxlength="40" style="width:140px;height:32px" /></label>`}
+              </div>
+              <p class="hint" id="vibeStatus" style="margin:0">${v.html ? "Each change is rewritten, re-verified, and redeployed at the same link." : "Every game is checked by a policy audit and an AI security review before it deploys. Takes 1–3 minutes."}</p>
+              ${history}
+              ${v.lastFailure ? renderVibeReport(v.lastFailure.report, v.lastFailure) : renderVibeReport(v.report, null)}
+              ${v.html ? `
+                <div class="starter-actions">
+                  <a class="btn btn-sm" href="${esc(v.siteUrl)}" target="_blank" rel="noopener">Open ↗</a>
+                  <button class="btn btn-sm" id="btnVibeDownload">Download .html</button>
+                  <button class="btn btn-sm btn-cyan" id="btnVibePwa">📦 Export PWA (.zip)</button>
+                  <button class="btn btn-sm btn-danger" id="btnVibeReset">Start over</button>
+                </div>` : ""}
+            </div>
+            ${preview}
+          </div>
+        `;
+      }
+
+      const VIBE_STAGES = {
+        generating: "Writing your game…",
+        checking: "Running security & stability checks…",
+        reviewing: "AI review: security, stability, content…",
+        repairing: "Fixing issues found in review…",
+        deploying: "Deploying to hosting…",
+      };
+
+      async function runVibe(app) {
+        const v = vibeFor(app);
+        const prompt = document.getElementById("vibePrompt").value.trim();
+        if (!prompt) return toast("Describe your game first", true);
+        const nameEl = document.getElementById("vibeName");
+        const name = v.html ? v.name : (nameEl ? slugify(nameEl.value).slice(0, 40) : "") || "vibe";
+        const button = document.getElementById("btnVibeGo");
+        const status = document.getElementById("vibeStatus");
+        const started = Date.now();
+        let stage = "generating";
+        button.disabled = true;
+        const tick = setInterval(() => {
+          button.textContent = `Working… ${Math.round((Date.now() - started) / 1000)}s`;
+          status.textContent = VIBE_STAGES[stage] || "Working…";
+        }, 500);
+        try {
+          await allowOrigin(app, sitesOrigin());
+          const { jobId, usage } = await studioApi("POST", `/v1/studio/apps/${encodeURIComponent(app.id)}/vibe`, {
+            prompt,
+            html: v.html || undefined,
+            appKey: app.publishableKey,
+            name,
+          });
+          let job;
+          for (;;) {
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+            job = await studioApi("GET", `/v1/studio/apps/${encodeURIComponent(app.id)}/vibe/jobs/${encodeURIComponent(jobId)}`);
+            stage = job.stage;
+            if (job.status !== "running") break;
+          }
+          if (job.status !== "done") {
+            v.lastFailure = { prompt, error: job.error, report: job.report };
+            saveVibe(app);
+            render();
+            toast(job.error || "Generation failed", true);
+            return;
+          }
+          Object.assign(v, {
+            name,
+            html: job.html,
+            siteUrl: `${job.site.url}?v=${v.history.length + 1}`,
+            history: [...v.history, prompt],
+            report: job.report,
+            lastFailure: null,
+            usage,
+          });
+          await loadInspectorExtras(app.id);
+          saveVibe(app);
+          render();
+          toast(v.history.length === 1 ? "Verified and live. Play it in the preview!" : "Change verified and redeployed");
+        } catch (err) {
+          button.disabled = false;
+          button.textContent = v.html ? "✨ Apply change" : "✨ Generate game";
+          status.textContent = err.message;
+          toast(err.message, true);
+        } finally {
+          clearInterval(tick);
+        }
+      }
+
+      // What the pipeline checked, what it fixed, and what it noted, for the latest build.
+      function renderVibeReport(report, failure) {
+        if (!report || !Array.isArray(report.rounds) || !report.rounds.length) return "";
+        const rounds = report.rounds;
+        const last = rounds[rounds.length - 1];
+        const blockers = (round) => [
+          ...(round.audit || []).filter((f) => f.severity === "block").map((f) => f.detail),
+          ...((round.review && round.review.findings) || []).filter((f) => f.severity === "block").map((f) => f.detail),
+        ];
+        const fixed = failure ? [] : rounds.slice(0, -1).flatMap(blockers);
+        const remaining = failure ? blockers(last) : [];
+        const notes = [
+          ...(last.audit || []).filter((f) => f.severity === "warn").map((f) => f.detail),
+          ...((last.review && last.review.findings) || []).filter((f) => f.severity === "warn").map((f) => f.detail),
+        ];
+        const list = (items) => `<ul style="margin:6px 0 0;padding-left:18px">${items.map((i) => `<li>${esc(i)}</li>`).join("")}</ul>`;
+        return `
+          <div class="vibe-report ${failure ? "failed" : ""}">
+            <strong>${failure ? "Not deployed: review found problems" : "✓ Verified before deploy"}</strong>
+            <span class="hint">Policy audit + AI review (${esc(report.reviewer || "")}) · ${rounds.length} round${rounds.length === 1 ? "" : "s"}</span>
+            ${last.review && last.review.summary ? `<span class="hint">${esc(last.review.summary)}</span>` : ""}
+            ${fixed.length ? `<details><summary class="hint">Fixed ${fixed.length} issue${fixed.length === 1 ? "" : "s"} automatically</summary>${list(fixed)}</details>` : ""}
+            ${remaining.length ? list(remaining) : ""}
+            ${notes.length ? `<details><summary class="hint">${notes.length} note${notes.length === 1 ? "" : "s"}</summary>${list(notes)}</details>` : ""}
+          </div>`;
+      }
+
+      // A square, maskable app icon: brand gradient plus the title's first letter.
+      function renderIcon(title, size) {
+        const canvas = Object.assign(document.createElement("canvas"), { width: size, height: size });
+        const ctx = canvas.getContext("2d");
+        const gradient = ctx.createLinearGradient(0, 0, size, size);
+        gradient.addColorStop(0, "#ff4fd8");
+        gradient.addColorStop(1, "#22d3ee");
+        ctx.fillStyle = "#07080d";
+        ctx.fillRect(0, 0, size, size);
+        ctx.fillStyle = gradient;
+        ctx.globalAlpha = 0.92;
+        ctx.fillRect(size * 0.1, size * 0.1, size * 0.8, size * 0.8);
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = "#07080d";
+        ctx.font = `800 ${Math.round(size * 0.46)}px Inter, system-ui, sans-serif`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(([...title.trim()][0] || "G").toUpperCase(), size / 2, size * 0.53);
+        return new Promise((resolve) =>
+          canvas.toBlob(async (blob) => resolve(new Uint8Array(await blob.arrayBuffer())), "image/png")
+        );
+      }
+
+      const PWA_SERVICE_WORKER = [
+        "// Network-first for this app's own files with an offline fallback.",
+        "// Multiplayer calls go to m-dash and m-stash directly and are never cached.",
+        "const CACHE = \"game-shell-v1\";",
+        "const SHELL = [\"./\", \"./index.html\", \"./manifest.webmanifest\", \"./icon-192.png\", \"./icon-512.png\"];",
+        "self.addEventListener(\"install\", (e) => e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())));",
+        "self.addEventListener(\"activate\", (e) => e.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim())));",
+        "self.addEventListener(\"fetch\", (e) => {",
+        "  const url = new URL(e.request.url);",
+        "  if (e.request.method !== \"GET\" || url.origin !== self.location.origin) return;",
+        "  e.respondWith(fetch(e.request).then((res) => {",
+        "    const copy = res.clone();",
+        "    caches.open(CACHE).then((c) => c.put(e.request, copy));",
+        "    return res;",
+        "  }).catch(() => caches.match(e.request).then((hit) => hit || caches.match(\"./index.html\"))));",
+        "});",
+        "",
+      ].join("\n");
+
+      async function exportPwa(app) {
+        const v = vibeFor(app);
+        const html = fillEmbed(v.html, app);
+        const title = (new DOMParser().parseFromString(html, "text/html").title || app.displayName || "m-dash game").trim();
+        const slug = slugify(title) || "game";
+        const [icon192, icon512] = await Promise.all([renderIcon(title, 192), renderIcon(title, 512)]);
+        const index = html
+          .replace(/<\/head>/i, `  <link rel="manifest" href="manifest.webmanifest" />\n  <meta name="theme-color" content="#07080d" />\n  <link rel="icon" href="icon-192.png" />\n  <link rel="apple-touch-icon" href="icon-192.png" />\n</head>`)
+          .replace(/<\/body>(?![\s\S]*<\/body>)/i, `  <script>if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");<\/script>\n</body>`);
+        const manifest = {
+          name: title,
+          short_name: title.split(/\s+[·|–—:-]\s+/)[0].slice(0, 12).trim() || "Game",
+          start_url: "./",
+          scope: "./",
+          display: "standalone",
+          background_color: "#07080d",
+          theme_color: "#07080d",
+          icons: [
+            { src: "icon-192.png", sizes: "192x192", type: "image/png", purpose: "any maskable" },
+            { src: "icon-512.png", sizes: "512x512", type: "image/png", purpose: "any maskable" },
+          ],
+        };
+        const readme = [
+          `# ${title}`,
+          "",
+          `An installable web app built with m-dash Studio for ${app.displayName || app.slug}.`,
+          "",
+          "## Ship it",
+          "",
+          "1. Upload this folder to any static host (Netlify, Vercel, Cloudflare Pages, GitHub Pages, S3). It must be served over HTTPS.",
+          "2. In m-dash Studio → Origins & Access, add your site's origin (for example `https://my-game.netlify.app`) so players can sign in.",
+          "3. Open it on a phone and choose \"Add to Home Screen\", or use the install button in a desktop browser.",
+          "",
+          `Multiplayer runs on ${window.location.origin} with game key \`${app.publishableKey}\` (a publishable key, safe in browser code).`,
+          "",
+        ].join("\n");
+        const zip = zipFiles([
+          { name: "index.html", data: index },
+          { name: "manifest.webmanifest", data: JSON.stringify(manifest, null, 2) },
+          { name: "sw.js", data: PWA_SERVICE_WORKER },
+          { name: "icon-192.png", data: icon192 },
+          { name: "icon-512.png", data: icon512 },
+          { name: "README.md", data: readme },
+        ]);
+        const url = URL.createObjectURL(zip);
+        Object.assign(document.createElement("a"), { href: url, download: `${slug}-pwa.zip` }).click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        toast(`Exported ${slug}-pwa.zip`);
+      }
+
+      // Minimal ZIP writer (stored entries, UTF-8 names): enough for a PWA bundle, no dependencies.
+      const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
+        let c = n;
+        for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        return c >>> 0;
+      });
+      function crc32(bytes) {
+        let crc = 0xffffffff;
+        for (const b of bytes) crc = CRC_TABLE[(crc ^ b) & 0xff] ^ (crc >>> 8);
+        return (crc ^ 0xffffffff) >>> 0;
+      }
+      function zipFiles(files) {
+        const enc = new TextEncoder();
+        const now = new Date();
+        const time = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+        const date = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+        const chunks = [];
+        const central = [];
+        let offset = 0;
+        for (const file of files) {
+          const name = enc.encode(file.name);
+          const data = typeof file.data === "string" ? enc.encode(file.data) : file.data;
+          const crc = crc32(data);
+          const local = new DataView(new ArrayBuffer(30));
+          [[0, 0x04034b50, 4], [4, 20, 2], [6, 0x0800, 2], [8, 0, 2], [10, time, 2], [12, date, 2],
+           [14, crc, 4], [18, data.length, 4], [22, data.length, 4], [26, name.length, 2], [28, 0, 2]]
+            .forEach(([at, v, size]) => (size === 4 ? local.setUint32(at, v, true) : local.setUint16(at, v, true)));
+          const dir = new DataView(new ArrayBuffer(46));
+          [[0, 0x02014b50, 4], [4, 20, 2], [6, 20, 2], [8, 0x0800, 2], [10, 0, 2], [12, time, 2], [14, date, 2],
+           [16, crc, 4], [20, data.length, 4], [24, data.length, 4], [28, name.length, 2], [30, 0, 2], [32, 0, 2],
+           [34, 0, 2], [36, 0, 2], [38, 0, 4], [42, offset, 4]]
+            .forEach(([at, v, size]) => (size === 4 ? dir.setUint32(at, v, true) : dir.setUint16(at, v, true)));
+          chunks.push(local, name, data);
+          central.push(dir, name);
+          offset += 30 + name.length + data.length;
+        }
+        const size = central.reduce((n, part) => n + part.byteLength, 0);
+        const end = new DataView(new ArrayBuffer(22));
+        [[0, 0x06054b50, 4], [8, files.length, 2], [10, files.length, 2], [12, size, 4], [16, offset, 4]]
+          .forEach(([at, v, s]) => (s === 4 ? end.setUint32(at, v, true) : end.setUint16(at, v, true)));
+        return new Blob([...chunks, ...central, end], { type: "application/zip" });
       }
 
       // CodePen's prefill API takes separate HTML, CSS, and JS panels.
@@ -1860,6 +2187,7 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
 
               <div class="tabs">
                 <button type="button" class="tab-btn ${state.activeTab === "embed" ? "active" : ""}" data-tab="embed">1-Tag Embed & AI Kit</button>
+                <button type="button" class="tab-btn ${state.activeTab === "vibe" ? "active" : ""}" data-tab="vibe">✨ Vibe Code</button>
                 <button type="button" class="tab-btn ${state.activeTab === "starters" ? "active" : ""}" data-tab="starters">Starter Games</button>
                 <button type="button" class="tab-btn ${state.activeTab === "hosting" ? "active" : ""}" data-tab="hosting">Hosting</button>
                 <button type="button" class="tab-btn ${state.activeTab === "wasm" ? "active" : ""}" data-tab="wasm">WASM Referees</button>
@@ -1868,6 +2196,7 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
               </div>
 
               ${state.activeTab === "embed" ? renderEmbedTab(app) : ""}
+              ${state.activeTab === "vibe" ? renderVibeTab(app) : ""}
               ${state.activeTab === "starters" ? renderStartersTab(app) : ""}
               ${state.activeTab === "hosting" ? `<div id="hostingRoot">${renderHostingBody(app)}</div>` : ""}
               ${state.activeTab === "wasm" ? renderWasmTab() : ""}
@@ -2170,6 +2499,36 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
             render();
           };
         });
+
+        // Vibe coding bindings
+        const vibeGo = document.getElementById("btnVibeGo");
+        if (vibeGo) {
+          vibeGo.onclick = () => runVibe(app);
+          document.querySelectorAll("[data-vibe-idea]").forEach((chip) => {
+            chip.onclick = () => {
+              document.getElementById("vibePrompt").value = VIBE_IDEAS[Number(chip.getAttribute("data-vibe-idea"))];
+            };
+          });
+          const download = document.getElementById("btnVibeDownload");
+          if (download) {
+            download.onclick = () => {
+              const url = URL.createObjectURL(new Blob([fillEmbed(state.vibe.html, app)], { type: "text/html" }));
+              Object.assign(document.createElement("a"), { href: url, download: `${state.vibe.name}.html` }).click();
+              setTimeout(() => URL.revokeObjectURL(url), 1000);
+            };
+            document.getElementById("btnVibePwa").onclick = () => exportPwa(app).catch((err) => toast(err.message, true));
+            document.getElementById("btnVibeReset").onclick = () => {
+              if (!confirm("Start a new game? The current one stays hosted until it expires.")) return;
+              try {
+                localStorage.removeItem(vibeKey(app));
+              } catch {
+                // Ignore.
+              }
+              state.vibe = null;
+              render();
+            };
+          }
+        }
 
         // Starter games. Popups open synchronously (inside the click) so browsers
         // don't block them while setup requests are in flight.

@@ -48,10 +48,22 @@ pub struct Config {
     pub stream_filter_interest: bool,
     pub stream_rebuild_interval: Duration,
     pub stream_filter_max_keys: usize,
+    /// Public base URL of this m-dash (the Studio/API origin). Hosted pages may
+    /// only load the embed from, and talk to, this origin and m-stash.
+    pub public_url: Option<String>,
     /// Public base URL of the separate origin that serves hosted games.
     pub sites_url: Option<String>,
     /// Lowercase hostname of `sites_url`.
     pub sites_host: Option<String>,
+    /// Enables Studio's vibe coding (AI game generation) when set.
+    pub gemini_api_key: Option<SecretString>,
+    pub gemini_api_url: String,
+    pub vibe_model: String,
+    /// Model that reviews generated games before they deploy.
+    pub vibe_judge_model: String,
+    /// Generations per day across all games / per game.
+    pub vibe_daily_cap: u32,
+    pub vibe_app_daily_cap: u32,
     pub instance_id: String,
 }
 
@@ -111,11 +123,43 @@ impl Config {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&n| (1..=100_000).contains(&n))
             .unwrap_or(5_000);
+        let public_url = std::env::var("MDASH_PUBLIC_URL")
+            .ok()
+            .map(|v| v.trim().trim_end_matches('/').to_string())
+            .filter(|v| !v.is_empty());
         let sites_url = std::env::var("MDASH_SITES_URL")
             .ok()
             .map(|v| v.trim().trim_end_matches('/').to_string())
             .filter(|v| !v.is_empty());
         let sites_host = sites_url.as_deref().and_then(url_host);
+        let gemini_api_key = std::env::var("GEMINI_API_KEY")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(SecretString);
+        let gemini_api_url = std::env::var("MDASH_GEMINI_API_URL")
+            .ok()
+            .map(|v| v.trim().trim_end_matches('/').to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "https://generativelanguage.googleapis.com/v1beta".into());
+        let vibe_model = std::env::var("MDASH_VIBE_MODEL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "gemini-flash-latest".into());
+        let vibe_judge_model = std::env::var("MDASH_VIBE_JUDGE_MODEL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vibe_model.clone());
+        let cap = |name: &str, default: u32| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(default)
+        };
+        let vibe_daily_cap = cap("MDASH_VIBE_DAILY_CAP", 500);
+        let vibe_app_daily_cap = cap("MDASH_VIBE_APP_DAILY_CAP", 40);
         let instance_id = format!("dash-{:04x}", rand::random::<u16>());
 
         Self {
@@ -137,11 +181,50 @@ impl Config {
             stream_filter_interest,
             stream_rebuild_interval,
             stream_filter_max_keys,
+            public_url,
             sites_url,
             sites_host,
+            gemini_api_key,
+            gemini_api_url,
+            vibe_model,
+            vibe_judge_model,
+            vibe_daily_cap,
+            vibe_app_daily_cap,
             instance_id,
         }
     }
+}
+
+/// A credential whose `Debug` output is redacted, so config dumps never leak it.
+#[derive(Clone)]
+pub struct SecretString(pub String);
+
+impl SecretString {
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretString(<redacted>)")
+    }
+}
+
+impl Config {
+    /// Hosting needs both origins: the sites origin to serve on, and the
+    /// public origin that hosted pages are allowed to reach.
+    pub fn hosting_enabled(&self) -> bool {
+        self.sites_url.is_some() && self.public_url.is_some()
+    }
+}
+
+/// `scheme://host[:port]` of an absolute URL.
+pub fn url_origin(url: &str) -> Option<String> {
+    reqwest::Url::parse(url)
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
+        .filter(|o| o != "null")
 }
 
 /// Lowercase hostname of an absolute URL.

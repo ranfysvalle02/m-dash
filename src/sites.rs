@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    config::{AppState, bson_after, bson_now},
+    config::{AppState, bson_after, bson_now, url_origin},
     error::ApiError,
     studio::verify_builder_owns_app,
 };
@@ -57,11 +57,28 @@ fn hosting_disabled() -> ApiError {
     ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "hosting_disabled",
-        "Game hosting is off. Set MDASH_SITES_URL to a second origin that points at this m-dash.",
+        "Game hosting is off. Set MDASH_PUBLIC_URL to this m-dash's address and MDASH_SITES_URL to a second origin that points at it.",
     )
 }
 
-fn site_summary(state: &AppState, doc: &Document) -> Value {
+/// Browser-enforced policy for hosted pages. Whatever the HTML contains, it can
+/// only load the embed from this m-dash, only talk to this m-dash and m-stash,
+/// cannot eval, cannot open popups or navigate the page that embeds it, and
+/// cannot frame, post forms to, or pull images from anywhere else.
+fn hosted_page_csp(state: &AppState) -> Option<String> {
+    let dash = url_origin(state.cfg.public_url.as_deref()?)?;
+    let dash_ws = dash.replacen("http", "ws", 1);
+    let stash = url_origin(&state.cfg.mstash_public_url)?;
+    Some(format!(
+        "default-src 'none'; script-src 'unsafe-inline' {dash}; style-src 'unsafe-inline'; \
+         img-src data: blob:; media-src data: blob:; font-src data:; \
+         connect-src {dash} {dash_ws} {stash}; base-uri 'none'; form-action 'none'; \
+         frame-src 'none'; object-src 'none'; worker-src 'none'; manifest-src 'none'; \
+         sandbox allow-scripts allow-same-origin allow-forms allow-modals allow-pointer-lock"
+    ))
+}
+
+pub fn site_summary(state: &AppState, doc: &Document) -> Value {
     let id = doc.get_str("_id").unwrap_or_default();
     json!({
         "id": id,
@@ -75,7 +92,7 @@ fn site_summary(state: &AppState, doc: &Document) -> Value {
 
 fn limits(state: &AppState) -> Value {
     json!({
-        "enabled": state.cfg.sites_url.is_some(),
+        "enabled": state.cfg.hosting_enabled(),
         "sitesUrl": state.cfg.sites_url,
         "maxSites": MAX_SITES_PER_APP,
         "maxBytes": MAX_SITE_BYTES,
@@ -122,25 +139,39 @@ pub async fn put_studio_site(
     if let Err(resp) = verify_builder_owns_app(&state, &headers, &app_id).await {
         return Ok(resp);
     }
-    if state.cfg.sites_url.is_none() {
+    let saved = upsert_site(&state, &app_id, &name, &req.html).await?;
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "data": site_summary(&state, &saved), "limits": limits(&state) })),
+    ))
+}
+
+/// Deploys (or redeploys) `name` for `app_id`, enforcing every hosting cap.
+pub async fn upsert_site(
+    state: &AppState,
+    app_id: &str,
+    name: &str,
+    html: &str,
+) -> Result<Document, ApiError> {
+    if !state.cfg.hosting_enabled() {
         return Err(hosting_disabled());
     }
-    if !valid_site_name(&name) {
+    if !valid_site_name(name) {
         return Err(ApiError::bad_request(
             "Site name must be 1–40 lowercase letters, digits, or hyphens",
         ));
     }
-    if req.html.trim().is_empty() || req.html.len() > MAX_SITE_BYTES {
+    if html.trim().is_empty() || html.len() > MAX_SITE_BYTES {
         return Err(ApiError::bad_request(format!(
             "HTML must be between 1 byte and {} KB",
             MAX_SITE_BYTES / 1024
         )));
     }
 
-    let coll = sites_coll(&state);
-    let live = doc! { "appId": &app_id, "expiresAt": { "$gt": bson_now() } };
+    let coll = sites_coll(state);
+    let live = doc! { "appId": app_id, "expiresAt": { "$gt": bson_now() } };
     let exists = coll
-        .count_documents(doc! { "appId": &app_id, "name": &name })
+        .count_documents(doc! { "appId": app_id, "name": name })
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
         > 0;
@@ -166,11 +197,11 @@ pub async fn put_studio_site(
         .collect();
     let saved = coll
         .find_one_and_update(
-            doc! { "appId": &app_id, "name": &name },
+            doc! { "appId": app_id, "name": name },
             doc! {
                 "$set": {
-                    "html": &req.html,
-                    "bytes": req.html.len() as i64,
+                    "html": html,
+                    "bytes": html.len() as i64,
                     "updatedAt": now,
                     "expiresAt": bson_after(SITE_TTL),
                 },
@@ -188,10 +219,7 @@ pub async fn put_studio_site(
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::internal("Site deploy failed"))?;
 
-    Ok((
-        StatusCode::OK,
-        Json(json!({ "data": site_summary(&state, &saved), "limits": limits(&state) })),
-    ))
+    Ok(saved)
 }
 
 pub async fn delete_studio_site(
@@ -233,7 +261,7 @@ pub async fn get_site(State(state): State<AppState>, Path(id): Path<String>) -> 
                 .to_string(),
         ),
     };
-    (
+    let mut response = (
         status,
         [
             (
@@ -245,10 +273,24 @@ pub async fn get_site(State(state): State<AppState>, Path(id): Path<String>) -> 
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
             ),
+            (
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            ),
         ],
         html,
     )
-        .into_response()
+        .into_response();
+    match hosted_page_csp(&state).and_then(|csp| HeaderValue::from_str(&csp).ok()) {
+        Some(csp) => {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_SECURITY_POLICY, csp);
+            response
+        }
+        // Without a policy to enforce, hosted code is never served.
+        None => (StatusCode::SERVICE_UNAVAILABLE, "Hosting is not configured").into_response(),
+    }
 }
 
 /// The sites origin serves hosted games and nothing else; the main origin

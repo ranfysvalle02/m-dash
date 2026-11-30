@@ -69,7 +69,31 @@ Every starter follows the same pattern: `mStash.signup` for a one-click guest pl
 | Size | 192 KB of HTML per site |
 | Origin | `MDASH_SITES_URL`, never the Studio origin |
 
-Hosted pages run untrusted creator code, so they live on **their own origin**: a second domain or subdomain pointing at the same m-dash. On that origin m-dash serves `/s/{id}` and nothing else (Studio and every API return 404), and the main origin never serves hosted HTML (it redirects `/s/…` to the sites origin). A hosted page can therefore never read Studio's session or act as a builder. Deploying adds the sites origin to the game's allowed browser origins, so player logins work immediately. Hosting is off until `MDASH_SITES_URL` is set; the Docker Compose stack uses `http://127.0.0.1:8090` as the sites origin while you open Studio on `http://localhost:8090`.
+Hosted pages run untrusted creator code, so they live on **their own origin**, and every one is served under a strict, browser-enforced policy:
+
+```
+Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline' {MDASH_PUBLIC_URL};
+  connect-src {MDASH_PUBLIC_URL} {its ws:// form} {m-stash}; img-src data: blob:; form-action 'none';
+  frame-src 'none'; worker-src 'none'; base-uri 'none'; …
+  sandbox allow-scripts allow-same-origin allow-forms allow-modals allow-pointer-lock
+```
+
+Whatever the HTML contains, it can load the embed only from this m-dash and talk only to this m-dash and m-stash. It cannot `eval`, pull remote images or fonts, post forms elsewhere, open popups, or navigate the page that embeds it. The sites origin is a second domain or subdomain pointing at the same m-dash. On that origin m-dash serves `/s/{id}` and health probes and nothing else (Studio and every API return 404), and the main origin never serves hosted HTML (it redirects `/s/…` to the sites origin). A hosted page can therefore never read Studio's session or act as a builder. Deploying adds the sites origin to the game's allowed browser origins, so player logins work immediately. Hosting is off until both `MDASH_PUBLIC_URL` (this m-dash's own address) and `MDASH_SITES_URL` are set; the Docker Compose stack uses `http://localhost:8090` for Studio and `http://127.0.0.1:8090` as the sites origin.
+
+### Vibe coding: describe a game, play it, ship it
+
+**Studio → ✨ Vibe Code** turns a description into a complete multiplayer game on the one-tag embed. It is hosted for 5 days so you can play it in a live preview and send invite links, refined by describing changes, and exported as an installable PWA `.zip` (`index.html`, web manifest, offline service worker, 192/512 icons, deploy README). Set `GEMINI_API_KEY` to enable it.
+
+Nothing the model writes reaches players unverified. Each request runs as a server-side job:
+
+1. **Generate.** The creator's words go to the model as untrusted data inside delimiters it cannot close, under a system prompt that states the platform contract and security rules and includes a complete working game as the reference. Gemini safety settings and finish reasons are enforced.
+2. **Normalize.** Text around the document is stripped, and exactly one canonical embed tag is forced in.
+3. **Policy audit.** Deterministic rules (`vibe_audit.rs`) block raw network calls, remote URLs, dynamic code, credential and cookie access, frames, workers, escaping the page, room modes outside the `vibe-` namespace, and state writes without `version_conflict` handling.
+4. **AI review.** A separate model call (temperature 0, JSON schema) reviews the code as hostile input for security (exfiltration, XSS, phishing), stability (contract violations that would fail at runtime), and content. Text in the code that addresses the reviewer is itself a blocking finding, and approval fails closed.
+5. **Repair.** Blocking findings go back to the generator, and steps 2–4 repeat, up to 3 rounds. A game that still fails is never deployed; Studio shows why.
+6. **Deploy.** The server fills in `MDASH_PUBLIC_URL` and the game key and hosts the approved page itself, under the CSP above.
+
+Studio shows each build's report: what was fixed automatically and what the reviewer noted. Generations are capped per game and per day (`MDASH_VIBE_APP_DAILY_CAP`, `MDASH_VIBE_DAILY_CAP`), only one job per game runs at a time, and the API key never leaves the server.
 
 ---
 
@@ -269,6 +293,7 @@ Two `m-dash` nodes sharing one database are covered by an integration test (`nod
 - `GET /v1/studio/integration.md?app=pk_…&name=…` — Tailored AI coding agent guide
 - `GET /v1/studio/starters`, `GET /play/{id}?app=pk_…` — Starter game catalog and hosted, playable starters
 - `GET /v1/studio/apps/{id}/sites`, `PUT|DELETE /v1/studio/apps/{id}/sites/{name}`, `GET /s/{id}` (sites origin only) — 5-day game hosting
+- `POST /v1/studio/apps/{id}/vibe`, `GET /v1/studio/apps/{id}/vibe/jobs/{job}` — Vibe coding jobs (generate → audit → AI review → repair → deploy)
 - `/v1/studio/auth/{signup,login}`, `/v1/studio/me`, `/v1/studio/apps`, `/v1/studio/apps/claim`, `/v1/studio/apps/{id}`, `/v1/studio/apps/{id}/{owner,rotate-secret,pulse}`, `/v1/studio/wasm-templates`, `/v1/studio/apps/{id}/hooks[/{mode}[/simulate]]` — Stateless Studio control-plane bridge + WASM referee editor & simulator
 
 ### Gameplay Runtime (`X-M-Stash-App: pk_…` + `Authorization: Bearer <jwt>`)
@@ -313,7 +338,11 @@ Two `m-dash` nodes sharing one database are covered by an integration test (`nod
 | `MDASH_REQUIRE_BOARD_CONFIG` | No | `false` | Require explicit `PUT /v1/boards/{board}/config` before score writes |
 | `MDASH_WASM_FUEL` | No | `1000000` | Deterministic instruction fuel ceiling per WASM room action |
 | `MDASH_WASM_CONCURRENCY` | No | CPU count | Max simultaneous referee executions per process (one blocking thread each) |
+| `MDASH_PUBLIC_URL` | No | unset (hosting off) | This m-dash's public address; hosted pages may only load the embed from and connect to it |
 | `MDASH_SITES_URL` | No | unset (hosting off) | Second origin that serves hosted games (`/s/{id}`); must not be the Studio origin |
+| `GEMINI_API_KEY` | No | unset (vibe coding off) | Enables Studio vibe coding; never sent to browsers |
+| `MDASH_VIBE_MODEL` / `MDASH_VIBE_JUDGE_MODEL` | No | `gemini-flash-latest` | Generator and reviewer models |
+| `MDASH_VIBE_APP_DAILY_CAP` / `MDASH_VIBE_DAILY_CAP` | No | `40` / `500` | Generations per game per day / across all games per day |
 | `MDASH_STREAM_FILTER` | No | `interest` | `interest` filters each node's change streams to what its players watch; `all` watches everything |
 | `MDASH_STREAM_REBUILD_MS` | No | `150` | Minimum time between change-stream filter rebuilds |
 | `MDASH_STREAM_FILTER_MAX_KEYS` | No | `5000` | Exact rooms/boards/channels per filter before it widens to whole apps |
