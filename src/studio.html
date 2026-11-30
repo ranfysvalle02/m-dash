@@ -234,9 +234,23 @@
       outline: none;
       transition: border-color 0.15s ease, box-shadow 0.15s ease;
     }
-    .input:focus {
+    .input:focus, .code-editor:focus {
       border-color: rgba(0, 237, 100, 0.55);
       box-shadow: 0 0 0 3px rgba(0, 237, 100, 0.13);
+    }
+    .code-editor {
+      width: 100%;
+      padding: 12px 14px;
+      border-radius: 12px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-inset);
+      color: #d7e8f0;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.55;
+      resize: vertical;
+      outline: none;
+      tab-size: 2;
     }
     .hint {
       font-size: 12px;
@@ -707,6 +721,22 @@
         snippetMode: "html",
         pulse: null,
         ownerEmails: [],
+        hooks: [],
+        wasmTemplates: [],
+        wasmDraft: {
+          mode: "duel",
+          name: "Race to 21 — Turn-Alternating Duel",
+          enforcePolicy: true,
+          initialStateText: '{\n  "turn": 0,\n  "total": 0,\n  "moves": 0,\n  "winner": 0\n}',
+          wat: "",
+          wasmBase64: null,
+          wasmFileName: null,
+          simSeat: 0,
+          simMembers: 2,
+          simStateText: '{\n  "turn": 0,\n  "total": 0,\n  "moves": 0,\n  "winner": 0\n}',
+          simActionText: '{ "step": 3 }',
+          simResult: null,
+        },
         draftOrigins: [],
         modal: null,
         oneTimeSecret: null,
@@ -831,8 +861,15 @@
 
       async function bootstrap() {
         try {
-          const cfg = await studioApi("GET", "/v1/studio/config");
+          const [cfg, tplRes] = await Promise.all([
+            studioApi("GET", "/v1/studio/config"),
+            studioApi("GET", "/v1/studio/wasm-templates").catch(() => ({ data: [] })),
+          ]);
           state.config = cfg;
+          state.wasmTemplates = Array.isArray(tplRes.data) ? tplRes.data : [];
+          if (state.wasmTemplates[0] && !state.wasmDraft.wat) {
+            applyTemplateToDraft(state.wasmTemplates[0]);
+          }
           if (!cfg.builderSignupEnabled && state.authMode === "signup") {
             state.authMode = "login";
           }
@@ -848,6 +885,21 @@
           }
         }
         render();
+      }
+
+      function applyTemplateToDraft(tpl) {
+        if (!tpl) return;
+        const initPretty = JSON.stringify(tpl.initialState || {}, null, 2);
+        state.wasmDraft.mode = tpl.suggestedMode || "duel";
+        state.wasmDraft.name = tpl.name || tpl.id;
+        state.wasmDraft.enforcePolicy = true;
+        state.wasmDraft.initialStateText = initPretty;
+        state.wasmDraft.wat = tpl.wat || "";
+        state.wasmDraft.wasmBase64 = null;
+        state.wasmDraft.wasmFileName = null;
+        state.wasmDraft.simStateText = initPretty;
+        state.wasmDraft.simActionText = JSON.stringify(tpl.sampleAction || {});
+        state.wasmDraft.simResult = null;
       }
 
       async function refreshApps(preferId = null) {
@@ -874,18 +926,26 @@
         if (resetFirst) {
           state.pulse = null;
           state.ownerEmails = [];
+          state.hooks = [];
         }
         try {
-          const [pulseRes, ownerRes] = await Promise.all([
+          const [pulseRes, ownerRes, hooksRes] = await Promise.all([
             studioApi("GET", `/v1/studio/apps/${encodeURIComponent(appId)}/pulse`),
             studioApi("GET", `/v1/studio/apps/${encodeURIComponent(appId)}/owner`).catch(() => ({ data: { emails: [] } })),
+            studioApi("GET", `/v1/studio/apps/${encodeURIComponent(appId)}/hooks`).catch(() => ({ data: [] })),
           ]);
           if (state.selectedAppId === appId) {
             state.pulse = pulseRes.data || null;
             state.ownerEmails = (ownerRes.data && ownerRes.data.emails) || [];
+            state.hooks = Array.isArray(hooksRes.data) ? hooksRes.data : [];
             const pulseRoot = document.getElementById("pulseStripRoot");
             if (pulseRoot) {
               pulseRoot.innerHTML = renderPulseStrip();
+            }
+            const hooksStrip = document.getElementById("deployedHooksStrip");
+            if (hooksStrip) {
+              hooksStrip.innerHTML = renderDeployedHooksStrip();
+              bindHookChipEvents(selectedApp());
             }
             const ownerStatus = document.getElementById("ownerCurrentText");
             if (ownerStatus) {
@@ -1290,8 +1350,11 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
 
                   <div style="display:flex;gap:8px;flex-wrap:wrap">
                     <button class="btn btn-primary btn-sm" id="btnBenchScore">Submit Random Score (weekly)</button>
-                    <button class="btn btn-cyan btn-sm" id="btnBenchMatch">${room ? `Room ${esc(room.code)} (v${esc(room.stateVersion)})` : "Quick-Match Duel"}</button>
-                    ${room ? `<button class="btn btn-sm" id="btnBenchBump">Bump CAS State</button>` : ""}
+                    <button class="btn btn-cyan btn-sm" id="btnBenchMatch">${room ? `Room ${esc(room.code)} (v${esc(room.stateVersion)} · ${esc(room.writePolicy || "any")})` : "Quick-Match Duel"}</button>
+                    ${room && room.writePolicy === "wasm"
+                      ? `<button class="btn btn-sm btn-primary" id="btnBenchAct">WASM Act ({ step: 2 })</button>`
+                      : (room ? `<button class="btn btn-sm" id="btnBenchBump">Bump CAS State</button>` : "")
+                    }
                     ${room ? `<button class="btn btn-sm" id="btnBenchChat">Send "gg!"</button>` : ""}
                   </div>
 
@@ -1317,6 +1380,144 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
                 <div class="event-log" id="benchLogBox">${renderBenchLogs()}</div>
               </div>
             </div>
+          </div>
+        `;
+      }
+
+      function renderDeployedHooksStrip() {
+        if (!state.hooks.length) {
+          return `<span class="hint">No authoritative WASM referees deployed yet. Rooms currently default to client optimistic CAS (<code style="font-family:var(--font-mono)">writePolicy: "any"</code>).</span>`;
+        }
+        return state.hooks.map((h) => `
+          <span class="chip" style="border-color:rgba(0,237,100,0.28)">
+            <strong style="color:var(--mint)">${esc(h.mode)}</strong>
+            <span style="color:var(--text-secondary)">· ${esc(h.name)} · ${esc(h.format.toUpperCase())} (${esc(h.byteLength)} B)</span>
+            <button type="button" data-load-hook="${esc(h.mode)}" title="Load into editor" style="color:var(--cyan);font-size:12px">Edit</button>
+            <button type="button" data-delete-hook="${esc(h.mode)}" title="Delete referee">×</button>
+          </span>
+        `).join("");
+      }
+
+      function renderWasmTab() {
+        const d = state.wasmDraft;
+        const sim = d.simResult;
+        const activeCount = state.hooks.length;
+
+        return `
+          <div style="display:flex;flex-direction:column;gap:18px">
+            <div class="card">
+              <div class="section-title">
+                <h3>Deployed Mode Referees (${activeCount})</h3>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  ${state.wasmTemplates.map((tpl) => `
+                    <button type="button" class="btn btn-sm" data-wasm-tpl="${esc(tpl.id)}">Template: ${esc(tpl.name.split("—")[0].trim())}</button>
+                  `).join("")}
+                  <label class="btn btn-sm btn-cyan" style="cursor:pointer">
+                    Upload .wasm
+                    <input type="file" id="wasmFileInput" accept=".wasm,application/wasm" style="display:none" />
+                  </label>
+                </div>
+              </div>
+              <p class="hint" style="margin:0 0 8px">Sandboxed via <code style="font-family:var(--font-mono);color:var(--mint)">wasmtime</code>: zero WASI, zero network/DB access, 2 MB memory ceiling, and deterministic instruction fuel metering.</p>
+              <div class="chip-list" id="deployedHooksStrip" style="margin-bottom:0">${renderDeployedHooksStrip()}</div>
+            </div>
+
+            <div class="bench-grid">
+              <div class="card" style="display:flex;flex-direction:column;gap:12px">
+                <div class="section-title" style="margin:0">
+                  <h3>Authoritative Rule Module</h3>
+                  <button class="btn btn-sm btn-primary" id="btnDeployHook">Deploy to Mode</button>
+                </div>
+
+                <div style="display:grid;grid-template-columns:140px 1fr;gap:10px">
+                  <div class="field" style="margin:0">
+                    <label>Room Mode</label>
+                    <input class="input" id="wasmModeInput" type="text" maxlength="32" value="${esc(d.mode)}" placeholder="duel" />
+                  </div>
+                  <div class="field" style="margin:0">
+                    <label>Referee Label</label>
+                    <input class="input" id="wasmNameInput" type="text" maxlength="80" value="${esc(d.name)}" placeholder="Turn Referee" />
+                  </div>
+                </div>
+
+                <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text-secondary);cursor:pointer">
+                  <input type="checkbox" id="wasmEnforceCheck" ${d.enforcePolicy ? "checked" : ""} />
+                  <span>Enforce <code style="font-family:var(--font-mono);color:var(--mint)">writePolicy: "wasm"</code> on every room in this mode (blocks client state forgery)</span>
+                </label>
+
+                <div class="field" style="margin:0">
+                  <label>Authoritative Initial State (JSON)</label>
+                  <textarea class="code-editor" id="wasmInitStateInput" rows="3" spellcheck="false">${esc(d.initialStateText)}</textarea>
+                </div>
+
+                ${d.wasmBase64 ? `
+                  <div class="banner banner-info">
+                    <span>Binary module loaded: <strong>${esc(d.wasmFileName || "module.wasm")}</strong></span>
+                    <button type="button" class="btn btn-sm" id="btnClearBinaryWasm">Switch to WAT Editor</button>
+                  </div>
+                ` : `
+                  <div class="field" style="margin:0">
+                    <label>WebAssembly Text (<code style="font-family:var(--font-mono)">.wat</code>) — exports <code style="font-family:var(--font-mono)">on_action () -&gt; i32</code></label>
+                    <textarea class="code-editor" id="wasmWatInput" rows="13" spellcheck="false">${esc(d.wat)}</textarea>
+                  </div>
+                `}
+              </div>
+
+              <div class="card" style="display:flex;flex-direction:column;gap:12px">
+                <div class="section-title" style="margin:0">
+                  <h3>Deterministic Sandbox Simulator</h3>
+                  <button class="btn btn-sm btn-cyan" id="btnRunWasmSim">Run in Sandbox</button>
+                </div>
+                <p class="hint" style="margin:0">Executes your draft module in an isolated <code style="font-family:var(--font-mono)">wasmtime</code> store before or after deploying.</p>
+
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                  <div class="field" style="margin:0">
+                    <label>Caller Seat (0-based)</label>
+                    <input class="input" id="simSeatInput" type="number" min="0" max="15" value="${esc(d.simSeat)}" />
+                  </div>
+                  <div class="field" style="margin:0">
+                    <label>Players in Room</label>
+                    <input class="input" id="simMembersInput" type="number" min="1" max="16" value="${esc(d.simMembers)}" />
+                  </div>
+                </div>
+
+                <div class="field" style="margin:0">
+                  <label>Current Room State (JSON)</label>
+                  <textarea class="code-editor" id="simStateInput" rows="4" spellcheck="false">${esc(d.simStateText)}</textarea>
+                </div>
+
+                <div class="field" style="margin:0">
+                  <label>Player Action (<code style="font-family:var(--font-mono)">room.act(action)</code> JSON)</label>
+                  <textarea class="code-editor" id="simActionInput" rows="2" spellcheck="false">${esc(d.simActionText)}</textarea>
+                </div>
+
+                <div id="simResultRoot">
+                  ${sim ? renderSimResult(sim) : `<div class="code-box"><span class="hint">Click <strong>Run in Sandbox</strong> to inspect the authoritative state transition and fuel usage.</span></div>`}
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      function renderSimResult(sim) {
+        if (sim.accepted) {
+          return `
+            <div class="code-box" style="border-color:rgba(0,237,100,0.35)">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">
+                <span style="color:var(--mint);font-weight:620;font-size:12.5px">✓ ACCEPTED · ${esc(sim.fuelUsed.toLocaleString())} / ${esc(sim.fuelLimit.toLocaleString())} fuel · ${esc(sim.durationUs)} µs</span>
+                <button type="button" class="btn btn-sm" id="btnChainSimState">Use as Next State →</button>
+              </div>
+              <pre>${esc(JSON.stringify(sim.state, null, 2))}</pre>
+            </div>
+          `;
+        }
+        return `
+          <div class="code-box" style="border-color:rgba(255,107,139,0.42)">
+            <div style="color:var(--coral);font-weight:620;font-size:12.5px;margin-bottom:6px">
+              ✕ ${esc((sim.code || "rejected").toUpperCase())} · ${esc(sim.fuelUsed.toLocaleString())} fuel · ${esc(sim.durationUs)} µs
+            </div>
+            <pre style="color:#ffd6df">${esc(sim.error || "Action rejected")}</pre>
           </div>
         `;
       }
@@ -1451,11 +1652,13 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
 
               <div class="tabs">
                 <button type="button" class="tab-btn ${state.activeTab === "embed" ? "active" : ""}" data-tab="embed">1-Tag Embed & AI Kit</button>
+                <button type="button" class="tab-btn ${state.activeTab === "wasm" ? "active" : ""}" data-tab="wasm">WASM Referees</button>
                 <button type="button" class="tab-btn ${state.activeTab === "bench" ? "active" : ""}" data-tab="bench">Live Testbench</button>
                 <button type="button" class="tab-btn ${state.activeTab === "access" ? "active" : ""}" data-tab="access">Origins & Access</button>
               </div>
 
               ${state.activeTab === "embed" ? renderEmbedTab(app) : ""}
+              ${state.activeTab === "wasm" ? renderWasmTab() : ""}
               ${state.activeTab === "bench" ? renderTestbenchTab(app) : ""}
               ${state.activeTab === "access" ? renderAccessTab(app) : ""}
             </section>
@@ -1623,6 +1826,68 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
         root.innerHTML = "";
       }
 
+      function syncWasmDraftFromDom() {
+        const modeEl = document.getElementById("wasmModeInput");
+        if (modeEl) state.wasmDraft.mode = modeEl.value;
+        const nameEl = document.getElementById("wasmNameInput");
+        if (nameEl) state.wasmDraft.name = nameEl.value;
+        const enfEl = document.getElementById("wasmEnforceCheck");
+        if (enfEl) state.wasmDraft.enforcePolicy = enfEl.checked;
+        const initEl = document.getElementById("wasmInitStateInput");
+        if (initEl) state.wasmDraft.initialStateText = initEl.value;
+        const watEl = document.getElementById("wasmWatInput");
+        if (watEl) state.wasmDraft.wat = watEl.value;
+        const seatEl = document.getElementById("simSeatInput");
+        if (seatEl) state.wasmDraft.simSeat = Number(seatEl.value) || 0;
+        const memEl = document.getElementById("simMembersInput");
+        if (memEl) state.wasmDraft.simMembers = Number(memEl.value) || 2;
+        const stEl = document.getElementById("simStateInput");
+        if (stEl) state.wasmDraft.simStateText = stEl.value;
+        const actEl = document.getElementById("simActionInput");
+        if (actEl) state.wasmDraft.simActionText = actEl.value;
+      }
+
+      function bindHookChipEvents(app) {
+        if (!app) return;
+        document.querySelectorAll("[data-load-hook]").forEach((btn) => {
+          btn.onclick = () => {
+            const mode = btn.getAttribute("data-load-hook");
+            const h = state.hooks.find((item) => item.mode === mode);
+            if (!h) return;
+            state.wasmDraft.mode = h.mode;
+            state.wasmDraft.name = h.name || h.mode;
+            state.wasmDraft.enforcePolicy = h.enforcePolicy !== false;
+            state.wasmDraft.initialStateText = JSON.stringify(h.initialState || {}, null, 2);
+            state.wasmDraft.simStateText = state.wasmDraft.initialStateText;
+            if (h.watSource) {
+              state.wasmDraft.wat = h.watSource;
+              state.wasmDraft.wasmBase64 = null;
+              state.wasmDraft.wasmFileName = null;
+            }
+            state.wasmDraft.simResult = null;
+            render();
+            toast(`Loaded '${h.mode}' referee`);
+          };
+        });
+
+        document.querySelectorAll("[data-delete-hook]").forEach((btn) => {
+          btn.onclick = async () => {
+            const mode = btn.getAttribute("data-delete-hook");
+            if (!mode || !confirm(`Remove authoritative WASM referee for room mode "${mode}"?`)) return;
+            try {
+              await studioApi(
+                "DELETE",
+                `/v1/studio/apps/${encodeURIComponent(app.id)}/hooks/${encodeURIComponent(mode)}`
+              );
+              await loadInspectorExtras(app.id);
+              toast(`Removed '${mode}' referee`);
+            } catch (err) {
+              toast(err.message, true);
+            }
+          };
+        });
+      }
+
       function bindWorkspaceEvents() {
         const emptyCreate = document.getElementById("btnEmptyCreate");
         if (emptyCreate) emptyCreate.onclick = () => { state.modal = "new-game"; renderModal(); };
@@ -1645,6 +1910,7 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
 
         document.querySelectorAll("[data-tab]").forEach((btn) => {
           btn.onclick = () => {
+            syncWasmDraftFromDom();
             state.activeTab = btn.getAttribute("data-tab");
             render();
           };
@@ -1821,6 +2087,20 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
           };
         }
 
+        const benchAct = document.getElementById("btnBenchAct");
+        if (benchAct && state.bench.room) {
+          benchAct.onclick = async () => {
+            try {
+              const res = await state.bench.room.act({ step: 2 });
+              logBench("wasm.act", { v: res.stateVersion, fuel: res.fuelUsed, state: res.state });
+              render();
+            } catch (err) {
+              logBench("wasm.rejected", err.message);
+              toast(err.message, true);
+            }
+          };
+        }
+
         const benchChat = document.getElementById("btnBenchChat");
         if (benchChat && state.bench.room) {
           benchChat.onclick = async () => {
@@ -1829,6 +2109,152 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
             } catch (err) {
               toast(err.message, true);
             }
+          };
+        }
+
+        // WASM Referees tab bindings
+        bindHookChipEvents(app);
+
+        document.querySelectorAll("[data-wasm-tpl]").forEach((btn) => {
+          btn.onclick = () => {
+            const id = btn.getAttribute("data-wasm-tpl");
+            const tpl = state.wasmTemplates.find((t) => t.id === id);
+            if (tpl) {
+              applyTemplateToDraft(tpl);
+              render();
+              toast(`Loaded template: ${tpl.name}`);
+            }
+          };
+        });
+
+        const wasmFileInput = document.getElementById("wasmFileInput");
+        if (wasmFileInput) {
+          wasmFileInput.onchange = (ev) => {
+            const file = ev.target.files && ev.target.files[0];
+            if (!file) return;
+            syncWasmDraftFromDom();
+            const reader = new FileReader();
+            reader.onload = () => {
+              const bytes = new Uint8Array(reader.result);
+              let bin = "";
+              for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+              state.wasmDraft.wasmBase64 = btoa(bin);
+              state.wasmDraft.wasmFileName = `${file.name} (${bytes.length} B)`;
+              render();
+              toast(`Loaded ${file.name}`);
+            };
+            reader.readAsArrayBuffer(file);
+          };
+        }
+
+        const clearBinBtn = document.getElementById("btnClearBinaryWasm");
+        if (clearBinBtn) {
+          clearBinBtn.onclick = () => {
+            syncWasmDraftFromDom();
+            state.wasmDraft.wasmBase64 = null;
+            state.wasmDraft.wasmFileName = null;
+            render();
+          };
+        }
+
+        const deployHookBtn = document.getElementById("btnDeployHook");
+        if (deployHookBtn) {
+          deployHookBtn.onclick = async () => {
+            syncWasmDraftFromDom();
+            let initialState = undefined;
+            if (state.wasmDraft.initialStateText.trim()) {
+              try {
+                initialState = JSON.parse(state.wasmDraft.initialStateText);
+              } catch {
+                toast("Initial State must be valid JSON", true);
+                return;
+              }
+            }
+            const mode = state.wasmDraft.mode.trim();
+            if (!mode) {
+              toast("Room mode is required", true);
+              return;
+            }
+            deployHookBtn.disabled = true;
+            try {
+              const payload = {
+                name: state.wasmDraft.name.trim() || mode,
+                enforcePolicy: state.wasmDraft.enforcePolicy,
+                initialState,
+              };
+              if (state.wasmDraft.wasmBase64) payload.wasmBase64 = state.wasmDraft.wasmBase64;
+              else payload.wat = state.wasmDraft.wat;
+
+              await studioApi(
+                "PUT",
+                `/v1/studio/apps/${encodeURIComponent(app.id)}/hooks/${encodeURIComponent(mode)}`,
+                payload
+              );
+              await loadInspectorExtras(app.id);
+              deployHookBtn.disabled = false;
+              toast(`Deployed WASM referee to '${mode}' rooms`);
+            } catch (err) {
+              deployHookBtn.disabled = false;
+              toast(err.message, true);
+            }
+          };
+        }
+
+        const runSimBtn = document.getElementById("btnRunWasmSim");
+        if (runSimBtn) {
+          runSimBtn.onclick = async () => {
+            syncWasmDraftFromDom();
+            let simState, simAction;
+            try {
+              simState = JSON.parse(state.wasmDraft.simStateText || "{}");
+            } catch {
+              toast("Simulator Current State must be valid JSON", true);
+              return;
+            }
+            try {
+              simAction = JSON.parse(state.wasmDraft.simActionText || "{}");
+            } catch {
+              toast("Simulator Player Action must be valid JSON", true);
+              return;
+            }
+            runSimBtn.disabled = true;
+            try {
+              const mode = state.wasmDraft.mode.trim() || "duel";
+              const payload = {
+                state: simState,
+                action: simAction,
+                callerSeat: Number(state.wasmDraft.simSeat) || 0,
+                memberCount: Number(state.wasmDraft.simMembers) || 2,
+              };
+              if (state.wasmDraft.wasmBase64) payload.wasmBase64 = state.wasmDraft.wasmBase64;
+              else payload.wat = state.wasmDraft.wat;
+
+              const res = await studioApi(
+                "POST",
+                `/v1/studio/apps/${encodeURIComponent(app.id)}/hooks/${encodeURIComponent(mode)}/simulate`,
+                payload
+              );
+              state.wasmDraft.simResult = res.data;
+              runSimBtn.disabled = false;
+              render();
+            } catch (err) {
+              runSimBtn.disabled = false;
+              toast(err.message, true);
+            }
+          };
+        }
+
+        const chainSimBtn = document.getElementById("btnChainSimState");
+        if (chainSimBtn && state.wasmDraft.simResult && state.wasmDraft.simResult.accepted) {
+          chainSimBtn.onclick = () => {
+            syncWasmDraftFromDom();
+            const next = state.wasmDraft.simResult.state;
+            state.wasmDraft.simStateText = JSON.stringify(next, null, 2);
+            if (next && typeof next.turn === "number") {
+              state.wasmDraft.simSeat = next.turn;
+            }
+            state.wasmDraft.simResult = null;
+            render();
           };
         }
 

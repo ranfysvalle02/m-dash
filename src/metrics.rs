@@ -8,6 +8,9 @@ pub struct Metrics {
     pub stream_events: AtomicU64,
     pub stream_resets: AtomicU64,
     pub rate_limited: AtomicU64,
+    pub wasm_executions: AtomicU64,
+    pub wasm_rejections: AtomicU64,
+    pub wasm_traps: AtomicU64,
 }
 
 impl Default for Metrics {
@@ -26,6 +29,9 @@ impl Metrics {
             stream_events: AtomicU64::new(0),
             stream_resets: AtomicU64::new(0),
             rate_limited: AtomicU64::new(0),
+            wasm_executions: AtomicU64::new(0),
+            wasm_rejections: AtomicU64::new(0),
+            wasm_traps: AtomicU64::new(0),
         }
     }
 
@@ -51,7 +57,16 @@ impl Metrics {
              mdash_changestream_resets_total {}\n\
              # HELP mdash_rate_limited_total Requests or frames rejected due to rate limit\n\
              # TYPE mdash_rate_limited_total counter\n\
-             mdash_rate_limited_total {}\n",
+             mdash_rate_limited_total {}\n\
+             # HELP mdash_wasm_executions_total Authoritative WASM room hook executions accepted\n\
+             # TYPE mdash_wasm_executions_total counter\n\
+             mdash_wasm_executions_total {}\n\
+             # HELP mdash_wasm_rejections_total Room actions rejected by WASM referee rules\n\
+             # TYPE mdash_wasm_rejections_total counter\n\
+             mdash_wasm_rejections_total {}\n\
+             # HELP mdash_wasm_traps_total WASM room hook traps (fuel or memory bounds)\n\
+             # TYPE mdash_wasm_traps_total counter\n\
+             mdash_wasm_traps_total {}\n",
             self.active_ws.load(Ordering::Relaxed),
             self.active_sse.load(Ordering::Relaxed),
             self.verify_hits.load(Ordering::Relaxed),
@@ -59,6 +74,9 @@ impl Metrics {
             self.stream_events.load(Ordering::Relaxed),
             self.stream_resets.load(Ordering::Relaxed),
             self.rate_limited.load(Ordering::Relaxed),
+            self.wasm_executions.load(Ordering::Relaxed),
+            self.wasm_rejections.load(Ordering::Relaxed),
+            self.wasm_traps.load(Ordering::Relaxed),
         )
     }
 }

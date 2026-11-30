@@ -216,6 +216,13 @@ const MDASH_CORE_JS: &str = r#"function createDash({ url, app, stash }) {
         this.stateVersion = res.stateVersion;
         return res;
       },
+      async act(action, { ifVersion } = {}) {
+        const res = await request("POST", `/v1/rooms/${code}/action`, { action, ifVersion });
+        this.state = res.state;
+        this.stateVersion = res.stateVersion;
+        if (res.status) this.status = res.status;
+        return res;
+      },
       chat(text) {
         return request("POST", `/v1/chat/${encodeURIComponent(ch)}/messages`, { text });
       },
@@ -269,6 +276,13 @@ const MDASH_CORE_JS: &str = r#"function createDash({ url, app, stash }) {
         return wrapRoom(res.room);
       },
       list: (mode) => request("GET", `/v1/rooms${mode ? `?mode=${encodeURIComponent(mode)}` : ""}`),
+      act: (code, action, { ifVersion } = {}) =>
+        request("POST", `/v1/rooms/${encodeURIComponent(code)}/action`, { action, ifVersion }),
+      hooks: {
+        get: (mode) => request("GET", `/v1/rooms/modes/${encodeURIComponent(mode)}/hook`),
+        put: (mode, cfg) => request("PUT", `/v1/rooms/modes/${encodeURIComponent(mode)}/hook`, cfg),
+        remove: (mode) => request("DELETE", `/v1/rooms/modes/${encodeURIComponent(mode)}/hook`),
+      },
     },
     chat: {
       history: (channel, limit = 50) =>
@@ -637,7 +651,7 @@ export interface AuthAckData {
 
 export type RoomVisibility = "public" | "private";
 export type RoomStatus = "open" | "playing" | "closed";
-export type RoomWritePolicy = "any" | "host";
+export type RoomWritePolicy = "any" | "host" | "wasm";
 export type PresenceStatus = "online" | "away" | "in_game";
 
 export interface BoardEntry {
@@ -771,6 +785,34 @@ export interface RtcSignalEvent<TPayload = unknown> {
   createdAt: string;
 }
 
+export interface RoomActionResult<TState = Record<string, unknown>> {
+  state: TState;
+  stateVersion: number;
+  status: RoomStatus;
+  fuelUsed: number;
+  durationUs: number;
+}
+
+export interface WasmHookInput<TState = Record<string, unknown>> {
+  name?: string;
+  wat?: string;
+  wasmBase64?: string;
+  enforcePolicy?: boolean;
+  initialState?: TState;
+}
+
+export interface WasmHookInfo<TState = Record<string, unknown>> {
+  mode: string;
+  name: string;
+  format: "wat" | "wasm";
+  enforcePolicy: boolean;
+  sha256: string;
+  byteLength: number;
+  initialState?: TState | null;
+  watSource?: string;
+  updatedAt?: string | null;
+}
+
 export interface DashRoom<TState = Record<string, unknown>> extends RoomData<TState> {
   on(event: "state", fn: (room: RoomData<TState>) => void): () => void;
   on(event: "chat", fn: (message: ChatMessage) => void): () => void;
@@ -780,6 +822,10 @@ export interface DashRoom<TState = Record<string, unknown>> extends RoomData<TSt
     state: TState,
     opts?: { ifVersion?: number }
   ): Promise<{ state: TState; stateVersion: number }>;
+  act<TAction = Record<string, unknown>>(
+    action: TAction,
+    opts?: { ifVersion?: number }
+  ): Promise<RoomActionResult<TState>>;
   chat(text: string): Promise<{ message: ChatMessage }>;
   signal<TPayload = unknown>(to: string, payload: TPayload): Promise<Record<string, never>>;
   leave(): Promise<RoomData<TState>>;
@@ -833,6 +879,19 @@ export interface DashClient {
       opts?: QuickMatchOptions<TState>
     ): Promise<DashRoom<TState>>;
     list(mode?: string): Promise<{ rooms: RoomSummary[] }>;
+    act<TState = Record<string, unknown>, TAction = Record<string, unknown>>(
+      code: string,
+      action: TAction,
+      opts?: { ifVersion?: number }
+    ): Promise<RoomActionResult<TState>>;
+    hooks: {
+      get<TState = Record<string, unknown>>(mode: string): Promise<WasmHookInfo<TState>>;
+      put<TState = Record<string, unknown>>(
+        mode: string,
+        cfg: WasmHookInput<TState>
+      ): Promise<WasmHookInfo<TState>>;
+      remove(mode: string): Promise<{ deleted: boolean }>;
+    };
   };
   chat: {
     history(channel: string, limit?: number): Promise<ChatHistoryResult>;

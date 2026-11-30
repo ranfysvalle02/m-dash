@@ -48,6 +48,10 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, code, msg).with_data(data)
     }
 
+    pub fn unprocessable(code: &'static str, msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, msg)
+    }
+
     pub fn too_many(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", msg)
     }

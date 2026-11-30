@@ -677,6 +677,244 @@ async fn studio_provisions_game_serves_embed_and_scopes_pulse() {
     assert!(guide_md.contains("mdash-embed.js"));
 }
 
+// ---------------------------------------------------------------------------
+// 9. Sandboxed WASM referee enforces turn rules, blocks direct state forgery,
+//    and drives authoritative room updates over HTTP and WebSocket.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn wasm_room_referee_enforces_rules_and_blocks_client_forgery() {
+    let ctx = ctx_or_skip!();
+    let client = reqwest::Client::new();
+
+    // Non-admin players cannot upload WASM hooks.
+    let unpriv = req(
+        &client,
+        Method::PUT,
+        &ctx.base,
+        "/v1/rooms/modes/ttt/hook",
+        APP_A,
+        "alice",
+    )
+    .json(&json!({ "wat": m_dash::wasm::WAT_TIC_TAC_TOE }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(unpriv.status(), 403);
+
+    // Admin deploys the authoritative Tic-Tac-Toe referee with enforcePolicy=true.
+    let deploy = req(
+        &client,
+        Method::PUT,
+        &ctx.base,
+        "/v1/rooms/modes/ttt/hook",
+        APP_A,
+        "admin:ops",
+    )
+    .json(&json!({
+        "name": "Tic-Tac-Toe Referee",
+        "wat": m_dash::wasm::WAT_TIC_TAC_TOE,
+        "enforcePolicy": true,
+        "initialState": {
+            "turn": 0,
+            "winner": 0,
+            "moves": 0,
+            "board": [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        }
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(deploy.status(), 200);
+
+    // Alice tries to create a room with forged writePolicy="any" and winner=1;
+    // mode enforcement overrides both to writePolicy="wasm" and clean initialState.
+    let room: Value = req(
+        &client,
+        Method::POST,
+        &ctx.base,
+        "/v1/rooms",
+        APP_A,
+        "alice",
+    )
+    .json(&json!({
+        "mode": "ttt",
+        "maxPlayers": 2,
+        "writePolicy": "any",
+        "state": { "winner": 1 }
+    }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let code = room["code"].as_str().unwrap().to_string();
+    assert_eq!(room["writePolicy"], "wasm");
+    assert_eq!(room["state"]["winner"], 0);
+
+    // Bob joins as seat 1.
+    let joined = req(
+        &client,
+        Method::POST,
+        &ctx.base,
+        &format!("/v1/rooms/{code}/join"),
+        APP_A,
+        "bob",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(joined.status(), 200);
+
+    // Direct PUT /state is blocked on WASM-governed rooms.
+    let bypass = req(
+        &client,
+        Method::PUT,
+        &ctx.base,
+        &format!("/v1/rooms/{code}/state"),
+        APP_A,
+        "alice",
+    )
+    .json(&json!({ "state": { "winner": 1 }, "ifVersion": 1 }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(bypass.status(), 403);
+
+    // Bob moving out of turn (turn == 0, Bob is seat 1) is rejected with 422.
+    let out_of_turn = req(
+        &client,
+        Method::POST,
+        &ctx.base,
+        &format!("/v1/rooms/{code}/action"),
+        APP_A,
+        "bob",
+    )
+    .json(&json!({ "action": { "cell": 4 } }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(out_of_turn.status(), 422);
+    let err_body: Value = out_of_turn.json().await.unwrap();
+    assert_eq!(err_body["code"], "rule_rejected");
+    assert_eq!(err_body["error"], "Not your turn");
+
+    // Alice plays center square (cell 4) over HTTP -> accepted, turn becomes 1.
+    let move1: Value = req(
+        &client,
+        Method::POST,
+        &ctx.base,
+        &format!("/v1/rooms/{code}/action"),
+        APP_A,
+        "alice",
+    )
+    .json(&json!({ "action": { "cell": 4 } }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(move1["state"]["board"][4], 1);
+    assert_eq!(move1["state"]["turn"], 1);
+    assert!(move1["fuelUsed"].as_u64().unwrap() > 0);
+
+    // Bob plays cell 0 over WebSocket `room.action` -> accepted, board[0] == 2, turn == 0.
+    let ws_url = format!("{}/v1/ws?app={APP_A}", ctx.base.replace("http://", "ws://"));
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    ws.send(Message::Text(
+        json!({ "id": "1", "op": "auth", "app": APP_A, "token": "bob" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    expect_ws_ack(&mut ws, "1").await;
+
+    ws.send(Message::Text(
+        json!({ "id": "2", "op": "room.action", "code": code, "action": { "cell": 0 } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let ws_reply = expect_ws_reply(&mut ws, "2").await;
+    assert_eq!(ws_reply["ok"], true);
+    assert_eq!(ws_reply["data"]["state"]["board"][0], 2);
+    assert_eq!(ws_reply["data"]["state"]["turn"], 0);
+}
+
+// ---------------------------------------------------------------------------
+// 10. Infinite-loop WASM module traps on fuel budget without stalling server.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn wasm_infinite_loop_hook_traps_on_fuel_without_wedging_server() {
+    let ctx = ctx_or_skip!();
+    let client = reqwest::Client::new();
+
+    let spin_wat = r#"(module
+      (func (export "on_action") (result i32)
+        (loop $spin (br $spin))
+        (i32.const 0)
+      )
+    )"#;
+
+    let deploy = req(
+        &client,
+        Method::PUT,
+        &ctx.base,
+        "/v1/rooms/modes/spin/hook",
+        APP_A,
+        "admin:ops",
+    )
+    .json(&json!({ "wat": spin_wat, "enforcePolicy": true }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(deploy.status(), 200);
+
+    let room: Value = req(
+        &client,
+        Method::POST,
+        &ctx.base,
+        "/v1/rooms",
+        APP_A,
+        "alice",
+    )
+    .json(&json!({ "mode": "spin", "maxPlayers": 2 }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let code = room["code"].as_str().unwrap();
+
+    let trapped = req(
+        &client,
+        Method::POST,
+        &ctx.base,
+        &format!("/v1/rooms/{code}/action"),
+        APP_A,
+        "alice",
+    )
+    .json(&json!({ "action": {} }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(trapped.status(), 422);
+    let body: Value = trapped.json().await.unwrap();
+    assert_eq!(body["code"], "wasm_fuel_exhausted");
+
+    // Server remains healthy immediately after trapping.
+    let health = client
+        .get(format!("{}/healthz", ctx.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), 200);
+}
+
 // --------------------------- WebSocket helpers -----------------------------
 
 async fn next_ws_json(

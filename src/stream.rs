@@ -13,6 +13,7 @@ use crate::{
     config::AppState,
     db::{extract_member_uids, sanitize_doc_for_wire},
     hub::Hub,
+    wasm::WasmRuntime,
 };
 
 pub async fn run_change_stream(state: AppState) {
@@ -27,7 +28,7 @@ pub async fn run_change_stream(state: AppState) {
 
         let pipeline = vec![doc! {
             "$match": {
-                "ns.coll": { "$in": ["rooms", "scores", "messages", "presence", "signals", "ephemeral"] },
+                "ns.coll": { "$in": ["rooms", "scores", "messages", "presence", "signals", "ephemeral", "room_hooks"] },
                 "operationType": { "$in": ["insert", "update", "replace", "delete", "invalidate"] }
             }
         }];
@@ -73,7 +74,7 @@ pub async fn run_change_stream(state: AppState) {
                             let event_id = bson::to_bson(&ev.id)
                                 .ok()
                                 .and_then(|b| serde_json::to_string(&b).ok());
-                            dispatch_change_event(&state.hub, ev, event_id.as_deref());
+                            dispatch_change_event(&state.hub, &state.wasm, ev, event_id.as_deref());
                         }
                         Some(Err(e)) => {
                             state.stream_healthy.store(false, Ordering::SeqCst);
@@ -95,7 +96,12 @@ pub async fn run_change_stream(state: AppState) {
     }
 }
 
-pub fn dispatch_change_event(hub: &Hub, ev: ChangeStreamEvent<Document>, event_id: Option<&str>) {
+pub fn dispatch_change_event(
+    hub: &Hub,
+    wasm: &WasmRuntime,
+    ev: ChangeStreamEvent<Document>,
+    event_id: Option<&str>,
+) {
     if ev.operation_type == OperationType::Invalidate {
         hub.broadcast_control("resync", json!({ "reason": "stream_invalidated" }));
         return;
@@ -104,6 +110,19 @@ pub fn dispatch_change_event(hub: &Hub, ev: ChangeStreamEvent<Document>, event_i
     let Some(coll) = ev.ns.as_ref().and_then(|n| n.coll.as_deref()) else {
         return;
     };
+    if coll == "room_hooks" {
+        if let Some(doc) = ev
+            .full_document
+            .as_ref()
+            .or(ev.full_document_before_change.as_ref())
+            && let (Ok(app_id), Ok(mode)) = (doc.get_str("appId"), doc.get_str("mode"))
+        {
+            wasm.invalidate_hook(app_id, mode);
+        } else {
+            wasm.invalidate_all_meta();
+        }
+        return;
+    }
     let doc_opt = ev
         .full_document
         .as_ref()

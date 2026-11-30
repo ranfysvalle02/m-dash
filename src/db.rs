@@ -189,6 +189,17 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
         )
         .await?;
 
+    // room_hooks (authoritative sandboxed WASM referees per app + room mode)
+    let room_hooks = db.collection::<Document>("room_hooks");
+    room_hooks
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "appId": 1, "mode": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+
     // signals & ephemeral TTL buses
     for coll_name in ["signals", "ephemeral"] {
         db.collection::<Document>(coll_name)

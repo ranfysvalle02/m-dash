@@ -63,7 +63,7 @@ Instead, `m-stash` already separates **control-plane builders** (`role: "builder
 
 1. A creator signs into Studio—or creates a free-tier builder account when `BUILDER_SIGNUP=open` is enabled on `m-stash`.
 2. Studio relays `/v1/studio/*` calls server-to-server to `{MSTASH_API_URL}/v1/builder/*` using the creator's own bearer token, stripping cookies so browser sessions stay immune to cross-site request forgery and never persisting credentials or one-time `sk_` keys.
-3. Clicking **+ New Game** provisions an isolated `m-stash` tenant with its own `pk_…`, configures per-game **Allowed Browser Origins** (`PATCH /v1/builder/apps/{id}`) so `m-stash`'s deployment-wide CORS stays locked down, and surfaces unified telemetry across both layers—registered players and durable records from `m-stash` alongside live rooms, presence leases, and leaderboard entries from `m-dash`.
+3. Clicking **+ New Game** provisions an isolated `m-stash` tenant with its own `pk_…`, configures per-game **Allowed Browser Origins** (`PATCH /v1/builder/apps/{id}`) so `m-stash`'s deployment-wide CORS stays locked down, lets creators deploy and simulate **sandboxed `wasmtime` room referees** per game mode, and surfaces unified telemetry across both layers—registered players and durable records from `m-stash` alongside live rooms, presence leases, WASM hooks, and leaderboard entries from `m-dash`.
 
 One person can be both a creator and a player without muddying scopes: they manage games with their builder account, configure an optional per-game `admin` owner login for server-authoritative writes, and playtest inside each game's isolated player roster.
 

@@ -19,6 +19,7 @@ use crate::{
     config::{AppState, MAX_ROOM_PLAYERS, MAX_ROOM_STATE_BYTES, bson_after, bson_now},
     db::{extract_member_uids, sanitize_doc_for_wire},
     error::ApiError,
+    wasm::{self, ActionExecContext},
 };
 
 fn generate_room_code() -> String {
@@ -55,7 +56,7 @@ pub async fn post_create_room(
 ) -> Result<Json<Value>, ApiError> {
     let mode = req.mode.unwrap_or_else(|| "default".into());
     let visibility = req.visibility.unwrap_or_else(|| "public".into());
-    let write_policy = req.write_policy.unwrap_or_else(|| "any".into());
+    let mut write_policy = req.write_policy.unwrap_or_else(|| "any".into());
     let max_players = req.max_players.unwrap_or(8).clamp(2, MAX_ROOM_PLAYERS);
 
     if !matches!(visibility.as_str(), "public" | "private") {
@@ -63,11 +64,29 @@ pub async fn post_create_room(
             "visibility must be 'public' or 'private'",
         ));
     }
-    if !matches!(write_policy.as_str(), "any" | "host") {
-        return Err(ApiError::bad_request("writePolicy must be 'any' or 'host'"));
+    if !matches!(write_policy.as_str(), "any" | "host" | "wasm") {
+        return Err(ApiError::bad_request(
+            "writePolicy must be 'any', 'host', or 'wasm'",
+        ));
     }
 
-    let init_state = req.state.unwrap_or_else(|| json!({}));
+    let active_hook = wasm::get_active_hook_meta(&state, &player.app_id, &mode).await?;
+    if let Some(hook) = &active_hook
+        && hook.enforce_policy
+    {
+        write_policy = "wasm".into();
+    }
+
+    let init_state = match (&active_hook, req.state) {
+        (Some(hook), _) if hook.enforce_policy && hook.initial_state.is_some() => {
+            hook.initial_state.clone().unwrap_or_else(|| json!({}))
+        }
+        (Some(hook), None) if hook.initial_state.is_some() => {
+            hook.initial_state.clone().unwrap_or_else(|| json!({}))
+        }
+        (_, Some(s)) => s,
+        (_, None) => json!({}),
+    };
     if serde_json::to_vec(&init_state)
         .map(|v| v.len())
         .unwrap_or(0)
@@ -444,6 +463,7 @@ pub async fn apply_room_state_cas(
         "status": { "$ne": "closed" },
         "members.userId": &player.uid,
         "stateVersion": if_version,
+        "writePolicy": { "$ne": "wasm" },
         "$or": [
             { "writePolicy": { "$ne": "host" } },
             { "hostId": &player.uid }
@@ -482,9 +502,13 @@ pub async fn apply_room_state_cas(
 
             match current {
                 Some(cur) => {
-                    if cur.get_str("writePolicy").unwrap_or("any") == "host"
-                        && cur.get_str("hostId").unwrap_or("") != player.uid
-                    {
+                    let wp = cur.get_str("writePolicy").unwrap_or("any");
+                    if wp == "wasm" {
+                        return Err(ApiError::forbidden(
+                            "Room is governed by an authoritative WASM referee; submit actions via /action instead of overwriting state",
+                        ));
+                    }
+                    if wp == "host" && cur.get_str("hostId").unwrap_or("") != player.uid {
                         return Err(ApiError::forbidden("Only the room host can update state"));
                     }
                     Err(ApiError::conflict(
@@ -557,4 +581,163 @@ pub async fn post_room_status(
         .ok_or_else(|| ApiError::forbidden("Host permission required or room not found"))?;
 
     Ok(Json(sanitize_doc_for_wire(&updated)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomActionReq {
+    pub action: Value,
+    pub if_version: Option<i64>,
+}
+
+pub async fn apply_room_action(
+    state: &AppState,
+    player: &VerifiedPlayer,
+    profile: &PlayerProfile,
+    code: &str,
+    action: Value,
+    if_version: Option<i64>,
+) -> Result<Value, ApiError> {
+    let rl_key = format!("act:{}:{}", player.app_id, player.uid);
+    if !state.limiter.allow(&rl_key, 40.0, 4.0) {
+        state
+            .metrics
+            .rate_limited
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Err(ApiError::too_many("Action rate limit exceeded"));
+    }
+
+    if serde_json::to_vec(&action).map(|b| b.len()).unwrap_or(0) > 8 * 1024 {
+        return Err(ApiError::bad_request("Action payload exceeds 8 KB limit"));
+    }
+
+    let rooms: Collection<Document> = state.db.collection("rooms");
+    let max_attempts = if if_version.is_some() { 1 } else { 3 };
+
+    for attempt in 0..max_attempts {
+        let cur = rooms
+            .find_one(doc! {
+                "appId": &player.app_id,
+                "code": code,
+                "status": { "$ne": "closed" },
+                "members.userId": &player.uid,
+            })
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .ok_or_else(|| ApiError::forbidden("Not a member of an open/playing room"))?;
+
+        let current_ver = cur.get_i64("stateVersion").unwrap_or(1);
+        if let Some(expected) = if_version
+            && expected != current_ver
+        {
+            return Err(ApiError::conflict(
+                "version_conflict",
+                "Room state changed concurrently",
+                json!({
+                    "stateVersion": current_ver,
+                    "state": bson::from_bson::<Value>(cur.get("state").cloned().unwrap_or(Bson::Null)).unwrap_or(Value::Null),
+                }),
+            ));
+        }
+
+        let mode = cur.get_str("mode").unwrap_or("default").to_string();
+        let host_id = cur.get_str("hostId").unwrap_or("").to_string();
+        let members: Vec<String> = cur
+            .get_array("members")
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m.as_document()?.get_str("userId").ok().map(String::from))
+            .collect();
+
+        let current_state = cur
+            .get("state")
+            .and_then(|b| bson::from_bson::<Value>(b.clone()).ok())
+            .unwrap_or_else(|| json!({}));
+
+        let ctx = ActionExecContext {
+            room_code: code.to_string(),
+            mode: mode.clone(),
+            host_id,
+            caller_id: player.uid.clone(),
+            caller_username: profile.username.clone(),
+            members,
+            state_version: current_ver,
+            current_state,
+            action: action.clone(),
+        };
+
+        let verdict = wasm::execute_mode_hook(state, &player.app_id, &mode, ctx).await?;
+
+        let now = bson_now();
+        let exp = if verdict.next_status.as_deref() == Some("closed") {
+            bson_after(Duration::from_secs(60))
+        } else {
+            bson_after(state.cfg.room_ttl)
+        };
+
+        let mut set_doc = doc! {
+            "state": bson::to_bson(&verdict.next_state).unwrap_or(Bson::Document(doc! {})),
+            "lastUpdatedBy": &player.uid,
+            "updatedAt": now,
+            "expiresAt": exp,
+        };
+        if let Some(next_status) = &verdict.next_status {
+            set_doc.insert("status", next_status);
+        }
+
+        let updated = rooms
+            .find_one_and_update(
+                doc! {
+                    "appId": &player.app_id,
+                    "code": code,
+                    "status": { "$ne": "closed" },
+                    "members.userId": &player.uid,
+                    "stateVersion": current_ver,
+                },
+                doc! {
+                    "$set": set_doc,
+                    "$inc": { "stateVersion": 1_i64 },
+                },
+            )
+            .with_options(
+                FindOneAndUpdateOptions::builder()
+                    .return_document(ReturnDocument::After)
+                    .build(),
+            )
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+        if let Some(saved) = updated {
+            return Ok(json!({
+                "state": verdict.next_state,
+                "stateVersion": saved.get_i64("stateVersion").unwrap_or(current_ver + 1),
+                "status": saved.get_str("status").unwrap_or("open"),
+                "fuelUsed": verdict.fuel_used,
+                "durationUs": verdict.duration_us,
+            }));
+        }
+
+        if attempt + 1 == max_attempts {
+            return Err(ApiError::conflict(
+                "version_conflict",
+                "Room state changed concurrently during action execution",
+                json!({}),
+            ));
+        }
+    }
+
+    Err(ApiError::internal("Action execution retry loop exhausted"))
+}
+
+pub async fn post_room_action(
+    State(state): State<AppState>,
+    AuthedUser { player, profile }: AuthedUser,
+    Path(code): Path<String>,
+    Json(req): Json<RoomActionReq>,
+) -> Result<Json<Value>, ApiError> {
+    let code = code.to_uppercase();
+    let result =
+        apply_room_action(&state, &player, &profile, &code, req.action, req.if_version).await?;
+    Ok(Json(result))
 }

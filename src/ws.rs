@@ -27,7 +27,7 @@ use crate::{
     error::ApiError,
     hub::ConnId,
     presence::upsert_presence,
-    rooms::apply_room_state_cas,
+    rooms::{apply_room_action, apply_room_state_cas},
 };
 
 #[derive(Deserialize)]
@@ -317,6 +317,15 @@ async fn dispatch_ws_frame(
                     id,
                     json!({ "stateVersion": doc.get_i64("stateVersion").unwrap_or(0) }),
                 ),
+                Err(err) => send_ws_err(tx, id, err.code, &err.message, err.data),
+            }
+        }
+        "room.action" => {
+            let code = msg["code"].as_str().unwrap_or("").to_uppercase();
+            let action = msg.get("action").cloned().unwrap_or_else(|| json!({}));
+            let if_version = msg.get("ifVersion").and_then(|v| v.as_i64());
+            match apply_room_action(state, player, profile, &code, action, if_version).await {
+                Ok(res) => send_ws_ack(tx, id, res),
                 Err(err) => send_ws_err(tx, id, err.code, &err.message, err.data),
             }
         }

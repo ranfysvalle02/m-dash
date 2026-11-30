@@ -14,4 +14,5 @@ pub mod rooms;
 pub mod sse;
 pub mod stream;
 pub mod studio;
+pub mod wasm;
 pub mod ws;

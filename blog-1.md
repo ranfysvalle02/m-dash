@@ -1,6 +1,6 @@
 # The Live Layer: Running Multiplayer on One Change Stream and Zero Redis
 
-*7 min read*
+*8 min read*
 
 Multiplayer prototypes have never been cheaper to assemble—or faster to collapse once two strangers join the same room. Teams stitch together a managed auth service, a Redis pub/sub cluster, a presence cache, and a handful of optimistic REST endpoints to ship a playable weekend demo, then spend the next six months debugging torn lobbies, ghost players, and split-brain state whenever a socket drops.
 
@@ -73,8 +73,22 @@ Transport protocols are where real-time systems usually cut corners. `m-dash` en
 
 1. **Credentials never touch URLs.** Browser `WebSocket` and `EventSource` APIs cannot attach custom `Authorization` headers during the initial handshake, tempting teams to stuff bearer tokens into query strings where reverse proxies and access logs record them forever. `m-dash` refuses that shortcut: WebSockets authenticate via a mandatory first JSON frame (`{ op: "auth", app, token }`) within five seconds of connect, and SSE streams exchange a bearer-authenticated `POST /v1/live/ticket` call for a 30-second, single-use opaque ticket.
 2. **Server-enforced kick eviction via pre-images.** When a room host kicks a disruptive player, polite UI notifications aren't enough—a modified client will simply ignore them. `m-dash` enables `changeStreamPreAndPostImages` on the `rooms` collection. When membership shrinks, the change-stream watcher diffs `fullDocumentBeforeChange` against `fullDocument`, immediately strips `room:{code}` from every active connection owned by the evicted `uid`, and emits `room.removed`. Subsequent room broadcasts from that socket fail with `403 Forbidden`.
-3. **Bounded `Last-Event-ID` replay.** Every SSE payload carries the change stream's serialized resume token as its `id:`. Each active channel retains a bounded ring buffer (`256` events). Reconnecting clients present `Last-Event-ID` on a fresh ticket to replay missed frames in order—or receive an explicit `resync` control event if their cursor aged out of the buffer.
+3. **Bounded `Last-Event-ID` replay.** Every SSE payload carries the change stream's serialized resume token as its `id:`. Each active channel retains a bounded ring buffer (`128` events). Reconnecting clients present `Last-Event-ID` on a fresh ticket to replay missed frames in order—or receive an explicit `resync` control event if their cursor aged out of the buffer.
 4. **Keep 60 Hz physics off the database.** Databases coordinate turns, lobbies, chat, and scores; they are not frame-by-frame physics relays. For 30–60 Hz positions, inputs, or voice, `m-dash` provides authenticated `rtc.signal` routing (`offer`, `answer`, `ice`) scoped strictly to fellow room members so peers can open a direct WebRTC DataChannel while `m-dash` steps out of the hot loop.
+
+## Authoritative Rooms Without Deploying a Game Server
+
+Optimistic Compare-And-Swap (`writePolicy: "any"` or `"host"`) is ideal when peers cooperate, and useless the moment a competitive game meets devtools. If a browser client can call `PUT /v1/rooms/{code}/state` with `{ "winner": "me" }`, rules exist only by polite agreement.
+
+Traditionally, moving rules off the client meant standing up a fleet of custom stateful game servers per title—destroying the multi-tenant simplicity we just earned. **`m-dash` closes that gap by embedding `wasmtime` directly inside the room mutation loop.**
+
+A creator attaches a WebAssembly referee module—either human-readable `.wat` edited live in **m-dash Studio** or a compiled `.wasm` binary from Rust, Zig, C, or AssemblyScript—to any room mode (`PUT /v1/rooms/modes/{mode}/hook`). From that instant, three invariants lock into place:
+
+- **Bypass is structurally impossible.** When `enforcePolicy: true` (the default), every room created or quick-matched in that mode is stamped with `writePolicy: "wasm"` and seeded from the hook's authoritative `initialState`—ignoring any client-supplied initial blob. Direct `PUT /v1/rooms/{code}/state` calls fail immediately with `403 Forbidden`. Clients can only submit intentions (`POST /v1/rooms/{code}/action` or WebSocket `room.action`), never outcomes.
+- **Capability-free sandboxing.** Each action instantiates the module against a bare `wasmtime::Linker` with **zero WASI**—no sockets, no filesystem, no environment variables, no system clock. The guest sees only deterministic `"mdash"` buffer and state helpers (`caller_seat`, `member_count`, `read_input`, `set_output`, `board_get`, `board_set`, `reject`), bounded by a `2 MB` `StoreLimits` linear-memory ceiling, a `256 KB` call stack, and a strict instruction fuel budget (`MDASH_WASM_FUEL`, `1,000,000` instructions by default). An accidental infinite loop traps in under two milliseconds with `422 wasm_fuel_exhausted` (`mdash_wasm_traps_total`) while the Tokio worker keeps serving everyone else.
+- **Multi-node hot reload on the same stream.** Compiled `wasmtime::Module` artifacts are cached in memory by SHA-256 so steady-state turns execute in tens of microseconds. The single per-process Change Stream watches `room_hooks` alongside gameplay collections; deploying or updating a referee in Studio invalidates stale mode metadata across every `m-dash` replica automatically.
+
+A 45-line WAT referee—or a compiled `no_std` Rust module—validates turn order, checks board bounds, computes win conditions, and commits the resulting state through the exact same `stateVersion` CAS loop and Change Stream fan-out as every other room write.
 
 ## The Operational Taxes We Chose to Pay
 
@@ -88,27 +102,31 @@ Every architecture has a bill. Naming the trade-offs upfront is what separates a
 
 **Ephemeral cross-node writes.** Unpersisted room relays (`room.broadcast` for cursors or emotes) cross `m-dash` instances via a 5-second TTL `ephemeral` collection so rooms never require sticky load-balancer routing. That buys stateless horizontal scaling at the cost of one small write per broadcast, bounded by per-user token-bucket rate limits (`20` broadcasts/sec).
 
+**Cold JIT compilation and request-driven execution.** Compiling an uploaded WebAssembly module through Cranelift takes milliseconds of CPU work, so `m-dash` isolates compilation onto `tokio::task::spawn_blocking` and memoizes compiled modules by SHA-256 digest. Hooks execute deterministically in response to player actions rather than running background 60 Hz simulation loops—keeping idle rooms completely free in CPU and memory.
+
 ## Where This Goes Next
 
-Today, `m-dash` pairs its Rust runtime with **m-dash Studio** (`/studio`) and a zero-build `<script>` embed (`/mdash-embed.js`) that exposes framework-neutral `window.mStash` and `window.mDash` globals across plain HTML, TypeScript, React, and Vue. A creator signs in, mints a game `pk_`, downloads a tailored `integration.md` for their AI coding assistant, and ships a working multiplayer loop in minutes.
+Today, `m-dash` ships the full real-time runtime, **sandboxed `wasmtime` room referees** with a deterministic fuel-metered simulator inside **m-dash Studio** (`/studio`), and a zero-build `<script>` embed (`/mdash-embed.js`) that exposes framework-neutral `window.mStash` and `window.mDash` globals across plain HTML, TypeScript, React, and Vue. A creator signs in, mints a game `pk_`, deploys an authoritative WASM referee, downloads a tailored `integration.md` for their AI coding assistant, and ships a cheat-resistant multiplayer game in minutes.
 
-The foundation is deliberately shaped for the next horizon: **vibecoding authoritative multiplayer games end to end**. Adding sandboxed WebAssembly room hooks (`wasmtime`) with zero network or database capabilities will let creators—or AI agents—upload deterministic turn validators and hidden-information rules (fog-of-war, deck shuffles, legal chess moves) that run server-side inside `m-dash` without deploying custom infrastructure. Declarative state schemas, skill-bucketed matchmaking policies, and automated durable-to-live season archival into `m-stash` compound cleanly on the exact same spine.
+With authoritative turn validation live, the next horizon compounds straight on top: **per-seat state projections** so card and strategy games can redact hidden hands or fog-of-war before fan-out, **scheduled room timers** so turn clocks can advance without waiting on a client packet, **skill-bucketed matchmaking policies**, and **prompt-to-referee synthesis** inside Studio where describing a game's rules compiles and simulates the `.wat` referee automatically.
 
-Production backends rarely fail for lack of a clever client wrapper. They fail at the seams between duplicated stores. Keeping live coordination atomic, bounded, and honest about its operational costs leaves creators free to focus on the only thing players actually care about: whether the game is fun.
+Production backends rarely fail for lack of a clever client wrapper. They fail at the seams between duplicated stores. Keeping live coordination atomic, sandboxed, and honest about its operational costs leaves creators free to focus on the only thing players actually care about: whether the game is fun.
 
 ---
 
-### Appendix: Change-Stream Backpressure and Eviction Mechanics
+### Appendix: Change-Stream Backpressure, Pre-Image Eviction, and WASM Isolation
 
-Under concurrent room churn, `m-dash` separates **ingestion liveness** from **client delivery speed**:
+Under concurrent room churn, `m-dash` separates **ingestion liveness**, **client delivery speed**, and **untrusted rule execution**:
 
-- **Single reader, non-blocking dispatch:** `stream.rs` awaits `Database::watch()` with `FullDocumentType::UpdateLookup` and `FullDocumentBeforeChangeType::WhenAvailable`. Dispatch iterates `DashMap` shards and calls `try_send` on each connection's bounded 256-slot channel; slow sockets increment `mdash_frames_dropped_slow_consumer_total` without applying backpressure to the MongoDB cursor.
+- **Single reader, non-blocking dispatch:** `stream.rs` awaits `Database::watch()` with `FullDocumentType::UpdateLookup` and `FullDocumentBeforeChangeType::WhenAvailable`. Dispatch iterates `DashMap` shards and calls `try_send` on each connection's bounded 256-slot channel so slow sockets shed frames at the edge without stalling the MongoDB cursor.
 - **Immediate subscription revocation:** Before emitting `room.updated` or `room.closed`, `dispatch_change_event` diffs member `userId` sets between pre- and post-images. Any removed `uid` has all active connection IDs in `user_conns[(appId, uid)]` unsubscribed from `room:{code}` in memory before the next frame can route.
+- **Fuel- and memory-bounded `Store` per action:** `wasm.rs` constructs a fresh `wasmtime::Store` per invocation with `StoreLimitsBuilder::new().memory_size(2 * 1024 * 1024).instances(1)` and `store.set_fuel(MDASH_WASM_FUEL)`, exporting metrics across `mdash_wasm_executions_total`, `mdash_wasm_rejections_total`, and `mdash_wasm_traps_total`.
 
 ### Further Reading
 
 - **[MongoDB Manual: Change Streams](https://www.mongodb.com/docs/manual/changeStreams/)** — Details oplog-backed event ordering, resume tokens, and recovery semantics when resume history ages out.
 - **[MongoDB Manual: Change Streams with Document Pre- and Post-Images](https://www.mongodb.com/docs/manual/changeStreams/#change-streams-with-document-pre--and-post-images)** — Covers `changeStreamPreAndPostImages` collection configuration, storage trade-offs, and retention behavior.
+- **[Wasmtime Guide: Security and Deterministic Fuel Metering](https://docs.wasmtime.dev/security.html)** — Documents Cranelift sandboxing guarantees, linear-memory `StoreLimits`, and instruction fuel enforcement for untrusted guest modules.
 - **[WHATWG HTML Standard: Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html)** — Specifies the `EventSource` wire format and `Last-Event-ID` reconnection contract.
 - **[RFC 8829: JavaScript Session Establishment Protocol (JSEP)](https://datatracker.ietf.org/doc/html/rfc8829)** — Explains the offer/answer/ICE signaling lifecycle `m-dash` relays to bootstrap peer-to-peer WebRTC DataChannels.
 - **[Tokio Documentation: Bounded Channels and Backpressure](https://tokio.rs/tokio/tutorial/channels)** — Walks through bounded `mpsc` queue design for isolating slow network consumers from shared producers.

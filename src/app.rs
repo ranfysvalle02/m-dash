@@ -32,10 +32,12 @@ use crate::{
     hub::Hub,
     limits::RateLimiter,
     metrics::Metrics,
-    presence, rooms, sse, studio, ws,
+    presence, rooms, sse, studio,
+    wasm::{self, WasmRuntime},
+    ws,
 };
 
-pub const MAX_HTTP_BODY_BYTES: usize = 128 * 1024;
+pub const MAX_HTTP_BODY_BYTES: usize = 512 * 1024;
 
 async fn get_healthz() -> &'static str {
     "ok"
@@ -154,6 +156,7 @@ pub async fn init_state(
             .max_capacity(20_000)
             .build(),
         hub: Arc::new(Hub::new()),
+        wasm: Arc::new(WasmRuntime::new()?),
         limiter: Arc::new(RateLimiter::new()),
         metrics: Arc::new(Metrics::new()),
         stream_healthy: Arc::new(AtomicBool::new(false)),
@@ -202,6 +205,22 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/studio/apps/{id}/pulse",
             get(studio::get_studio_app_pulse),
         )
+        .route(
+            "/v1/studio/wasm-templates",
+            get(studio::get_studio_wasm_templates),
+        )
+        .route(
+            "/v1/studio/apps/{id}/hooks",
+            get(studio::get_studio_app_hooks),
+        )
+        .route(
+            "/v1/studio/apps/{id}/hooks/{mode}",
+            put(studio::put_studio_app_hook).delete(studio::delete_studio_app_hook),
+        )
+        .route(
+            "/v1/studio/apps/{id}/hooks/{mode}/simulate",
+            post(studio::post_studio_simulate_hook),
+        )
         // Leaderboards
         .route(
             "/v1/boards/{board}/config",
@@ -215,17 +234,24 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/public/boards/{board}/top",
             get(boards::get_public_board_top),
         )
-        // Rooms & Matchmaking
+        // Rooms, Matchmaking & Sandboxed WASM Referees
         .route(
             "/v1/rooms",
             post(rooms::post_create_room).get(rooms::get_rooms),
         )
         .route("/v1/rooms/quick-match", post(rooms::post_quick_match))
+        .route(
+            "/v1/rooms/modes/{mode}/hook",
+            put(wasm::put_mode_hook)
+                .get(wasm::get_mode_hook)
+                .delete(wasm::delete_mode_hook),
+        )
         .route("/v1/rooms/{code}", get(rooms::get_room))
         .route("/v1/rooms/{code}/join", post(rooms::post_join_room))
         .route("/v1/rooms/{code}/leave", post(rooms::post_leave_room))
         .route("/v1/rooms/{code}/kick", post(rooms::post_kick_room))
         .route("/v1/rooms/{code}/state", put(rooms::put_room_state))
+        .route("/v1/rooms/{code}/action", post(rooms::post_room_action))
         .route("/v1/rooms/{code}/status", post(rooms::post_room_status))
         // Chat
         .route(

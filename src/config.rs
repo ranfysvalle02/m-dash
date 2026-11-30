@@ -14,6 +14,7 @@ use crate::{
     limits::RateLimiter,
     metrics::Metrics,
     sse::SseTicket,
+    wasm::{DEFAULT_WASM_FUEL, WasmRuntime},
 };
 
 pub const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
@@ -41,6 +42,7 @@ pub struct Config {
     pub chat_global_ttl: Duration,
     pub metrics_token: String,
     pub require_board_config: bool,
+    pub wasm_fuel: u64,
     pub instance_id: String,
 }
 
@@ -72,6 +74,11 @@ impl Config {
         let require_board_config = std::env::var("MDASH_REQUIRE_BOARD_CONFIG")
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
+        let wasm_fuel = std::env::var("MDASH_WASM_FUEL")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&f| (1_000..=50_000_000).contains(&f))
+            .unwrap_or(DEFAULT_WASM_FUEL);
         let instance_id = format!("dash-{:04x}", rand::random::<u16>());
 
         Self {
@@ -88,6 +95,7 @@ impl Config {
             chat_global_ttl,
             metrics_token,
             require_board_config,
+            wasm_fuel,
             instance_id,
         }
     }
@@ -134,6 +142,7 @@ pub struct AppState {
     pub profile_cache: Cache<(String, String), PlayerProfile>,
     pub sse_tickets: Cache<String, SseTicket>,
     pub hub: Arc<Hub>,
+    pub wasm: Arc<WasmRuntime>,
     pub limiter: Arc<RateLimiter>,
     pub metrics: Arc<Metrics>,
     pub stream_healthy: Arc<AtomicBool>,

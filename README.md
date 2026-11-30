@@ -153,7 +153,7 @@ const dash = createDash({ url: "https://m-dash.example", app: "pk_…", stash })
 ## Core Capabilities & MongoDB Guarantees
 
 - **Leaderboards (`board_configs`, `scores`):** Atomic `$max`, `$min`, `$inc`, or `$set` score upserts; `never`, `daily`, `weekly` (true ISO-8601 week), and `monthly` periods with automatic TTL expiration; `client` vs. privileged `server` (`role: "admin"`) write policies; index-backed `top`, `me`, `around`, and opt-in `publicTop` queries.
-- **Rooms & Matchmaking (`rooms`):** Unambiguous room codes, capacity-safe `$expr` atomic joins, FIFO `quick-match`, aggregation-pipeline host migration on leave, host kick with automatic channel eviction via `rooms` collection pre-images (`changeStreamPreAndPostImages`), and `stateVersion` CAS updates (`409 version_conflict` on stale writes).
+- **Rooms, Matchmaking, & Sandboxed WASM Referees (`rooms`, `room_hooks`):** Unambiguous room codes, capacity-safe `$expr` atomic joins, FIFO `quick-match`, aggregation-pipeline host migration on leave, host kick with automatic channel eviction via `rooms` collection pre-images (`changeStreamPreAndPostImages`), optimistic `stateVersion` CAS updates (`409 version_conflict`), and **server-authoritative WebAssembly room referees (`wasmtime`)** with zero WASI, `2 MB` memory ceilings, deterministic instruction fuel metering, and `writePolicy: "wasm"` forgery protection.
 - **Chat & Presence (`messages`, `presence`):** Global, `lobby:{mode}`, `room:{code}`, and canonical `dm:{minUid}:{maxUid}` channels with strict subscribe/read/write authorization, rate limits, cursor history, and 45-second presence leases.
 - **Single-Stream Real-Time Engine (`stream.rs`, `hub.rs`):** Exactly **one** MongoDB Change Stream per `m-dash` process watches `rooms`, `scores`, `messages`, `presence`, `signals`, and `ephemeral` (5s TTL cross-node broadcast relay), fanning out through bounded `mpsc::channel(256)` queues so slow clients never stall the watcher.
 - **WebSocket + Ticketed SSE + WebRTC Signaling:** First-frame WebSocket auth (`GET /v1/ws?app=pk_…`), single-use 30s SSE tickets (`POST /v1/live/ticket` + `GET /v1/live`) with bounded per-channel `Last-Event-ID` replay, and targeted peer-to-peer `rtc.signal` relay so 30–60 Hz game physics stay on WebRTC DataChannels.
@@ -168,11 +168,11 @@ const dash = createDash({ url: "https://m-dash.example", app: "pk_…", stash })
 - `GET /mdash.js`, `GET /mdash.d.ts` — ES Module client and full TypeScript declarations
 - `GET /.well-known/m-dash.json`, `GET /v1/studio/config` — Service & upstream discovery
 - `GET /v1/studio/integration.md?app=pk_…&name=…` — Tailored AI coding agent guide
-- `/v1/studio/auth/{signup,login}`, `/v1/studio/me`, `/v1/studio/apps`, `/v1/studio/apps/claim`, `/v1/studio/apps/{id}`, `/v1/studio/apps/{id}/{owner,rotate-secret,pulse}` — Stateless Studio control-plane bridge
+- `/v1/studio/auth/{signup,login}`, `/v1/studio/me`, `/v1/studio/apps`, `/v1/studio/apps/claim`, `/v1/studio/apps/{id}`, `/v1/studio/apps/{id}/{owner,rotate-secret,pulse}`, `/v1/studio/wasm-templates`, `/v1/studio/apps/{id}/hooks[/{mode}[/simulate]]` — Stateless Studio control-plane bridge + WASM referee editor & simulator
 
 ### Gameplay Runtime (`X-M-Stash-App: pk_…` + `Authorization: Bearer <jwt>`)
 - **Leaderboards:** `PUT|GET /v1/boards/{board}/config`, `POST /v1/boards/{board}/scores`, `GET /v1/boards/{board}/{top,me,around}`, `GET /v1/public/boards/{board}/top?app=pk_…`
-- **Rooms:** `POST|GET /v1/rooms`, `POST /v1/rooms/quick-match`, `GET /v1/rooms/{code}`, `POST /v1/rooms/{code}/{join,leave,kick,status}`, `PUT /v1/rooms/{code}/state`
+- **Rooms & WASM Referees:** `POST|GET /v1/rooms`, `POST /v1/rooms/quick-match`, `PUT|GET|DELETE /v1/rooms/modes/{mode}/hook`, `GET /v1/rooms/{code}`, `POST /v1/rooms/{code}/{join,leave,kick,action,status}`, `PUT /v1/rooms/{code}/state`
 - **Chat & Presence:** `GET|POST /v1/chat/{channel}/messages`, `PUT|GET /v1/presence`
 - **Real-Time:** `POST /v1/live/ticket`, `GET /v1/live?app=pk_…&ticket=sse_…`, `GET /v1/ws?app=pk_…`
 - **Operations:** `GET /healthz`, `GET /readyz`, `GET /metrics`
@@ -183,7 +183,8 @@ const dash = createDash({ url: "https://m-dash.example", app: "pk_…", stash })
 { "id": "2", "op": "sub", "channels": ["room:ABCD", "board:weekly"] }
 { "id": "3", "op": "unsub", "channels": ["board:weekly"] }
 { "id": "4", "op": "room.state", "code": "ABCD", "ifVersion": 12, "state": { "turn": "p2" } }
-{ "id": "5", "op": "room.broadcast", "code": "ABCD", "event": "cursor", "data": { "x": 10, "y": 20 } }
+{ "id": "5", "op": "room.action", "code": "ABCD", "action": { "cell": 4 } }
+{ "id": "6", "op": "room.broadcast", "code": "ABCD", "event": "cursor", "data": { "x": 10, "y": 20 } }
 { "id": "6", "op": "chat.send", "channel": "room:ABCD", "text": "glhf" }
 { "id": "7", "op": "rtc.signal", "code": "ABCD", "to": "674c...", "payload": { "kind": "offer", "sdp": "..." } }
 { "id": "8", "op": "presence.set", "status": "in_game", "roomCode": "ABCD" }
@@ -209,8 +210,9 @@ const dash = createDash({ url: "https://m-dash.example", app: "pk_…", stash })
 | `MDASH_CHAT_GLOBAL_TTL` | No | `168h` | Retention TTL for global & DM chat messages |
 | `MDASH_METRICS_TOKEN` | No | `""` | Optional bearer token protecting `GET /metrics` |
 | `MDASH_REQUIRE_BOARD_CONFIG` | No | `false` | Require explicit `PUT /v1/boards/{board}/config` before score writes |
+| `MDASH_WASM_FUEL` | No | `1000000` | Deterministic instruction fuel ceiling per WASM room action |
 
-**Hard runtime bounds:** HTTP body `<= 128 KB`, WS frame `<= 64 KB`, room `state` `<= 32 KB`, WebRTC signal `<= 16 KB`, chat `<= 500` chars, board `meta` `<= 512 B`, presence `meta` `<= 256 B`, max `64` players/room, max `5` concurrent WS connections per `(appId, uid)`, max `20` subscriptions per socket.
+**Hard runtime bounds:** HTTP body `<= 512 KB`, WASM module `<= 256 KB` (`<= 2 MB` linear memory, `<= 256 KB` stack), WS frame `<= 64 KB`, room `state` `<= 32 KB`, room `action` `<= 8 KB`, WebRTC signal `<= 16 KB`, chat `<= 500` chars, board `meta` `<= 512 B`, presence `meta` `<= 256 B`, max `64` players/room, max `5` concurrent WS connections per `(appId, uid)`, max `20` subscriptions per socket.
 
 ---
 

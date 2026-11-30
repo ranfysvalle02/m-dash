@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use crate::{
     config::{AppState, bson_now},
     error::ApiError,
+    wasm::{self, SimulateHookReq, UpsertHookReq},
 };
 
 const STUDIO_HTML: &str = include_str!("studio.html");
@@ -336,6 +337,7 @@ pub async fn get_studio_app_pulse(
     let presence: Collection<Document> = state.db.collection("presence");
     let scores: Collection<Document> = state.db.collection("scores");
     let messages: Collection<Document> = state.db.collection("messages");
+    let room_hooks: Collection<Document> = state.db.collection("room_hooks");
 
     let open_rooms = rooms
         .count_documents(doc! {
@@ -364,6 +366,11 @@ pub async fn get_studio_app_pulse(
         .await
         .unwrap_or(0);
 
+    let active_hooks = room_hooks
+        .count_documents(doc! { "appId": &id })
+        .await
+        .unwrap_or(0);
+
     let durable = upstream.get("data").cloned().unwrap_or(upstream);
 
     Ok((
@@ -376,10 +383,108 @@ pub async fn get_studio_app_pulse(
                     "onlinePlayers": online_players,
                     "rankedScores": ranked_scores,
                     "chatMessages": chat_messages,
+                    "activeHooks": active_hooks,
                 }
             }
         })),
     ))
+}
+
+pub async fn get_studio_wasm_templates() -> Json<Value> {
+    Json(json!({ "data": wasm::builtin_templates() }))
+}
+
+async fn verify_builder_owns_app(
+    state: &AppState,
+    headers: &HeaderMap,
+    app_id: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if let Err(e) = validate_resource_id(app_id) {
+        return Err((
+            e.status,
+            Json(json!({ "code": e.code, "error": e.message })),
+        ));
+    }
+    let bearer = match extract_bearer(headers) {
+        Ok(b) => b,
+        Err(e) => {
+            return Err((
+                e.status,
+                Json(json!({ "code": e.code, "error": e.message })),
+            ));
+        }
+    };
+    let (status, payload) = match relay_mstash(
+        state,
+        Method::GET,
+        &format!("/v1/builder/apps/{app_id}/usage"),
+        Some(bearer),
+        None,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            return Err((
+                e.status,
+                Json(json!({ "code": e.code, "error": e.message })),
+            ));
+        }
+    };
+    if !status.is_success() {
+        return Err((status, payload));
+    }
+    Ok(())
+}
+
+pub async fn get_studio_app_hooks(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if let Err(resp) = verify_builder_owns_app(&state, &headers, &id).await {
+        return Ok(resp);
+    }
+    let hooks = wasm::list_app_hooks_internal(&state, &id).await?;
+    Ok((StatusCode::OK, Json(json!({ "data": hooks }))))
+}
+
+pub async fn put_studio_app_hook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, mode)): Path<(String, String)>,
+    Json(req): Json<UpsertHookReq>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if let Err(resp) = verify_builder_owns_app(&state, &headers, &id).await {
+        return Ok(resp);
+    }
+    let saved = wasm::upsert_mode_hook_internal(&state, &id, &mode, req).await?;
+    Ok((StatusCode::OK, Json(json!({ "data": saved }))))
+}
+
+pub async fn delete_studio_app_hook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, mode)): Path<(String, String)>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if let Err(resp) = verify_builder_owns_app(&state, &headers, &id).await {
+        return Ok(resp);
+    }
+    let deleted = wasm::delete_mode_hook_internal(&state, &id, &mode).await?;
+    Ok((StatusCode::OK, Json(json!({ "deleted": deleted }))))
+}
+
+pub async fn post_studio_simulate_hook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, mode)): Path<(String, String)>,
+    Json(req): Json<SimulateHookReq>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if let Err(resp) = verify_builder_owns_app(&state, &headers, &id).await {
+        return Ok(resp);
+    }
+    let sim = wasm::simulate_hook_internal(&state, &id, &mode, req).await?;
+    Ok((StatusCode::OK, Json(json!({ "data": sim }))))
 }
 
 fn extract_bearer(headers: &HeaderMap) -> Result<&str, ApiError> {
@@ -540,12 +645,17 @@ room.on("state", (updated) => renderGame(updated.state, updated.stateVersion));
 room.on("chat", (msg) => renderChat(msg));
 room.on("signal", ({{ from, payload }}) => handleWebRtcSignal(from, payload));
 
-// Compare-and-swap state update (throws 409 version_conflict if stale):
+// Compare-and-swap state update (when writePolicy is "any" or "host"):
 await room.setState({{ ...room.state, turn: room.state.turn + 1 }}, {{ ifVersion: room.stateVersion }});
+
+// Server-authoritative move via sandboxed WASM referee (when writePolicy is "wasm"):
+// Direct setState() is blocked with 403; the referee validates & mutates state in <1ms:
+const verdict = await room.act({{ cell: 4 }}); // -> {{ state, stateVersion, status, fuelUsed }}
 await room.chat("gg!");
 await room.leave();
 ```
 
+- **Authoritative WASM Room Referees:** Configure per-mode WebAssembly hooks (`.wat` or compiled `.wasm`) in **m-dash Studio → WASM Referees** (or `PUT /v1/rooms/modes/{{mode}}/hook` with an admin token). When `enforcePolicy: true`, every room in that mode runs `writePolicy: "wasm"`, preventing clients from forging initial state or bypassing server rules.
 - Also available: `mDash.rooms.create({{ mode, visibility, maxPlayers, writePolicy, state }})`, `mDash.rooms.join(code)`, `mDash.rooms.list(mode)`.
 - Global/lobby chat: `await mDash.chat.send("global", "anyone up for a match?")`, `await mDash.chat.history("global", 50)`.
 - Presence: `await mDash.presence.set("in_game", room.code, {{ map: "vice-bay" }})`.

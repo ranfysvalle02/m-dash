@@ -69,6 +69,7 @@ pub async fn setup() -> Option<TestCtx> {
         chat_global_ttl: Duration::from_secs(3600),
         metrics_token: String::new(),
         require_board_config: false,
+        wasm_fuel: 1_000_000,
         instance_id: "dash-test".into(),
     });
 
