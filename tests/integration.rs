@@ -1565,6 +1565,134 @@ async fn starter_games_are_listed_and_playable_with_a_game_key() {
     );
 }
 
+#[tokio::test]
+async fn hosted_games_live_on_their_own_origin_with_caps() {
+    // Requests to 127.0.0.1 are the main origin; `localhost` is the sites origin.
+    let Some(ctx) = setup_with(|cfg| {
+        cfg.sites_url = Some("http://localhost:9".into());
+        cfg.sites_host = Some("localhost".into());
+    })
+    .await
+    else {
+        return;
+    };
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let sites_base = ctx.base.replace("127.0.0.1", "localhost");
+
+    let signup: Value = client
+        .post(format!("{}/v1/studio/auth/signup", ctx.base))
+        .json(&json!({ "email": "host@miami.dev", "password": "miami-nights-password" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = signup["token"].as_str().unwrap().to_string();
+    let created: Value = client
+        .post(format!("{}/v1/studio/apps", ctx.base))
+        .bearer_auth(&token)
+        .json(&json!({ "slug": "hosted", "displayName": "Hosted", "allowedOrigins": [] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let app_id = created["data"]["id"].as_str().unwrap().to_string();
+
+    let deploy = |name: &str, html: &str| {
+        client
+            .put(format!("{}/v1/studio/apps/{app_id}/sites/{name}", ctx.base))
+            .bearer_auth(&token)
+            .json(&json!({ "html": html }))
+            .send()
+    };
+
+    let first: Value = deploy("hello", "<!doctype html><h1>v1</h1>")
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = first["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(first["data"]["url"], format!("http://localhost:9/s/{id}"));
+    assert_eq!(first["limits"]["ttlHours"], 120);
+
+    // Redeploying keeps the URL.
+    let again: Value = deploy("hello", "<!doctype html><h1>v2</h1>")
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(again["data"]["id"], id.as_str());
+
+    let site = client
+        .get(format!("{sites_base}/s/{id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(site.status(), 200);
+    assert_eq!(site.headers()["x-content-type-options"], "nosniff");
+    assert!(site.text().await.unwrap().contains("<h1>v2</h1>"));
+
+    // Hosted HTML never runs on the main origin, and the sites origin serves nothing else.
+    let on_main = client
+        .get(format!("{}/s/{id}", ctx.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(on_main.status(), 308);
+    assert_eq!(
+        on_main.headers()["location"],
+        format!("http://localhost:9/s/{id}")
+    );
+    let studio_on_sites = client
+        .get(format!("{sites_base}/studio"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(studio_on_sites.status(), 404);
+
+    // Five sites per game.
+    for name in ["b", "c", "d", "e"] {
+        assert_eq!(deploy(name, "<p>x</p>").await.unwrap().status(), 200);
+    }
+    let over = deploy("f", "<p>x</p>").await.unwrap();
+    assert_eq!(over.status(), 409);
+    assert_eq!(over.json::<Value>().await.unwrap()["code"], "site_limit");
+
+    assert_eq!(deploy("Bad Name", "<p>x</p>").await.unwrap().status(), 400);
+    let anonymous = client
+        .put(format!("{}/v1/studio/apps/{app_id}/sites/anon", ctx.base))
+        .json(&json!({ "html": "<p>x</p>" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), 401);
+
+    let deleted: Value = client
+        .delete(format!("{}/v1/studio/apps/{app_id}/sites/hello", ctx.base))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(deleted["deleted"], true);
+    let gone = client
+        .get(format!("{sites_base}/s/{id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), 404);
+}
+
 // --------------------------- WebSocket helpers -----------------------------
 
 async fn next_ws_json(

@@ -394,7 +394,7 @@ pub async fn get_studio_wasm_templates() -> Json<Value> {
     Json(json!({ "data": wasm::builtin_templates() }))
 }
 
-async fn verify_builder_owns_app(
+pub(crate) async fn verify_builder_owns_app(
     state: &AppState,
     headers: &HeaderMap,
     app_id: &str,

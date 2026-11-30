@@ -65,6 +65,13 @@
     .chat form { display: flex; gap: 8px; }
     .side { display: grid; gap: 16px; align-content: start; }
     .muted { color: var(--muted); font-size: 13px; }
+    .party { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); display: grid; gap: 10px; }
+    .party-head { display: flex; justify-content: space-between; align-items: baseline; }
+    .party-head h2 { margin: 0; }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .row input { flex: 1; }
+    .join { display: flex; gap: 8px; flex: 1; }
+    .join input { text-transform: uppercase; letter-spacing: 0.2em; }
     [hidden] { display: none !important; }
   </style>
 </head>
@@ -96,6 +103,20 @@
         <button class="pad" id="pad" data-phase="idle">Tap to start<small>or press space</small></button>
         <div class="best">Your best: <strong id="best">–</strong> · <button id="signout" style="padding:4px 10px">Sign out</button></div>
         <div class="feed" id="feed" aria-live="polite"></div>
+        <div class="party">
+          <div class="party-head"><h2>Party</h2><span class="muted" id="partyInfo"></span></div>
+          <div id="partyIdle">
+            <div class="row">
+              <button id="partyCreate">＋ Start a party</button>
+              <form class="join" id="partyJoin"><input id="partyCode" placeholder="Code" maxlength="8" autocomplete="off" required /><button>Join</button></form>
+            </div>
+            <p class="muted">Race friends on a private board: start a party and send them the link.</p>
+          </div>
+          <div id="partyLive" hidden>
+            <div class="row"><input id="shareLink" readonly aria-label="Invite link" /><button id="copy">Copy invite</button><button id="partyLeave">Leave</button></div>
+            <ol id="standings"></ol>
+          </div>
+        </div>
       </div>
       <div class="side">
         <div class="card"><h2>Fastest hands · live</h2><ol id="top"></ol></div>
@@ -144,6 +165,7 @@
       }
     }
     function signOut(message = "") {
+      leaveParty();
       mStash.logout();
       sessionStorage.removeItem(ID_KEY);
       view("auth");
@@ -168,6 +190,87 @@
       } catch (err) {
         fail(err);
       }
+      // Invite links carry ?room=CODE straight into that party.
+      const invited = new URLSearchParams(location.search).get("room");
+      if (invited) joinParty(() => mDash.rooms.join(invited.toUpperCase()));
+    }
+
+    // ---- Party: a private room whose state holds each friend's best ------
+    const PARTY_MODE = "reaction-party";
+    let party = null;
+
+    async function joinParty(open) {
+      try {
+        const room = await open();
+        leaveParty();
+        party = room;
+        party.off = party.on("state", applyParty);
+        setRoomParam(party.code);
+        await mDash.subscribe(`room:${party.code}`);
+        applyParty(await mDash.rooms.get(party.code));
+      } catch (err) {
+        if (err.status === 401) return fail(err);
+        setRoomParam(null);
+        say(err.status === 404 ? "That party doesn't exist anymore." : err.message, "warn");
+      }
+    }
+
+    function applyParty(doc) {
+      if (!party || doc.code !== party.code || doc.stateVersion < party.stateVersion) return;
+      Object.assign(party, doc);
+      renderParty();
+    }
+
+    function leaveParty() {
+      if (!party) return;
+      party.off();
+      party.leave().catch(() => {});
+      party = null;
+      setRoomParam(null);
+      renderParty();
+    }
+
+    // Optimistic concurrency: write against the version we saw; on a conflict the
+    // server returns the latest state, so merge into that and try again.
+    async function postPartyTime(ms) {
+      for (let attempt = 0; party && attempt < 5; attempt++) {
+        const bests = { ...(party.state?.bests || {}) };
+        if (bests[player.name] <= ms) return;
+        bests[player.name] = ms;
+        try {
+          const res = await party.setState({ ...party.state, bests }, { ifVersion: party.stateVersion });
+          return applyParty({ code: party.code, ...res });
+        } catch (err) {
+          if (err.code !== "version_conflict") throw err;
+          applyParty({ code: party.code, ...err.data });
+        }
+      }
+    }
+
+    function renderParty() {
+      $("#partyIdle").hidden = !!party;
+      $("#partyLive").hidden = !party;
+      if (!party) return ($("#partyInfo").textContent = "");
+      const members = party.members || [];
+      const bests = party.state?.bests || {};
+      $("#partyInfo").textContent = `code ${party.code} · ${members.length} in`;
+      $("#shareLink").value = location.href;
+      const rows = members
+        .map((m) => ({ name: m.username, ms: bests[m.username] }))
+        .sort((a, b) => (a.ms ?? Infinity) - (b.ms ?? Infinity));
+      $("#standings").replaceChildren(...rows.map((row, i) => {
+        const li = document.createElement("li");
+        li.className = row.name === player.name ? "me" : "";
+        li.innerHTML = `<span>#${i + 1} ${escapeHtml(row.name)}</span><strong>${row.ms ? `${row.ms} ms` : "no time yet"}</strong>`;
+        return li;
+      }));
+    }
+
+    // Mirrors the party into the address bar, so the current URL is the invite link.
+    function setRoomParam(code) {
+      const url = new URL(location.href);
+      code ? url.searchParams.set("room", code) : url.searchParams.delete("room");
+      history.replaceState(null, "", url);
     }
 
     async function refreshTop() {
@@ -230,7 +333,10 @@
       } else if (phase === "go") {
         const ms = Math.round(performance.now() - goAt);
         setPad("result", `${ms} ms`, "tap to go again");
-        if (ms < 1000) submit(ms);
+        if (ms < 1000) {
+          submit(ms);
+          if (party) postPartyTime(ms).catch(fail);
+        }
       }
     }
 
@@ -270,6 +376,22 @@
         .catch(fail);
     };
     $("#signout").onclick = () => signOut();
+    $("#partyCreate").onclick = () =>
+      joinParty(() => mDash.rooms.create({ mode: PARTY_MODE, visibility: "private", maxPlayers: 16, state: { bests: {} } }));
+    $("#partyJoin").onsubmit = (event) => {
+      event.preventDefault();
+      const code = $("#partyCode").value.trim().toUpperCase();
+      joinParty(() => mDash.rooms.join(code));
+    };
+    $("#partyLeave").onclick = leaveParty;
+    $("#copy").onclick = async () => {
+      try {
+        await navigator.clipboard.writeText($("#shareLink").value);
+        say("Invite link copied.", "good");
+      } catch {
+        $("#shareLink").select();
+      }
+    };
 
     if (!window.mDash) view("setup");
     else {

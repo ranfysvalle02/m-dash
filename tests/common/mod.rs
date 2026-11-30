@@ -79,6 +79,8 @@ pub async fn setup_with(tweak: impl FnOnce(&mut Config)) -> Option<TestCtx> {
         stream_filter_interest: true,
         stream_rebuild_interval: Duration::from_millis(150),
         stream_filter_max_keys: 5_000,
+        sites_url: None,
+        sites_host: None,
         instance_id: "dash-test".into(),
     };
     tweak(&mut cfg);

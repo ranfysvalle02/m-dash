@@ -13,6 +13,7 @@ pub mod presence;
 pub mod projection;
 pub mod rooms;
 pub mod routing;
+pub mod sites;
 pub mod sse;
 pub mod starters;
 pub mod stream;

@@ -175,6 +175,29 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
         )
         .await?;
 
+    // sites: hosted game HTML, one per (app, name), deleted 5 days after the last deploy
+    let sites = db.collection::<Document>("sites");
+    sites
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "appId": 1, "name": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    sites
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "expiresAt": 1 })
+                .options(
+                    IndexOptions::builder()
+                        .expire_after(Duration::from_secs(0))
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+
     // signals & ephemeral TTL buses
     for coll_name in ["signals", "ephemeral"] {
         db.collection::<Document>(coll_name)

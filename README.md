@@ -43,17 +43,33 @@ Three complete games, each **one HTML file** with no build step and no backend c
 
 | Starter | What it shows | Room mode | Referee |
 | --- | --- | --- | --- |
-| [**Neon Tic-Tac-Toe**](./starters/tic-tac-toe.html) | Quick-match, live rooms, a server-side WASM referee that rejects out-of-turn moves even from devtools | `ttt` | `tic-tac-toe` |
+| [**Neon Tic-Tac-Toe**](./starters/tic-tac-toe.html) | Private rooms with invite links, quick-match, and a server-side WASM referee that rejects out-of-turn moves even from devtools | `ttt` | `tic-tac-toe` |
 | [**Sealed Rock-Paper-Scissors**](./starters/sealed-rps.html) | Hidden state: each throw is sealed on the server and only revealed when both players lock in | `rps` | `sealed-rps` |
-| [**Reaction Rush**](./starters/reaction-rush.html) | A global leaderboard that updates live for every player, plus global chat | — | none |
+| [**Reaction Rush**](./starters/reaction-rush.html) | Party rooms with live standings (optimistic CAS with retry), a global leaderboard that updates for everyone, and chat | `reaction-party` | none |
 
-Three ways to run them:
+Every starter opens on a **lobby**: ⚡ quick match, ＋ create a private room, or join by code. A private room puts `?room=CODE` in the address bar, so the page's own URL is the invite link: send it to a friend and they land straight in your room.
+
+Four ways to run them:
 
 - **Play hosted.** In Studio → **Starter Games**, press **▶ Play**. Studio allows its own origin for player logins, deploys the starter's referee to its room mode if needed, and opens `/play/{id}?app=pk_…`, served by this m-dash.
 - **Remix in CodePen.** **Open in CodePen** prefills a new pen (HTML, CSS, and JS panels) with your game key and m-dash URL already filled in, and allows CodePen's preview origin (`https://cdpn.io`) for player logins.
+- **Host it for 5 days.** **🚀 Host** deploys the starter to this m-dash's hosting (see below) and opens a public link you can share right away.
 - **Ship the file.** **Download .html** gives you the starter wired to your game. Host it anywhere and add that origin under **Origins & Access**. To use a file straight from this repo, replace `__MDASH_URL__` and `__APP_KEY__` in its `<script>` tag.
 
-Every starter follows the same pattern: `mStash.signup` for a one-click guest player, `mDash.rooms.quickMatch` + `room.on("state")` for live rooms, `room.act(...)` for refereed moves, and `mDash.rooms.get(code)` after subscribing so a join can never slip between the snapshot and the stream. Matches that the referee decides close their room, so quick-match never seats a newcomer in a finished game.
+Every starter follows the same pattern: `mStash.signup` for a one-click guest player, `mDash.rooms.create({ visibility: "private" })` / `rooms.join(code)` / `rooms.quickMatch` + `room.on("state")` for live rooms, `room.act(...)` for refereed moves, and `mDash.rooms.get(code)` after subscribing so a join can never slip between the snapshot and the stream. Matches that the referee decides close their room, so quick-match never seats a newcomer in a finished game.
+
+### Hosting: share a game without a server
+
+**Studio → Hosting** deploys any single HTML file (a starter, a download you edited, or something your AI agent wrote) and gives it a public URL, `{MDASH_SITES_URL}/s/{id}`.
+
+| Rule | Value |
+| --- | --- |
+| Lifetime | 5 days after the last deploy (TTL index on `sites`); redeploying the same name keeps the URL and restarts the clock |
+| Sites per game | 5 |
+| Size | 192 KB of HTML per site |
+| Origin | `MDASH_SITES_URL`, never the Studio origin |
+
+Hosted pages run untrusted creator code, so they live on **their own origin**: a second domain or subdomain pointing at the same m-dash. On that origin m-dash serves `/s/{id}` and nothing else (Studio and every API return 404), and the main origin never serves hosted HTML (it redirects `/s/…` to the sites origin). A hosted page can therefore never read Studio's session or act as a builder. Deploying adds the sites origin to the game's allowed browser origins, so player logins work immediately. Hosting is off until `MDASH_SITES_URL` is set; the Docker Compose stack uses `http://127.0.0.1:8090` as the sites origin while you open Studio on `http://localhost:8090`.
 
 ---
 
@@ -252,6 +268,7 @@ Two `m-dash` nodes sharing one database are covered by an integration test (`nod
 - `GET /.well-known/m-dash.json`, `GET /v1/studio/config` — Service & upstream discovery
 - `GET /v1/studio/integration.md?app=pk_…&name=…` — Tailored AI coding agent guide
 - `GET /v1/studio/starters`, `GET /play/{id}?app=pk_…` — Starter game catalog and hosted, playable starters
+- `GET /v1/studio/apps/{id}/sites`, `PUT|DELETE /v1/studio/apps/{id}/sites/{name}`, `GET /s/{id}` (sites origin only) — 5-day game hosting
 - `/v1/studio/auth/{signup,login}`, `/v1/studio/me`, `/v1/studio/apps`, `/v1/studio/apps/claim`, `/v1/studio/apps/{id}`, `/v1/studio/apps/{id}/{owner,rotate-secret,pulse}`, `/v1/studio/wasm-templates`, `/v1/studio/apps/{id}/hooks[/{mode}[/simulate]]` — Stateless Studio control-plane bridge + WASM referee editor & simulator
 
 ### Gameplay Runtime (`X-M-Stash-App: pk_…` + `Authorization: Bearer <jwt>`)
@@ -296,6 +313,7 @@ Two `m-dash` nodes sharing one database are covered by an integration test (`nod
 | `MDASH_REQUIRE_BOARD_CONFIG` | No | `false` | Require explicit `PUT /v1/boards/{board}/config` before score writes |
 | `MDASH_WASM_FUEL` | No | `1000000` | Deterministic instruction fuel ceiling per WASM room action |
 | `MDASH_WASM_CONCURRENCY` | No | CPU count | Max simultaneous referee executions per process (one blocking thread each) |
+| `MDASH_SITES_URL` | No | unset (hosting off) | Second origin that serves hosted games (`/s/{id}`); must not be the Studio origin |
 | `MDASH_STREAM_FILTER` | No | `interest` | `interest` filters each node's change streams to what its players watch; `all` watches everything |
 | `MDASH_STREAM_REBUILD_MS` | No | `150` | Minimum time between change-stream filter rebuilds |
 | `MDASH_STREAM_FILTER_MAX_KEYS` | No | `5000` | Exact rooms/boards/channels per filter before it widens to whole apps |

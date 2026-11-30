@@ -31,7 +31,7 @@ use crate::{
     metrics::Metrics,
     presence,
     rooms::{self, RoomLanes},
-    sse, starters, studio,
+    sites, sse, starters, studio,
     wasm::{self, WasmRuntime},
     ws,
 };
@@ -184,6 +184,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/mdash.d.ts", get(crate::client::get_mdash_dts))
         // Stateless Studio Control-Plane Bridge (relays to m-stash /v1/builder/*)
         .route("/play/{id}", get(starters::get_play_starter))
+        .route("/s/{id}", get(sites::get_site))
+        .route("/v1/studio/apps/{id}/sites", get(sites::get_studio_sites))
+        .route(
+            "/v1/studio/apps/{id}/sites/{name}",
+            put(sites::put_studio_site).delete(sites::delete_studio_site),
+        )
         .route("/v1/studio/starters", get(starters::get_starters))
         .route("/v1/studio/config", get(studio::get_studio_config))
         .route("/v1/studio/integration.md", get(studio::get_integration_md))
@@ -283,5 +289,9 @@ pub fn build_router(state: AppState) -> Router {
             }),
         )
         .layer(build_cors(&allowed_origins))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            sites::sites_origin_guard,
+        ))
         .with_state(state)
 }

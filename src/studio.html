@@ -744,6 +744,7 @@
         hooks: [],
         wasmTemplates: [],
         starters: [],
+        sites: { list: [], limits: null },
         wasmDraft: {
           mode: "duel",
           name: "Race to 21 — Turn-Alternating Duel",
@@ -950,17 +951,28 @@
           state.pulse = null;
           state.ownerEmails = [];
           state.hooks = [];
+          state.sites = { list: [], limits: null };
         }
         try {
-          const [pulseRes, ownerRes, hooksRes] = await Promise.all([
+          const [pulseRes, ownerRes, hooksRes, sitesRes] = await Promise.all([
             studioApi("GET", `/v1/studio/apps/${encodeURIComponent(appId)}/pulse`),
             studioApi("GET", `/v1/studio/apps/${encodeURIComponent(appId)}/owner`).catch(() => ({ data: { emails: [] } })),
             studioApi("GET", `/v1/studio/apps/${encodeURIComponent(appId)}/hooks`).catch(() => ({ data: [] })),
+            studioApi("GET", `/v1/studio/apps/${encodeURIComponent(appId)}/sites`).catch(() => ({ data: [], limits: null })),
           ]);
           if (state.selectedAppId === appId) {
             state.pulse = pulseRes.data || null;
             state.ownerEmails = (ownerRes.data && ownerRes.data.emails) || [];
             state.hooks = Array.isArray(hooksRes.data) ? hooksRes.data : [];
+            const hostingWasKnown = Boolean(state.sites.limits);
+            state.sites = { list: Array.isArray(sitesRes.data) ? sitesRes.data : [], limits: sitesRes.limits || null };
+            const hostingRoot = document.getElementById("hostingRoot");
+            if (hostingRoot) {
+              hostingRoot.innerHTML = renderHostingBody(selectedApp());
+              bindWorkspaceEvents();
+            } else if (!hostingWasKnown && state.activeTab === "starters") {
+              render(); // starter cards gain their Host button once hosting limits are known
+            }
             const pulseRoot = document.getElementById("pulseStripRoot");
             if (pulseRoot) {
               pulseRoot.innerHTML = renderPulseStrip();
@@ -1329,6 +1341,7 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
                 <button class="btn btn-sm btn-primary" data-starter-play="${esc(s.id)}">▶ Play</button>
                 <button class="btn btn-sm btn-cyan" data-starter-codepen="${esc(s.id)}">Open in CodePen</button>
                 <button class="btn btn-sm" data-starter-download="${esc(s.id)}">Download .html</button>
+                ${hostingEnabled() ? `<button class="btn btn-sm" data-starter-host="${esc(s.id)}">🚀 Host ${esc(hostingDays())} days</button>` : ""}
               </div>
             </div>
           `;
@@ -1350,17 +1363,21 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
           .replaceAll("__APP_KEY__", app.publishableKey);
       }
 
+      // Player logins only work from browser origins the game allows.
+      async function allowOrigin(app, origin) {
+        const origins = app.allowedOrigins || [];
+        if (origins.includes(origin)) return;
+        await studioApi("PATCH", `/v1/studio/apps/${encodeURIComponent(app.id)}`, {
+          allowedOrigins: [...origins, origin],
+        });
+        await refreshApps(app.id);
+        toast(`Allowed ${origin} for player logins`);
+      }
+
       // Makes a starter playable from `origin`: allows that browser origin for player
       // logins and deploys the starter's referee if its room mode has none yet.
       async function prepareStarter(app, starter, origin) {
-        const origins = app.allowedOrigins || [];
-        if (!origins.includes(origin)) {
-          await studioApi("PATCH", `/v1/studio/apps/${encodeURIComponent(app.id)}`, {
-            allowedOrigins: [...origins, origin],
-          });
-          await refreshApps(app.id);
-          toast(`Allowed ${origin} for player logins`);
-        }
+        await allowOrigin(app, origin);
         if (!starter.referee) return;
         const existing = state.hooks.find((h) => h.mode === starter.mode);
         const tpl = state.wasmTemplates.find((t) => t.id === starter.referee);
@@ -1376,6 +1393,76 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
         );
         await loadInspectorExtras(app.id);
         toast(`Deployed "${tpl.name}" to '${starter.mode}' rooms`);
+      }
+
+      const hostingEnabled = () => Boolean(state.sites.limits && state.sites.limits.enabled);
+      const hostingDays = () => Math.round(((state.sites.limits && state.sites.limits.ttlHours) || 120) / 24);
+      const sitesOrigin = () => new URL(state.sites.limits.sitesUrl).origin;
+
+      function expiresIn(ms) {
+        const left = Math.max(0, ms - Date.now());
+        const days = Math.floor(left / 86400000);
+        const hours = Math.floor((left % 86400000) / 3600000);
+        return days ? `${days}d ${hours}h` : `${hours}h ${Math.floor((left % 3600000) / 60000)}m`;
+      }
+
+      // Deploys HTML to this game's hosting, wiring the sites origin for player logins.
+      async function deploySite(app, name, html) {
+        await allowOrigin(app, sitesOrigin());
+        const res = await studioApi(
+          "PUT",
+          `/v1/studio/apps/${encodeURIComponent(app.id)}/sites/${encodeURIComponent(name)}`,
+          { html }
+        );
+        await loadInspectorExtras(app.id);
+        return res.data;
+      }
+
+      function renderHostingBody(app) {
+        const limits = state.sites.limits;
+        if (!limits) {
+          return `<div class="card"><p class="hint" style="margin:0">Loading hosting…</p></div>`;
+        }
+        if (!limits.enabled) {
+          return `
+            <div class="card">
+              <div class="section-title"><h3>Hosting is off on this m-dash</h3></div>
+              <p class="hint" style="margin:0">Set <code style="font-family:var(--font-mono)">MDASH_SITES_URL</code> to a second origin (another domain or subdomain) that points at this same m-dash. Hosted games run there, so creator code can never touch Studio sessions.</p>
+            </div>`;
+        }
+        const days = hostingDays();
+        const rows = state.sites.list.map((site) => `
+          <div class="starter-card">
+            <h3>${esc(site.name)}</h3>
+            <a class="hint" href="${esc(site.url)}" target="_blank" rel="noopener" style="font-family:var(--font-mono);word-break:break-all">${esc(site.url)}</a>
+            <p class="hint">${(site.bytes / 1024).toFixed(1)} KB · expires in ${esc(expiresIn(site.expiresAt))}</p>
+            <div class="starter-actions">
+              <a class="btn btn-sm btn-primary" href="${esc(site.url)}" target="_blank" rel="noopener">Open</a>
+              <button class="btn btn-sm" data-site-copy="${esc(site.url)}">Copy link</button>
+              <button class="btn btn-sm btn-danger" data-site-delete="${esc(site.name)}">Delete</button>
+            </div>
+          </div>
+        `).join("");
+        return `
+          <div class="card" style="display:flex;flex-direction:column;gap:16px">
+            <div>
+              <div class="section-title"><h3>Host a game for ${days} days</h3><span class="hint">${state.sites.list.length} / ${esc(limits.maxSites)} sites</span></div>
+              <p class="hint" style="margin:0">Deploy one HTML file and share the link. Each site lives ${days} days after its last deploy (redeploying the same name keeps the URL and restarts the clock), up to ${esc(limits.maxSites)} per game and ${Math.round(limits.maxBytes / 1024)} KB each. Games run on <code style="font-family:var(--font-mono)">${esc(sitesOrigin())}</code>, which Studio allows for player logins.</p>
+            </div>
+            <form id="siteDeployForm" style="display:grid;grid-template-columns:1fr 1.4fr auto;gap:10px;align-items:end">
+              <div class="field" style="margin:0">
+                <label>Site name</label>
+                <input class="input" id="siteNameInput" required maxlength="40" pattern="[a-z0-9-]+" placeholder="my-game" />
+              </div>
+              <div class="field" style="margin:0">
+                <label>HTML file</label>
+                <input class="input" id="siteFileInput" type="file" accept=".html,.htm,text/html" required />
+              </div>
+              <button class="btn btn-primary" id="btnDeploySite">Deploy</button>
+            </form>
+            ${rows ? `<div class="starter-grid">${rows}</div>` : `<p class="hint" style="margin:0">Nothing hosted yet. Deploy a file, or use <strong>🚀 Host</strong> on any starter game.</p>`}
+          </div>
+        `;
       }
 
       // CodePen's prefill API takes separate HTML, CSS, and JS panels.
@@ -1774,6 +1861,7 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
               <div class="tabs">
                 <button type="button" class="tab-btn ${state.activeTab === "embed" ? "active" : ""}" data-tab="embed">1-Tag Embed & AI Kit</button>
                 <button type="button" class="tab-btn ${state.activeTab === "starters" ? "active" : ""}" data-tab="starters">Starter Games</button>
+                <button type="button" class="tab-btn ${state.activeTab === "hosting" ? "active" : ""}" data-tab="hosting">Hosting</button>
                 <button type="button" class="tab-btn ${state.activeTab === "wasm" ? "active" : ""}" data-tab="wasm">WASM Referees</button>
                 <button type="button" class="tab-btn ${state.activeTab === "bench" ? "active" : ""}" data-tab="bench">Live Testbench</button>
                 <button type="button" class="tab-btn ${state.activeTab === "access" ? "active" : ""}" data-tab="access">Origins & Access</button>
@@ -1781,6 +1869,7 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
 
               ${state.activeTab === "embed" ? renderEmbedTab(app) : ""}
               ${state.activeTab === "starters" ? renderStartersTab(app) : ""}
+              ${state.activeTab === "hosting" ? `<div id="hostingRoot">${renderHostingBody(app)}</div>` : ""}
               ${state.activeTab === "wasm" ? renderWasmTab() : ""}
               ${state.activeTab === "bench" ? renderTestbenchTab(app) : ""}
               ${state.activeTab === "access" ? renderAccessTab(app) : ""}
@@ -2111,6 +2200,61 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
               render();
             } catch (err) {
               win?.close();
+              toast(err.message, true);
+            }
+          };
+        });
+        document.querySelectorAll("[data-starter-host]").forEach((btn) => {
+          btn.onclick = async () => {
+            const starter = starterById(btn.getAttribute("data-starter-host"));
+            const win = window.open("", "_blank");
+            try {
+              await prepareStarter(app, starter, sitesOrigin());
+              const site = await deploySite(app, starter.id, starterHtml(starter, app));
+              win.location.href = site.url;
+              toast(`Hosted for ${hostingDays()} days: ${site.url}`);
+              render();
+            } catch (err) {
+              win?.close();
+              toast(err.message, true);
+            }
+          };
+        });
+        const siteForm = document.getElementById("siteDeployForm");
+        if (siteForm) {
+          const fileInput = document.getElementById("siteFileInput");
+          const nameInput = document.getElementById("siteNameInput");
+          fileInput.onchange = () => {
+            const file = fileInput.files[0];
+            if (file && !nameInput.value) {
+              nameInput.value = file.name.replace(/\.html?$/i, "").toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+            }
+          };
+          siteForm.onsubmit = async (event) => {
+            event.preventDefault();
+            const deployBtn = document.getElementById("btnDeploySite");
+            deployBtn.disabled = true;
+            try {
+              const site = await deploySite(app, nameInput.value.trim(), await fileInput.files[0].text());
+              toast(`Live for ${hostingDays()} days: ${site.url}`);
+            } catch (err) {
+              deployBtn.disabled = false;
+              toast(err.message, true);
+            }
+          };
+        }
+        document.querySelectorAll("[data-site-copy]").forEach((btn) => {
+          btn.onclick = () => copyText(btn.getAttribute("data-site-copy"), "Link copied");
+        });
+        document.querySelectorAll("[data-site-delete]").forEach((btn) => {
+          btn.onclick = async () => {
+            const name = btn.getAttribute("data-site-delete");
+            if (!confirm(`Take down '${name}'? Its link stops working immediately.`)) return;
+            try {
+              await studioApi("DELETE", `/v1/studio/apps/${encodeURIComponent(app.id)}/sites/${encodeURIComponent(name)}`);
+              await loadInspectorExtras(app.id);
+              toast(`Took down '${name}'`);
+            } catch (err) {
               toast(err.message, true);
             }
           };

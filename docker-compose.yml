@@ -50,6 +50,8 @@ services:
       MDASH_CHAT_GLOBAL_TTL: ${MDASH_CHAT_GLOBAL_TTL:-168h}
       MDASH_METRICS_TOKEN: ${MDASH_METRICS_TOKEN:-}
       MDASH_REQUIRE_BOARD_CONFIG: ${MDASH_REQUIRE_BOARD_CONFIG:-false}
+      # Hosted games run on a second origin; locally, 127.0.0.1 vs. localhost (open Studio on localhost).
+      MDASH_SITES_URL: ${MDASH_SITES_URL:-http://127.0.0.1:8090}
       RUST_LOG: ${RUST_LOG:-info}
     depends_on:
       mongo-init:

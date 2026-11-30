@@ -53,6 +53,14 @@
     .move small { display: block; font-size: 12px; color: var(--muted); }
     .sealed { color: var(--muted); font-size: 13px; margin: 12px 0 0; }
     .muted { color: var(--muted); font-size: 13px; }
+    .lobby { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .join { display: flex; gap: 8px; margin-top: 12px; }
+    .join input { text-transform: uppercase; letter-spacing: 0.2em; }
+    .share { display: grid; gap: 8px; padding: 14px; margin-bottom: 16px; border: 1px dashed var(--line); border-radius: 14px; }
+    .share .row { flex-wrap: nowrap; }
+    .share input { flex: 1; font-size: 13px; }
+    .share strong { color: var(--text); letter-spacing: 0.15em; }
+    .link { border: 0; padding: 0; margin-top: 14px; background: none; color: var(--muted); text-decoration: underline; font-size: 13px; }
     [hidden] { display: none !important; }
   </style>
 </head>
@@ -79,7 +87,25 @@
       </details>
     </section>
 
+    <section class="card" data-view="lobby" hidden>
+      <div class="lobby">
+        <button class="primary" id="quick">⚡ Quick match</button>
+        <button id="create">＋ Private room</button>
+      </div>
+      <form class="join" id="joinForm">
+        <input id="code" placeholder="Room code" maxlength="8" autocomplete="off" required />
+        <button>Join</button>
+      </form>
+      <p class="muted">A private room gives you a link to send a friend.</p>
+      <button class="link" id="signout">Sign out</button>
+    </section>
+
     <section class="card" data-view="game" hidden>
+      <div class="share" id="share" hidden>
+        <span>Invite a friend: send this link</span>
+        <div class="row"><input id="shareLink" readonly aria-label="Invite link" /><button id="copy">Copy</button></div>
+        <span class="muted">or have them join with code <strong id="shareCode"></strong></span>
+      </div>
       <div class="arena">
         <div class="slot"><div class="hand" id="myHand">·</div><div class="name" id="myName">you</div></div>
         <div class="vs">VS</div>
@@ -87,7 +113,7 @@
       </div>
       <div class="moves" id="moves"></div>
       <p class="sealed" id="sealed"></p>
-      <div class="row" style="margin-top:16px"><button class="primary" id="again" hidden>Play again</button><button id="signout">Sign out</button></div>
+      <div class="row"><button class="primary" id="again" hidden>Play again</button><button id="lobby">Lobby</button></div>
     </section>
 
     <p class="status" id="status" aria-live="polite"></p>
@@ -144,26 +170,62 @@
       player = me();
       $("#who").textContent = player.name;
       $("#myName").textContent = player.name;
-      view("game");
-      renderMoves(false);
       try {
         await mDash.rooms.hooks.get(MODE);
       } catch (err) {
         if (err.status !== 404) return fail(err);
+        view("game");
         return say(`No referee on mode "${MODE}" yet. In m-dash Studio → Starter Games, press Play: it deploys the referee for you.`, "warn");
       }
-      findMatch().catch(fail);
+      // Invite links carry ?room=CODE straight into that room.
+      const invited = new URLSearchParams(location.search).get("room");
+      invited ? enter(() => mDash.rooms.join(invited.toUpperCase())) : showLobby();
     }
 
-    async function findMatch() {
+    function showLobby(message = "", tone = "") {
       leaveRoom();
+      setRoomParam(null);
+      view("lobby");
+      say(message, tone);
+    }
+
+    // Opens a room (quick match, private, or by code), then keeps it live.
+    async function enter(open) {
+      leaveRoom();
+      view("game");
+      renderMoves(false);
       $("#again").hidden = true;
-      say("Finding an opponent…");
-      room = await mDash.rooms.quickMatch({ mode: MODE, maxPlayers: 2 });
+      $("#share").hidden = true;
+      say("Connecting…");
+      try {
+        room = await open();
+      } catch (err) {
+        if (err.status === 401) return fail(err);
+        return showLobby(err.status === 404 ? "That room doesn't exist or has already finished." : err.message, "warn");
+      }
+      setRoomParam(room.visibility === "private" ? room.code : null);
       room.offs = [room.on("state", apply), room.on("room.closed", apply)];
       // Subscribe, then snapshot, so a join that lands in between is never missed.
       await mDash.subscribe(`room:${room.code}`);
       apply(await mDash.rooms.get(room.code));
+    }
+
+    const quickMatch = () => enter(() => mDash.rooms.quickMatch({ mode: MODE, maxPlayers: 2 }));
+    const privateRoom = () => enter(() => mDash.rooms.create({ mode: MODE, visibility: "private", maxPlayers: 2 }));
+
+    // Mirrors the room into the address bar, so the current URL is the invite link.
+    function setRoomParam(code) {
+      const url = new URL(location.href);
+      code ? url.searchParams.set("room", code) : url.searchParams.delete("room");
+      history.replaceState(null, "", url);
+    }
+
+    function renderShare(waiting) {
+      const show = waiting && room.visibility === "private";
+      $("#share").hidden = !show;
+      if (!show) return;
+      $("#shareLink").value = location.href;
+      $("#shareCode").textContent = room.code;
     }
 
     function apply(doc) {
@@ -219,6 +281,8 @@
         : theyLocked ? "🔒" : "·";
       renderMoves(!done && !mine && members.length === 2);
       $("#again").hidden = !done && !abandoned;
+      $("#again").textContent = room.visibility === "private" ? "New private room" : "Play again";
+      renderShare(!done && !abandoned && members.length < 2);
       $("#sealed").textContent = mine && !done
         ? `You threw ${HANDS[mine][1].toLowerCase()}. Only you can see that; it's sealed on the server.`
         : "";
@@ -227,7 +291,7 @@
         const won = state.winner === seat + 1;
         say(state.winner === 3 ? "Draw. Great minds…" : won ? "You win! 🌴" : `${them?.username ?? "They"} won this one.`, won ? "good" : "");
       } else if (abandoned) say("Your opponent left. Find a new match?");
-      else if (members.length < 2) say("Waiting for an opponent… open this page in a second tab to play yourself.");
+      else if (members.length < 2) say(room.visibility === "private" ? "Waiting for your friend to join…" : "Waiting for an opponent… open this page in a second tab to play yourself.");
       else if (mine) say(theyLocked ? "Both locked in…" : `Waiting for ${them.username} to throw…`);
       else say(theyLocked ? `${them.username} has locked in. Your throw.` : "Pick your throw.", "good");
     }
@@ -241,8 +305,24 @@
         .then(start)
         .catch(fail);
     };
-    $("#again").onclick = () => findMatch().catch(fail);
+    $("#quick").onclick = quickMatch;
+    $("#create").onclick = privateRoom;
+    $("#joinForm").onsubmit = (event) => {
+      event.preventDefault();
+      const code = $("#code").value.trim().toUpperCase();
+      enter(() => mDash.rooms.join(code));
+    };
+    $("#again").onclick = () => (room?.visibility === "private" ? privateRoom() : quickMatch());
+    $("#lobby").onclick = () => showLobby();
     $("#signout").onclick = () => signOut();
+    $("#copy").onclick = async () => {
+      try {
+        await navigator.clipboard.writeText($("#shareLink").value);
+        say("Invite link copied.", "good");
+      } catch {
+        $("#shareLink").select();
+      }
+    };
     // After a reconnect or a server-side stream reset, refetch the authoritative room.
     const refresh = () => room && mDash.rooms.get(room.code).then(apply).catch(() => {});
     document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && refresh());

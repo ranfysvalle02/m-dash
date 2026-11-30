@@ -48,6 +48,10 @@ pub struct Config {
     pub stream_filter_interest: bool,
     pub stream_rebuild_interval: Duration,
     pub stream_filter_max_keys: usize,
+    /// Public base URL of the separate origin that serves hosted games.
+    pub sites_url: Option<String>,
+    /// Lowercase hostname of `sites_url`.
+    pub sites_host: Option<String>,
     pub instance_id: String,
 }
 
@@ -107,6 +111,11 @@ impl Config {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&n| (1..=100_000).contains(&n))
             .unwrap_or(5_000);
+        let sites_url = std::env::var("MDASH_SITES_URL")
+            .ok()
+            .map(|v| v.trim().trim_end_matches('/').to_string())
+            .filter(|v| !v.is_empty());
+        let sites_host = sites_url.as_deref().and_then(url_host);
         let instance_id = format!("dash-{:04x}", rand::random::<u16>());
 
         Self {
@@ -128,9 +137,18 @@ impl Config {
             stream_filter_interest,
             stream_rebuild_interval,
             stream_filter_max_keys,
+            sites_url,
+            sites_host,
             instance_id,
         }
     }
+}
+
+/// Lowercase hostname of an absolute URL.
+pub fn url_host(url: &str) -> Option<String> {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
 }
 
 pub fn parse_duration_str(raw: &str, default_secs: u64) -> Duration {
