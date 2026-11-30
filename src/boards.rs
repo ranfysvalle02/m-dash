@@ -1,21 +1,21 @@
 use std::time::Duration;
 
 use axum::{
-    extract::{Path, Query, State},
     Json,
+    extract::{Path, Query, State},
 };
-use bson::{doc, Bson, DateTime as BsonDateTime, Document};
+use bson::{Bson, DateTime as BsonDateTime, Document, doc};
 use futures_util::StreamExt;
 use mongodb::{
-    options::{FindOneAndUpdateOptions, ReturnDocument, UpdateOptions},
     Collection,
+    options::{FindOneAndUpdateOptions, ReturnDocument, UpdateOptions},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::{
     auth::AuthedUser,
-    config::{bson_after, bson_now, now_unix_secs, AppState, MAX_BOARD_META_BYTES},
+    config::{AppState, MAX_BOARD_META_BYTES, bson_after, bson_now, now_unix_secs},
     db::sanitize_doc_for_wire,
     error::ApiError,
 };
@@ -261,22 +261,26 @@ pub async fn post_board_score(
     if !req.score.is_finite() {
         return Err(ApiError::bad_request("Score must be a finite number"));
     }
-    if let Some(ref m) = req.meta {
-        if serde_json::to_vec(m).map(|v| v.len()).unwrap_or(0) > MAX_BOARD_META_BYTES {
-            return Err(ApiError::bad_request("Score meta exceeds 512 bytes"));
-        }
+    if let Some(ref m) = req.meta
+        && serde_json::to_vec(m).map(|v| v.len()).unwrap_or(0) > MAX_BOARD_META_BYTES
+    {
+        return Err(ApiError::bad_request("Score meta exceeds 512 bytes"));
     }
 
     let cfg = load_board_config(&state, &player.app_id, &board).await?;
-    if let Some(min) = cfg.min_score {
-        if req.score < min {
-            return Err(ApiError::bad_request(format!("Score below minScore ({min})")));
-        }
+    if let Some(min) = cfg.min_score
+        && req.score < min
+    {
+        return Err(ApiError::bad_request(format!(
+            "Score below minScore ({min})"
+        )));
     }
-    if let Some(max) = cfg.max_score {
-        if req.score > max {
-            return Err(ApiError::bad_request(format!("Score above maxScore ({max})")));
-        }
+    if let Some(max) = cfg.max_score
+        && req.score > max
+    {
+        return Err(ApiError::bad_request(format!(
+            "Score above maxScore ({max})"
+        )));
     }
 
     let (target_uid, target_username, target_display) = if cfg.writer == "server" {
@@ -340,7 +344,10 @@ pub async fn post_board_score(
             update.insert("$inc", doc! { "score": req.score });
         }
         "latest" => {
-            update.get_document_mut("$set").unwrap().insert("score", req.score);
+            update
+                .get_document_mut("$set")
+                .unwrap()
+                .insert("score", req.score);
         }
         _ => {
             if cfg.order == "asc" {

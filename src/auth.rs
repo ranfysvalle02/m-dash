@@ -2,14 +2,14 @@ use std::{sync::atomic::Ordering, time::Duration};
 
 use axum::{
     extract::FromRequestParts,
-    http::{header, request::Parts, StatusCode},
+    http::{StatusCode, header, request::Parts},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    config::{now_unix_secs, AppState},
+    config::{AppState, now_unix_secs},
     error::ApiError,
 };
 
@@ -30,7 +30,10 @@ pub struct VerifiedPlayer {
 
 impl VerifiedPlayer {
     pub fn is_privileged(&self) -> bool {
-        matches!(self.role.as_str(), "admin" | "service" | "builder" | "operator")
+        matches!(
+            self.role.as_str(),
+            "admin" | "service" | "builder" | "operator"
+        )
     }
 
     pub fn is_expired(&self) -> bool {
@@ -69,7 +72,8 @@ pub async fn verify_token_with_mstash(
         state.admin_auth_cache.get(&cache_key).await
     };
 
-    let player = if let Some(entry) = cached_hit.filter(|e| e.expires_at == 0 || now < e.expires_at) {
+    let player = if let Some(entry) = cached_hit.filter(|e| e.expires_at == 0 || now < e.expires_at)
+    {
         state.metrics.verify_hits.fetch_add(1, Ordering::Relaxed);
         entry.player
     } else {
@@ -99,7 +103,11 @@ pub async fn verify_token_with_mstash(
             .send()
             .await
             .map_err(|e| {
-                ApiError::new(StatusCode::BAD_GATEWAY, "auth_upstream_error", e.to_string())
+                ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "auth_upstream_error",
+                    e.to_string(),
+                )
             })?;
 
         if !resp.status().is_success() {

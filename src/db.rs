@@ -1,7 +1,7 @@
 use std::{collections::HashSet, time::Duration};
 
-use bson::{doc, Bson, Document};
-use mongodb::{options::IndexOptions, Database, IndexModel};
+use bson::{Bson, Document, doc};
+use mongodb::{Database, IndexModel, options::IndexOptions};
 use serde_json::Value;
 use tracing::warn;
 
@@ -22,10 +22,10 @@ pub fn extract_member_uids(room_doc: &Document) -> HashSet<String> {
     let mut set = HashSet::new();
     if let Ok(members) = room_doc.get_array("members") {
         for m in members {
-            if let Some(d) = m.as_document() {
-                if let Ok(uid) = d.get_str("userId") {
-                    set.insert(uid.to_string());
-                }
+            if let Some(d) = m.as_document()
+                && let Ok(uid) = d.get_str("userId")
+            {
+                set.insert(uid.to_string());
             }
         }
     }
@@ -91,7 +91,11 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
         .create_index(
             IndexModel::builder()
                 .keys(doc! { "expiresAt": 1 })
-                .options(IndexOptions::builder().expire_after(Duration::from_secs(0)).build())
+                .options(
+                    IndexOptions::builder()
+                        .expire_after(Duration::from_secs(0))
+                        .build(),
+                )
                 .build(),
         )
         .await?;
@@ -124,7 +128,11 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
         .create_index(
             IndexModel::builder()
                 .keys(doc! { "expiresAt": 1 })
-                .options(IndexOptions::builder().expire_after(Duration::from_secs(0)).build())
+                .options(
+                    IndexOptions::builder()
+                        .expire_after(Duration::from_secs(0))
+                        .build(),
+                )
                 .build(),
         )
         .await?;
@@ -142,7 +150,11 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
         .create_index(
             IndexModel::builder()
                 .keys(doc! { "expiresAt": 1 })
-                .options(IndexOptions::builder().expire_after(Duration::from_secs(0)).build())
+                .options(
+                    IndexOptions::builder()
+                        .expire_after(Duration::from_secs(0))
+                        .build(),
+                )
                 .build(),
         )
         .await?;
@@ -168,7 +180,11 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
         .create_index(
             IndexModel::builder()
                 .keys(doc! { "expiresAt": 1 })
-                .options(IndexOptions::builder().expire_after(Duration::from_secs(0)).build())
+                .options(
+                    IndexOptions::builder()
+                        .expire_after(Duration::from_secs(0))
+                        .build(),
+                )
                 .build(),
         )
         .await?;
@@ -179,7 +195,11 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
             .create_index(
                 IndexModel::builder()
                     .keys(doc! { "expiresAt": 1 })
-                    .options(IndexOptions::builder().expire_after(Duration::from_secs(0)).build())
+                    .options(
+                        IndexOptions::builder()
+                            .expire_after(Duration::from_secs(0))
+                            .build(),
+                    )
                     .build(),
             )
             .await?;

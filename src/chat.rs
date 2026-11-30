@@ -1,18 +1,18 @@
 use std::sync::atomic::Ordering;
 
 use axum::{
-    extract::{Path, Query, State},
     Json,
+    extract::{Path, Query, State},
 };
-use bson::{doc, oid::ObjectId, Document};
+use bson::{Document, doc, oid::ObjectId};
 use futures_util::StreamExt;
 use mongodb::{Collection, Database};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::{
     auth::{AuthedUser, PlayerProfile, VerifiedPlayer},
-    config::{bson_after, bson_now, AppState, MAX_CHAT_CHARS},
+    config::{AppState, MAX_CHAT_CHARS, bson_after, bson_now},
     db::sanitize_doc_for_wire,
     error::ApiError,
 };
@@ -209,8 +209,14 @@ mod tests {
         assert_eq!(canonical_dm_channel("u2", "u1"), "dm:u1:u2");
         assert_eq!(canonical_dm_channel("u1", "u2"), "dm:u1:u2");
 
-        assert_eq!(normalize_chat_channel("room:abcd", "u1").unwrap(), "room:ABCD");
-        assert_eq!(normalize_chat_channel("dm:u2:u1", "u1").unwrap(), "dm:u1:u2");
+        assert_eq!(
+            normalize_chat_channel("room:abcd", "u1").unwrap(),
+            "room:ABCD"
+        );
+        assert_eq!(
+            normalize_chat_channel("dm:u2:u1", "u1").unwrap(),
+            "dm:u1:u2"
+        );
         assert!(normalize_chat_channel("dm:u2:u3", "u1").is_err());
         assert!(normalize_chat_channel("user:u1", "u1").is_err());
     }

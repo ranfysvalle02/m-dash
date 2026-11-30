@@ -1,28 +1,28 @@
 use std::{
     collections::HashSet,
-    sync::{atomic::Ordering, Arc},
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
 use axum::{
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
         Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
     },
     response::IntoResponse,
 };
-use bson::{doc, Bson, Document};
+use bson::{Bson, Document, doc};
 use futures_util::{SinkExt, StreamExt};
 use mongodb::Collection;
 use serde::Deserialize;
-use serde_json::{json, Value};
-use tokio::sync::{mpsc, Mutex};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, mpsc};
 
 use crate::{
-    auth::{verify_token_with_mstash, PlayerProfile, VerifiedPlayer},
+    auth::{PlayerProfile, VerifiedPlayer, verify_token_with_mstash},
     chat::{authorize_channel, insert_chat_message},
     config::{
-        bson_after, bson_now, AppState, MAX_SIGNAL_BYTES, MAX_SUBS_PER_CONN, MAX_WS_FRAME_BYTES,
+        AppState, MAX_SIGNAL_BYTES, MAX_SUBS_PER_CONN, MAX_WS_FRAME_BYTES, bson_after, bson_now,
     },
     error::ApiError,
     hub::ConnId,
@@ -121,7 +121,10 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, query_app: Str
         }
     };
 
-    if !state.hub.register_conn(&player.app_id, &player.uid, conn_id) {
+    if !state
+        .hub
+        .register_conn(&player.app_id, &player.uid, conn_id)
+    {
         let _ = ws_tx
             .send(Message::Text(
                 json!({ "op": "err", "id": auth_id, "code": "too_many_connections", "error": "Max 5 WS connections per user" })
@@ -186,7 +189,13 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, query_app: Str
         match frame {
             Message::Text(text) => {
                 if player.is_expired() {
-                    send_ws_err(&tx, Value::Null, "token_expired", "Session token expired", None);
+                    send_ws_err(
+                        &tx,
+                        Value::Null,
+                        "token_expired",
+                        "Session token expired",
+                        None,
+                    );
                     break;
                 }
                 let Ok(msg) = serde_json::from_str::<Value>(&text) else {
@@ -208,13 +217,7 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, query_app: Str
     writer.abort();
 }
 
-fn send_ws_err(
-    tx: &mpsc::Sender<String>,
-    id: Value,
-    code: &str,
-    error: &str,
-    data: Option<Value>,
-) {
+fn send_ws_err(tx: &mpsc::Sender<String>, id: Value, code: &str, error: &str, data: Option<Value>) {
     let mut payload = json!({
         "op": "err",
         "id": id,
@@ -291,11 +294,11 @@ async fn dispatch_ws_frame(
             if let Some(arr) = msg["channels"].as_array() {
                 let mut guard = subs.lock().await;
                 for item in arr {
-                    if let Some(ch) = item.as_str() {
-                        if !ch.starts_with("user:") {
-                            state.hub.unsubscribe(&player.app_id, ch, conn_id);
-                            guard.remove(ch);
-                        }
+                    if let Some(ch) = item.as_str()
+                        && !ch.starts_with("user:")
+                    {
+                        state.hub.unsubscribe(&player.app_id, ch, conn_id);
+                        guard.remove(ch);
                     }
                 }
             }
@@ -327,7 +330,13 @@ async fn dispatch_ws_frame(
             let rl_key = format!("bcast:{}:{}", player.app_id, player.uid);
             if !state.limiter.allow(&rl_key, 20.0, 20.0) {
                 state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
-                send_ws_err(tx, id, "rate_limited", "Broadcast rate limit exceeded", None);
+                send_ws_err(
+                    tx,
+                    id,
+                    "rate_limited",
+                    "Broadcast rate limit exceeded",
+                    None,
+                );
                 return;
             }
             let room_ch = format!("room:{code}");

@@ -1,13 +1,13 @@
 use std::{collections::HashSet, sync::atomic::Ordering, time::Duration};
 
 use axum::{
+    Json,
     extract::{Query, State},
     http::HeaderMap,
     response::sse::{Event as SseEvent, KeepAlive, Sse},
-    Json,
 };
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -76,8 +76,10 @@ pub async fn get_live_sse(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<LiveQuery>,
-) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, std::convert::Infallible>>>, ApiError>
-{
+) -> Result<
+    Sse<impl futures_util::Stream<Item = Result<SseEvent, std::convert::Infallible>>>,
+    ApiError,
+> {
     let app = q
         .app
         .filter(|a| a.starts_with("pk_"))
@@ -110,7 +112,9 @@ pub async fn get_live_sse(
         .hub
         .register_conn(&ticket.player.app_id, &ticket.player.uid, conn_id)
     {
-        return Err(ApiError::too_many("Max concurrent live connections exceeded"));
+        return Err(ApiError::too_many(
+            "Max concurrent live connections exceeded",
+        ));
     }
 
     let (tx, mut rx) = mpsc::channel::<String>(256);
@@ -137,6 +141,9 @@ pub async fn get_live_sse(
         if !matched_any {
             replay_gap = true;
         }
+        // MongoDB resume-token `_data` strings sort monotonically, so ordering by
+        // eventId restores chronological order across channels before replay.
+        replayed.sort_by(|a, b| a.0.cmp(&b.0));
     }
 
     state.metrics.active_sse.fetch_add(1, Ordering::Relaxed);

@@ -1,7 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 
 use dashmap::DashMap;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::config::MAX_CONNS_PER_USER;
@@ -35,6 +35,12 @@ pub struct Hub {
     replay: DashMap<(String, String), VecDeque<BufferedEvent>>,
 }
 
+impl Default for Hub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Hub {
     pub fn new() -> Self {
         Self {
@@ -54,7 +60,13 @@ impl Hub {
         true
     }
 
-    pub fn unregister_conn(&self, app_id: &str, uid: &str, conn_id: ConnId, subs: &HashSet<String>) {
+    pub fn unregister_conn(
+        &self,
+        app_id: &str,
+        uid: &str,
+        conn_id: ConnId,
+        subs: &HashSet<String>,
+    ) {
         for ch in subs {
             self.unsubscribe(app_id, ch, conn_id);
         }
@@ -68,7 +80,13 @@ impl Hub {
         }
     }
 
-    pub fn subscribe(&self, app_id: &str, channel: &str, conn_id: ConnId, tx: mpsc::Sender<String>) {
+    pub fn subscribe(
+        &self,
+        app_id: &str,
+        channel: &str,
+        conn_id: ConnId,
+        tx: mpsc::Sender<String>,
+    ) {
         self.channels
             .entry((app_id.to_string(), channel.to_string()))
             .or_default()
@@ -190,7 +208,13 @@ mod tests {
         hub.subscribe("app1", "room:ABCD", 0, tx);
         assert!(hub.is_subscribed("app1", "room:ABCD", 0));
 
-        hub.publish("app1", "room:ABCD", "room.updated", json!({"v": 1}), Some("e1"));
+        hub.publish(
+            "app1",
+            "room:ABCD",
+            "room.updated",
+            json!({"v": 1}),
+            Some("e1"),
+        );
         let frame = rx.recv().await.expect("expected event");
         assert!(frame.contains("room.updated"));
 
@@ -201,9 +225,27 @@ mod tests {
     #[test]
     fn replays_events_after_last_event_id_and_detects_gaps() {
         let hub = Hub::new();
-        hub.publish("app1", "room:ABCD", "room.updated", json!({"v": 1}), Some("e1"));
-        hub.publish("app1", "room:ABCD", "room.updated", json!({"v": 2}), Some("e2"));
-        hub.publish("app1", "room:ABCD", "room.updated", json!({"v": 3}), Some("e3"));
+        hub.publish(
+            "app1",
+            "room:ABCD",
+            "room.updated",
+            json!({"v": 1}),
+            Some("e1"),
+        );
+        hub.publish(
+            "app1",
+            "room:ABCD",
+            "room.updated",
+            json!({"v": 2}),
+            Some("e2"),
+        );
+        hub.publish(
+            "app1",
+            "room:ABCD",
+            "room.updated",
+            json!({"v": 3}),
+            Some("e3"),
+        );
 
         match hub.replay_since("app1", "room:ABCD", "e1") {
             ReplayOutcome::Replayed(evs) => {

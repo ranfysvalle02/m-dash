@@ -1,21 +1,21 @@
 use std::time::Duration;
 
 use axum::{
-    extract::{Query, State},
     Json,
+    extract::{Query, State},
 };
-use bson::{doc, Bson, Document};
+use bson::{Bson, Document, doc};
 use futures_util::StreamExt;
 use mongodb::{
-    options::{FindOneAndUpdateOptions, ReturnDocument},
     Collection,
+    options::{FindOneAndUpdateOptions, ReturnDocument},
 };
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::{
     auth::{AuthedUser, PlayerProfile, VerifiedPlayer},
-    config::{bson_after, bson_now, AppState, MAX_PRESENCE_META_BYTES},
+    config::{AppState, MAX_PRESENCE_META_BYTES, bson_after, bson_now},
     db::sanitize_doc_for_wire,
     error::ApiError,
 };
@@ -41,10 +41,10 @@ pub async fn upsert_presence(
             "status must be 'online', 'away', or 'in_game'",
         ));
     }
-    if let Some(ref m) = meta {
-        if serde_json::to_vec(m).map(|v| v.len()).unwrap_or(0) > MAX_PRESENCE_META_BYTES {
-            return Err(ApiError::bad_request("Presence meta exceeds 256 bytes"));
-        }
+    if let Some(ref m) = meta
+        && serde_json::to_vec(m).map(|v| v.len()).unwrap_or(0) > MAX_PRESENCE_META_BYTES
+    {
+        return Err(ApiError::bad_request("Presence meta exceeds 256 bytes"));
     }
 
     let now = bson_now();

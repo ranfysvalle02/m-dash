@@ -1,10 +1,6 @@
-use std::{
-    collections::HashSet,
-    sync::atomic::Ordering,
-    time::Duration,
-};
+use std::{collections::HashSet, sync::atomic::Ordering, time::Duration};
 
-use bson::{doc, Document};
+use bson::{Document, doc};
 use futures_util::StreamExt;
 use mongodb::{
     change_stream::event::{ChangeStreamEvent, OperationType, ResumeToken},
@@ -42,12 +38,7 @@ pub async fn run_change_stream(state: AppState) {
             .resume_after(resume_token.clone())
             .build();
 
-        let stream_res = state
-            .db
-            .watch()
-            .pipeline(pipeline)
-            .with_options(opts)
-            .await;
+        let stream_res = state.db.watch().pipeline(pipeline).with_options(opts).await;
 
         let mut stream = match stream_res {
             Ok(s) => {
@@ -104,11 +95,7 @@ pub async fn run_change_stream(state: AppState) {
     }
 }
 
-pub fn dispatch_change_event(
-    hub: &Hub,
-    ev: ChangeStreamEvent<Document>,
-    event_id: Option<&str>,
-) {
+pub fn dispatch_change_event(hub: &Hub, ev: ChangeStreamEvent<Document>, event_id: Option<&str>) {
     if ev.operation_type == OperationType::Invalidate {
         hub.broadcast_control("resync", json!({ "reason": "stream_invalidated" }));
         return;
@@ -122,12 +109,16 @@ pub fn dispatch_change_event(
         .as_ref()
         .or(ev.full_document_before_change.as_ref());
     let Some(doc) = doc_opt else { return };
-    let Ok(app_id) = doc.get_str("appId") else { return };
+    let Ok(app_id) = doc.get_str("appId") else {
+        return;
+    };
     let wire = sanitize_doc_for_wire(doc);
 
     match coll {
         "rooms" => {
-            let Ok(code) = doc.get_str("code") else { return };
+            let Ok(code) = doc.get_str("code") else {
+                return;
+            };
             let visibility = doc.get_str("visibility").unwrap_or("public");
             let mode = doc.get_str("mode").unwrap_or("default");
             let room_ch = format!("room:{code}");
@@ -183,7 +174,13 @@ pub fn dispatch_change_event(
         }
         "scores" => {
             if let Ok(board) = doc.get_str("board") {
-                hub.publish(app_id, &format!("board:{board}"), "board.score", wire, event_id);
+                hub.publish(
+                    app_id,
+                    &format!("board:{board}"),
+                    "board.score",
+                    wire,
+                    event_id,
+                );
             }
         }
         "messages" => {
@@ -192,32 +189,44 @@ pub fn dispatch_change_event(
             }
         }
         "presence" => {
-            hub.publish(app_id, "presence", "presence.update", wire.clone(), event_id);
-            if let Ok(code) = doc.get_str("roomCode") {
-                if !code.is_empty() {
-                    hub.publish(
-                        app_id,
-                        &format!("room:{code}"),
-                        "presence.update",
-                        wire,
-                        event_id,
-                    );
-                }
+            hub.publish(
+                app_id,
+                "presence",
+                "presence.update",
+                wire.clone(),
+                event_id,
+            );
+            if let Ok(code) = doc.get_str("roomCode")
+                && !code.is_empty()
+            {
+                hub.publish(
+                    app_id,
+                    &format!("room:{code}"),
+                    "presence.update",
+                    wire,
+                    event_id,
+                );
             }
         }
         "signals" => {
-            if ev.operation_type == OperationType::Insert {
-                if let Ok(to_uid) = doc.get_str("to") {
-                    hub.publish(app_id, &format!("user:{to_uid}"), "rtc.signal", wire, event_id);
-                }
+            if ev.operation_type == OperationType::Insert
+                && let Ok(to_uid) = doc.get_str("to")
+            {
+                hub.publish(
+                    app_id,
+                    &format!("user:{to_uid}"),
+                    "rtc.signal",
+                    wire,
+                    event_id,
+                );
             }
         }
         "ephemeral" => {
-            if ev.operation_type == OperationType::Insert {
-                if let Ok(code) = doc.get_str("roomCode") {
-                    let event_name = doc.get_str("event").unwrap_or("room.broadcast");
-                    hub.publish(app_id, &format!("room:{code}"), event_name, wire, event_id);
-                }
+            if ev.operation_type == OperationType::Insert
+                && let Ok(code) = doc.get_str("roomCode")
+            {
+                let event_name = doc.get_str("event").unwrap_or("room.broadcast");
+                hub.publish(app_id, &format!("room:{code}"), event_name, wire, event_id);
             }
         }
         _ => {}

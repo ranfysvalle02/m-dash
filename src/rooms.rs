@@ -1,22 +1,22 @@
 use std::time::Duration;
 
 use axum::{
-    extract::{Path, Query, State},
     Json,
+    extract::{Path, Query, State},
 };
-use bson::{doc, Bson, DateTime as BsonDateTime, Document};
+use bson::{Bson, DateTime as BsonDateTime, Document, doc};
 use futures_util::StreamExt;
 use mongodb::{
-    options::{FindOneAndUpdateOptions, ReturnDocument},
     Collection,
+    options::{FindOneAndUpdateOptions, ReturnDocument},
 };
 use rand::Rng;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::{
     auth::{AuthedUser, PlayerProfile, VerifiedPlayer},
-    config::{bson_after, bson_now, AppState, MAX_ROOM_PLAYERS, MAX_ROOM_STATE_BYTES},
+    config::{AppState, MAX_ROOM_PLAYERS, MAX_ROOM_STATE_BYTES, bson_after, bson_now},
     db::{extract_member_uids, sanitize_doc_for_wire},
     error::ApiError,
 };
@@ -64,13 +64,15 @@ pub async fn post_create_room(
         ));
     }
     if !matches!(write_policy.as_str(), "any" | "host") {
-        return Err(ApiError::bad_request(
-            "writePolicy must be 'any' or 'host'",
-        ));
+        return Err(ApiError::bad_request("writePolicy must be 'any' or 'host'"));
     }
 
     let init_state = req.state.unwrap_or_else(|| json!({}));
-    if serde_json::to_vec(&init_state).map(|v| v.len()).unwrap_or(0) > MAX_ROOM_STATE_BYTES {
+    if serde_json::to_vec(&init_state)
+        .map(|v| v.len())
+        .unwrap_or(0)
+        > MAX_ROOM_STATE_BYTES
+    {
         return Err(ApiError::bad_request("Room state exceeds 32 KB limit"));
     }
 
@@ -233,10 +235,8 @@ pub async fn get_room(
     }
 
     let mut wire = sanitize_doc_for_wire(&doc);
-    if !is_member {
-        if let Some(obj) = wire.as_object_mut() {
-            obj.remove("state");
-        }
+    if !is_member && let Some(obj) = wire.as_object_mut() {
+        obj.remove("state");
     }
     Ok(Json(wire))
 }
@@ -382,8 +382,7 @@ pub async fn post_leave_room(
     Path(code): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let code = code.to_uppercase();
-    let updated =
-        remove_member_atomic(&state, &player.app_id, &code, &player.uid, None).await?;
+    let updated = remove_member_atomic(&state, &player.app_id, &code, &player.uid, None).await?;
     Ok(Json(sanitize_doc_for_wire(&updated)))
 }
 
@@ -401,7 +400,9 @@ pub async fn post_kick_room(
 ) -> Result<Json<Value>, ApiError> {
     let code = code.to_uppercase();
     if req.user_id == player.uid {
-        return Err(ApiError::bad_request("Use /leave to leave the room yourself"));
+        return Err(ApiError::bad_request(
+            "Use /leave to leave the room yourself",
+        ));
     }
     let updated = remove_member_atomic(
         &state,
@@ -473,7 +474,9 @@ pub async fn apply_room_state_cas(
         Some(doc) => Ok(doc),
         None => {
             let current = rooms
-                .find_one(doc! { "appId": &player.app_id, "code": code, "members.userId": &player.uid })
+                .find_one(
+                    doc! { "appId": &player.app_id, "code": code, "members.userId": &player.uid },
+                )
                 .await
                 .map_err(|e| ApiError::internal(e.to_string()))?;
 

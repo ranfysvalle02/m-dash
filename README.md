@@ -492,12 +492,34 @@ For standalone local testing without `m-stash` running, use the bundled mock aut
 docker compose -f docker-compose.yml -f docker-compose.mock.yml up --build
 ```
 
-For local Cargo development & tests:
+For local Cargo development:
 
 ```bash
-cargo test
 cargo run
 ```
+
+### Testing
+
+Unit tests run with no external services:
+
+```bash
+cargo test            # unit tests only (integration tests skip without MongoDB)
+```
+
+Integration tests boot the full Axum app plus an in-process mock `m-stash` against a
+MongoDB replica set and exercise concurrent quick-match pairing, room-state CAS `409`
+conflicts, cross-`appId` leaderboard isolation, server-writer privilege enforcement,
+WebSocket kick eviction via change-stream pre-images, and SSE `Last-Event-ID` replay.
+They are enabled by pointing `MDASH_TEST_MONGO_URI` at a replica set:
+
+```bash
+docker run -d --name mdash-mongo -p 37017:27017 mongo:8 mongod --replSet rs0 --bind_ip_all
+docker exec mdash-mongo mongosh --quiet --eval 'rs.initiate()'
+MDASH_TEST_MONGO_URI='mongodb://localhost:37017/?directConnection=true' cargo test
+```
+
+CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy -D warnings`,
+the full unit + integration suite against a MongoDB replica set, and a Docker build.
 
 ---
 
@@ -570,6 +592,7 @@ await room.signal(opponentUid, { kind: "offer", sdp });
 
 ### Key SDK Guarantees
 - **Auto-reconnect with backoff** on WebSocket drop, automatically re-authenticating with the latest `stash.token` and re-subscribing active rooms/channels.
+- **SSE fallback via `dash.live(channels)`:** For `EventSource`/no-WebSocket environments, the SDK requests a single-use ticket (`POST /v1/live/ticket`) and opens `GET /v1/live`, returning a handle with `.on(event, fn)` and `.close()`.
 - **No manual `userId` plumbing:** The SDK never asks the developer to pass `userId` for score submission, chat sending, or room joins.
 - **Full TypeScript definitions (`mdash.d.ts`):** Distributed with `@ts-self-types="./mdash.d.ts"` and `X-TypeScript-Types`, matching `mstash.js` (`vibe_starter/mstash.d.ts`).
 

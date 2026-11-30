@@ -121,6 +121,47 @@ export function createDash({ url, app, stash }) {
     await send({ op: "sub", channels: [channel] });
   }
 
+  // SSE fallback (and no-WebSocket environments): request a single-use ticket,
+  // then open an EventSource. Returns a handle with .on(event, fn) and .close().
+  async function live(channels = []) {
+    const { ticket } = await request("POST", "/v1/live/ticket", { channels });
+    const sseUrl =
+      `${base}/v1/live?app=${encodeURIComponent(app)}&ticket=${encodeURIComponent(ticket)}`;
+    const es = new EventSource(sseUrl);
+    const handlers = new Map();
+    const dispatch = (ev) => {
+      let parsed;
+      try {
+        parsed = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
+      const name = parsed.event || ev.type;
+      const channel = parsed.channel;
+      const data = parsed.data ?? parsed;
+      if (channel) emit(`${channel}:${name}`, data);
+      emit(name, data);
+      const set = handlers.get(name);
+      if (set) for (const fn of set) fn(data);
+    };
+    es.onmessage = dispatch;
+    for (const name of ["ready", "resync", "room.updated", "room.created", "room.closed",
+      "chat.message", "board.score", "presence.update", "rtc.signal"]) {
+      es.addEventListener(name, dispatch);
+    }
+    return {
+      raw: es,
+      on(name, fn) {
+        if (!handlers.has(name)) handlers.set(name, new Set());
+        handlers.get(name).add(fn);
+        return () => handlers.get(name)?.delete(fn);
+      },
+      close() {
+        es.close();
+      },
+    };
+  }
+
   function wrapRoom(roomData) {
     const code = roomData.code;
     const ch = `room:${code}`;
@@ -155,6 +196,7 @@ export function createDash({ url, app, stash }) {
   return {
     connect,
     subscribe,
+    live,
     on,
     boards: {
       submit: (board, score, meta) => request("POST", `/v1/boards/${board}/scores`, { score, meta }),
@@ -354,9 +396,16 @@ export interface DashRoom<TState = Record<string, unknown>> extends RoomData<TSt
   leave(): Promise<RoomData<TState>>;
 }
 
+export interface LiveHandle {
+  raw: EventSource;
+  on<T = unknown>(event: string, fn: (data: T) => void): () => void;
+  close(): void;
+}
+
 export interface DashClient {
   connect(): Promise<AuthAckData>;
   subscribe(channel: string): Promise<void>;
+  live(channels?: string[]): Promise<LiveHandle>;
   on<T = unknown>(eventOrChannelKey: string, fn: (data: T) => void): () => void;
   boards: {
     submit(
@@ -398,7 +447,10 @@ export function createDash(opts: DashOptions): DashClient;
 pub async fn get_mdash_js() -> impl IntoResponse {
     (
         [
-            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
             (
                 header::HeaderName::from_static("x-typescript-types"),
                 "./mdash.d.ts",
