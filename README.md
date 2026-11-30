@@ -1,401 +1,183 @@
-# m-dash: Technical Implementation Specification
+# m-dash
 
-> **Status:** Draft architecture & implementation blueprint (temporary design doc)  
-> **Companion to:** `m-stash` (Go + MongoDB)  
-> **Language / Runtime:** Rust (`axum` + `tokio` + `mongodb`)  
-> **Core Rule:** *Make the insecure version inexpressible.* Every identity (`uid`), tenant (`appId`), and role (`role`) comes strictly from verified `m-stash` credentials—never from client input.
+**Ship real-time rooms, matchmaking, leaderboards, chat, and presence in one `<script>` tag—powered by Rust, MongoDB Change Streams, and m-stash.**
+
+`m-dash` is the live multiplayer companion to [`m-stash`](https://github.com/ranfysvalle02/m-stash). Where `m-stash` owns *who you are and what you keep* (accounts, personal saves, app-wide records), `m-dash` owns *what happens between players right now*: atomic rooms, compare-and-swap (CAS) match state, ranked leaderboards, chat, presence leases, WebRTC signaling, and real-time WebSocket/SSE fan-out over a single MongoDB Change Stream—with **zero Redis** and **zero stored `m-stash` secrets**.
+
+The same single binary also serves **m-dash Studio** (`/studio`) and a framework-neutral **one-tag browser embed** (`/mdash-embed.js`) that works across plain HTML, TypeScript, React, and Vue without separate SDK packages.
 
 ---
 
-## 1. Purpose & Boundaries
+## Quickstart
 
-`m-dash` is a standalone, single-binary Rust game backend layered on top of `m-stash` and MongoDB. It provides the stateful, real-time, and ranked primitives that intentionally do **not** belong in `m-stash` (per `vision.md`):
+### 1. Standalone Local Stack (Docker Compose + Mock m-stash)
 
-- **Leaderboards (`boards`)** — sorted top-N, surrounding ranks, atomic best/sum/latest scoring, automatic period resets.
-- **Rooms & Matchmaking (`rooms`)** — room codes, atomic capacity-safe joins, quick-match queues, versioned shared state (CAS), host/member roles.
-- **Chat (`chat`)** — global, lobby, room, and DM channels with cursor history, TTL retention, and rate limiting.
-- **Presence (`presence`)** — cross-instance online/status/current-room leases.
-- **Live Fan-out (`ws` & `live`)** — single MongoDB Change Stream per `m-dash` process fanning updates to WebSocket and SSE subscribers with zero Redis dependency.
-- **WebRTC Signaling (`rtc.signal`)** — authenticated offer/answer/ICE relay between room peers for high-frequency P2P DataChannel games.
-- **Optional Authoritative Room Logic (Phase 4+)** — sandboxed WASM room hooks (`wasmtime`) with zero database access.
+Boot MongoDB 8 (single-node replica set), a local mock `m-stash`, and `m-dash` in one command:
 
-### Strict Division of Ownership
+```bash
+docker compose -f docker-compose.yml -f docker-compose.mock.yml up --build
+```
+
+Open **`http://localhost:8090/studio`**, create a builder account, click **+ New Game**, and playtest rooms, scores, and live WebSockets directly inside the Studio Testbench.
+
+### 2. Against a Live `m-stash` Deployment
+
+```bash
+cp .env.example .env
+# Point MSTASH_API_URL at your m-stash instance (e.g. https://m-stash.com)
+# and MDASH_MONGO_URI at a MongoDB replica set or Atlas cluster.
+cargo run
+```
+
+Or via Docker Compose:
+
+```bash
+docker compose up --build
+```
+
+---
+
+## How Games, Creators, and Players Fit Together
 
 ```text
 ┌───────────────────────────┐          ┌──────────────────────────────┐
-│      Browser / Game       │          │   Trusted Game Server (opt)  │
-└──────┬─────────────┬──────┘          └──────────────┬───────────────┘
-       │             │                                │
-       │ HTTPS       │ WSS / HTTPS                    │ HTTPS (admin / sk_)
-       │ (pk_ + JWT) │ (pk_ + JWT)                    │
-       ▼             ▼                                ▼
-┌──────────────┐   GET /v1/auth/verify   ┌────────────────────────────┐
-│   m-stash    │◀────────────────────────│           m-dash           │
-│     (Go)     │   GET /v1/me/namespace  │           (Rust)           │
-├──────────────┤                         ├────────────────────────────┤
-│ • Apps (pk/sk)                         │ • Leaderboards (scores)    │
-│ • Auth/OAuth │                         │ • Rooms & Matchmaking      │
-│ • Namespaces │                         │ • Chat & Presence          │
-│ • Me / Shared│                         │ • WS / SSE Change-Stream   │
-│ • Outbox/WH  │                         │ • WebRTC Signaling         │
-└──────┬───────┘                         └─────────────┬──────────────┘
-       │                                               │
-       ▼                                               ▼
-  DB: m_stash                                     DB: m_dash
- (Replica Set)                          (Same Cluster, Separate DB)
+│   Creator (m-dash Studio) │          │     Player Browser / Game    │
+│    GET / or GET /studio   │          │   <script src="/mdash-embed">│
+└─────────────┬─────────────┘          └──────┬────────────────┬──────┘
+              │ Builder Bearer                │ HTTPS          │ WSS / HTTPS
+              │ (/v1/studio/*)                │ (pk_ + JWT)    │ (pk_ + JWT)
+              ▼                               ▼                ▼
+┌──────────────────────────────────┐          │      ┌────────────────────┐
+│             m-stash              │◀─────────┴──────│       m-dash       │
+│               (Go)               │  /v1/auth/verify│       (Rust)       │
+├──────────────────────────────────┤  /v1/builder/*  ├────────────────────┤
+│ • Builder accounts & apps (pk/sk)│                 │ • Creator Studio   │
+│ • Player Auth / OAuth            │                 │ • 1-Tag Embed SDK  │
+│ • Personal & Shared Namespaces   │                 │ • Leaderboards     │
+│ • Transactional Outbox / Webhooks│                 │ • Rooms & CAS State│
+└────────────────┬─────────────────┘                 │ • Chat & Presence  │
+                 │                                   │ • WS / SSE / WebRTC│
+                 ▼                                   └─────────┬──────────┘
+            DB: m_stash                                        ▼
+           (Replica Set)                                  DB: m_dash
+                                                (Same Cluster, Separate DB)
 ```
 
-- `m-dash` **never** reads or writes `m-stash` collections (`_users`, `_m_stash_apps`, `namespaces`, `resources`, `_m_stash_outbox`).
-- `m-dash` stores only `appId` (hex string from `claims.appId`) and `userId` (hex string from `claims.uid`) on its own documents in its own MongoDB database (`MDASH_MONGO_DB`, default `m_dash`).
-- `m-stash` keeps `JWT_SECRET` strictly to itself. `m-dash` never signs or symmetrically verifies `m-stash` HS256 JWTs directly.
+- **Creators (`m-stash` builders):** Sign into **m-dash Studio** (`/studio`) with their `m-stash` builder account. Studio relays control-plane actions statelessly to `{MSTASH_API_URL}/v1/builder/*`—never storing passwords, builder tokens, or `sk_` secrets.
+- **Games (`m-stash` apps):** Clicking **+ New Game** provisions an isolated `m-stash` tenant with its own publishable key (`pk_…`), browser-origin allowlist, one-time server secret (`sk_…`), and tailored `integration.md` for AI coding agents.
+- **Players (`m-stash` app members):** Sign up against a specific game's `pk_…`. `m-dash` verifies `(pk_, bearer)` live via `GET /v1/auth/verify`, caches verdicts strictly within token expiry (`60s` for players, `10s` for privileged roles), and scopes every score, room, message, and channel subscription to the verified `(appId, uid)`.
 
 ---
 
-## 2. Authentication & Identity Bridge
+## One Client Across HTML, TypeScript, React, & Vue
 
-### 2.1 How `m-stash` Tokens Work Today
+Drop one `<script>` tag into your game's `index.html`:
 
-`m-stash` verifies bearer tokens at `GET /v1/auth/verify` (`application.go:94`, `auth.go:322`):
+```html
+<script
+  src="https://m-dash.example/mdash-embed.js"
+  data-app-key="pk_…"
+  data-persist="session"
+></script>
+```
 
-- **Required request headers:**
-  - `X-M-Stash-App: pk_...` (validated by `resolveApp` against `_m_stash_apps`)
-  - `Authorization: Bearer <jwt>` (validated by `authenticate` with HS256, `iss`, `aud`, `exp`, `uid == sub`, `claims.appId == app._id`, and `privilegedTokenCurrent` for `admin`/`builder`/`operator`)
-- **Success response (`200 OK`):**
-  ```json
-  {
-    "active": true,
-    "claims": {
-      "sub": "674a...",
-      "uid": "674a...",
-      "appId": "6749...",
-      "email": "player@example.com",
-      "role": "user",
-      "iss": "m-stash",
-      "aud": ["m-stash"],
-      "jti": "674b...",
-      "issuedAt": 1732900000,
-      "expiresAt": 1733504800
-    }
-  }
-  ```
+It synchronously initializes two framework-neutral globals:
 
-### 2.2 Verification Flow in `m-dash`
+- `window.mStash` — `signup`, `login`, `logout`, `me.*` (private saves), `shared.*` (app-wide config), `public.*`
+- `window.mDash` — `boards.*`, `rooms.*`, `chat.*`, `presence.*`, `live()`, `connect()`, `disconnect()` (automatically resetting active WebSockets on `mStash.logout()` or account switch)
 
-1. **Extract credentials:**
-   - **REST / SSE:** Read `X-M-Stash-App` header (or `?app=` for browser `EventSource`, matching `m-stash`) and `Authorization: Bearer <token>`. (Note: `EventSource` cannot set custom headers; support `?app=pk_...` + a short-lived `?ticket=` obtained via `POST /v1/live/ticket` so raw JWTs never appear in query strings or proxy logs.)
-   - **WebSocket (`GET /v1/ws?app=pk_...`):** Accept the upgrade with `app=pk_...`, then require an initial `auth` client frame `{ "op": "auth", "app": "pk_...", "token": "<jwt>" }` within 5 seconds before any other frame is processed. This keeps JWTs out of URLs/logs while keeping standard browser `new WebSocket(...)` zero-dependency.
-2. **Verify against `m-stash` (`GET /v1/auth/verify`):**
-   - Compute cache key: `sha256(app_pk + "\0" + token)`.
-   - On cache hit (where `now < min(cached_until, claims.expires_at)`), return cached `VerifiedPlayer` immediately.
-   - Cache TTL policy:
-     - `role == "user"`: cache for `min(60s, exp - now)` (plus optional JTI blacklist/eviction).
-     - `role == "admin"` (or other privileged roles): cache for `min(10s, exp - now)` so `m-stash`'s `CredentialsChangedAt` owner-revocation check propagates promptly.
-   - On cache miss, call `GET {MSTASH_API_URL}/v1/auth/verify` with `X-M-Stash-App` and `Authorization: Bearer <token>` (timeout: 3s).
-   - Never log the bearer token or cache key unhashed.
-3. **Resolve player display handle (`username` / `displayName`):**
-   - `Claims` does **not** include the player's `username`; `email` must **never** be exposed to other players in leaderboards, rooms, or chat.
-   - On first sight of `(appId, uid)` (or when display cache expires, e.g. 5m TTL), `m-dash` calls `GET {MSTASH_API_URL}/v1/me/namespace` using the caller's token and extracts:
-     - `data.slug` -> `username` (immutable handle in `m-stash`)
-     - `data.displayName` -> `displayName`
-     - `data.avatarURL` -> `avatarUrl`
-   - Store this in an in-memory profile cache keyed by `(appId, uid)`. If a user is an app `admin` without a personal namespace (`404` on `/v1/me/namespace`), assign `username: "admin"`, `displayName: "Admin"`.
+### Plain HTML
 
-### 2.3 Trusted Server-Side Writes (`writer: "server"`)
+```html
+<script src="http://localhost:8090/mdash-embed.js" data-app-key="pk_…" data-persist="session"></script>
+<script type="module">
+  await mStash.signup({ email: "ada@example.com", password: "correct-horse-battery", username: "ada" });
+  await mDash.boards.submit("weekly", 1840, { ship: "manta" });
 
-For anti-cheat leaderboards or authoritative match awards, a game's backend needs to write scores without pretending to be a player. **`m-dash` deliberately holds no m-stash secret of its own** — it is a pure verifier. Trusted writes therefore use a privileged *m-stash identity*, verified live on every call:
+  const room = await mDash.rooms.quickMatch({ mode: "duel", maxPlayers: 2 });
+  room.on("state", ({ state }) => render(state));
+  room.on("chat", (msg) => renderChat(msg));
+  await room.chat("glhf");
+</script>
+```
 
-- **Works today with zero `m-stash` changes, zero stored secrets:** Authenticate the game backend using the app's **admin** m-stash login (a normal 7-day bearer token with `claims.role == "admin"`). `m-dash` accepts `admin`/`service`/`builder`/`operator` as privileged for that `appId` via [`VerifiedPlayer::is_privileged()`](src/auth.rs), scopes the write to the verified `claims.appId`, and requires an explicit `userId`. The same `GET /v1/auth/verify` round-trip that authorizes players authorizes the backend — there is no second credential system to leak or rotate.
-- **Why not an `sk_` secret key?** m-stash's `sk_` is *mutation-only* and is validated **only inside m-stash** on `/v1/shared/resources` writes (`matchesAppSecret`); there is no endpoint for a third party like `m-dash` to verify someone else's `sk_`, and `GET /v1/auth/verify` only accepts HS256 **user JWTs**. Rather than embed a shared secret in `m-dash` (which would reintroduce exactly the cross-service secret the architecture avoids), trusted writes ride the admin identity. See [blog-mstash-auth.md](blog-mstash-auth.md) for the full rationale — why the "missing secret" is a security feature, not a gap.
-- **Optional future `m-stash` addition:** a `POST /v1/auth/verify-secret` endpoint (accepting `Authorization: Bearer sk_...`, calling `matchesAppSecret`, returning `{ active: true, claims: { role: "service", appId } }`) would let `m-dash` verify `sk_` tokens exactly like JWTs — still without `m-dash` ever storing the secret. The `"service"` role is already whitelisted, so no `m-dash` change beyond routing would be needed.
+### TypeScript, React, & Vue (Typed Globals, Zero npm Packages)
 
-### 2.4 Recommended Future `m-stash` Enhancements (Non-Blocking)
+Save `mdash.d.ts` into your `src/` folder (`curl -fsSL http://localhost:8090/mdash.d.ts -o src/mdash.d.ts`). It declares `window.mStash` and `window.mDash` globally with generic state types:
 
-1. **EdDSA (Ed25519) + `GET /.well-known/jwks.json`:** Allows `m-dash` to verify member JWTs locally with zero HTTP round-trip, keeping `/v1/auth/verify` only as a fallback or for privileged revocation checks.
-2. **Guest Accounts (`POST /v1/auth/guest`):** Provisions a `kind: "guest"` user + personal namespace in `m-stash` with a random handle (e.g. `player-7f3a`) so players can play immediately and later link email/GitHub/Google via `/v1/me/identities` without changing `uid`.
-3. **App Limits Exposure:** Expose `{ sandbox: bool, active: bool }` on `/v1/auth/verify` (or an internal `/v1/internal/apps/{pk}` endpoint) so `m-dash` can automatically apply tighter room/connection/message quotas to `m-stash` sandbox tenants.
+```tsx
+// React example (with <script src=".../mdash-embed.js" ...> in index.html)
+import { useEffect, useState } from "react";
+
+interface DuelState { turn: number; winner?: string }
+
+export function DuelArena() {
+  const [state, setState] = useState<DuelState>({ turn: 0 });
+
+  useEffect(() => {
+    let activeRoom: Awaited<ReturnType<typeof window.mDash.rooms.quickMatch<DuelState>>> | null = null;
+    let off: (() => void) | null = null;
+
+    window.mDash.rooms
+      .quickMatch<DuelState>({ mode: "duel", maxPlayers: 2, initialState: { turn: 0 } })
+      .then((room) => {
+        activeRoom = room;
+        setState(room.state);
+        off = room.on("state", (next) => setState(next.state));
+      });
+
+    return () => {
+      off?.();
+      activeRoom?.leave().catch(() => {});
+    };
+  }, []);
+
+  return <div>Turn {state.turn}</div>;
+}
+```
+
+*(Vue `<script setup lang="ts">`, TypeScript, and ES Module quickstarts are built right into **m-dash Studio** under **1-Tag Embed & AI Kit**.)*
+
+### ES Module Alternative (Deno, Node 18+, Bundlers)
+
+```js
+import { createClient } from "https://m-stash.example/mstash.js";
+import { createDash } from "https://m-dash.example/mdash.js";
+
+const stash = createClient({ api: "https://m-stash.example", app: "pk_…" });
+const dash = createDash({ url: "https://m-dash.example", app: "pk_…", stash });
+```
 
 ---
 
-## 3. MongoDB Data Model & Indexes (`m_dash` Database)
+## Core Capabilities & MongoDB Guarantees
 
-All collections live in `m_dash`. Every document carries `appId: String` (the 24-char hex `ObjectID` from `claims.appId`). Every query and index starts with `appId`.
-
-### 3.1 `board_configs` (Leaderboard Definitions)
-
-Optional configuration per `(appId, board)`. If absent when a score is submitted, `m-dash` uses sensible defaults (`order: "desc"`, `mode: "best"`, `writer: "client"`, `reset: "never"`), unless `MDASH_REQUIRE_BOARD_CONFIG=true` is set.
-
-```json
-{
-  "_id": "ObjectId",
-  "appId": "6749...",
-  "board": "weekly",
-  "order": "desc",          // "desc" (high score) | "asc" (speedrun / golf)
-  "mode": "best",           // "best" ($max/$min) | "sum" ($inc) | "latest" ($set)
-  "writer": "client",       // "client" (any user writes own uid) | "server" (admin/service only)
-  "reset": "weekly",        // "never" | "daily" | "weekly" | "monthly"
-  "retainPeriods": 4,       // how many past periods to keep before TTL reaps them
-  "minScore": 0,            // optional sanity bounds
-  "maxScore": 1000000,
-  "updatedAt": "ISODate"
-}
-```
-
-**Indexes:**
-- `{ appId: 1, board: 1 }` — `unique: true`
-
-### 3.2 `scores` (Leaderboard Entries)
-
-One document per `(appId, board, period, userId)`.
-
-```json
-{
-  "_id": "ObjectId",
-  "appId": "6749...",
-  "board": "weekly",
-  "period": "2026-W49",     // "all" for never | "2026-11-30" for daily | "2026-W49" for weekly | "2026-11" for monthly
-  "userId": "674a...",
-  "username": "ada",
-  "displayName": "Ada",
-  "score": 1840.0,          // f64 or i64 (stored consistently as BSON Double or Int64; use Int64 or Double cleanly — prefer f64/Double or explicit numeric)
-  "meta": { "character": "knight" }, // optional small JSON <= 512 bytes
-  "updatedAt": "ISODate",
-  "expiresAt": "ISODate"    // omitted when reset == "never"
-}
-```
-
-**Indexes:**
-- `{ appId: 1, board: 1, period: 1, userId: 1 }` — `unique: true`
-- `{ appId: 1, board: 1, period: 1, score: -1, updatedAt: 1 }` — top-N descending + rank count
-- `{ appId: 1, board: 1, period: 1, score: 1, updatedAt: 1 }` — top-N ascending + rank count
-- `{ expiresAt: 1 }` — TTL `expireAfterSeconds: 0`
-
-**Atomic Update Semantics:**
-- `mode == "best"` & `order == "desc"`: `updateOne(filter, { $max: { score }, $set: { username, displayName, meta, updatedAt, expiresAt }, $setOnInsert: { appId, board, period, userId } }, upsert: true)`
-- `mode == "best"` & `order == "asc"`: same with `$min: { score }`.
-- `mode == "sum"`: `$inc: { score: delta }`.
-- `mode == "latest"`: `$set: { score }`.
-- **Rank Query (index-only count):**
-  - For `desc`: `countDocuments({ appId, board, period, $or: [{ score: { $gt: myScore } }, { score: myScore, updatedAt: { $lt: myUpdatedAt } }] }) + 1`
-  - For `asc`: invert `$gt` -> `$lt`.
-
-### 3.3 `rooms` (Lobbies, Matchmaking, & Shared Room State)
-
-```json
-{
-  "_id": "ObjectId",
-  "appId": "6749...",
-  "code": "ABCD",           // 4-6 char uppercase unambiguous alphanumeric (no 0/O/1/I)
-  "mode": "duel",           // developer-defined matchmaking bucket
-  "visibility": "public",   // "public" (discoverable/quickMatch) | "private" (code-only)
-  "status": "open",         // "open" | "playing" | "closed"
-  "hostId": "674a...",
-  "maxPlayers": 4,
-  "memberCount": 2,         // maintained atomically alongside members[]
-  "members": [
-    { "userId": "674a...", "username": "ada", "displayName": "Ada", "joinedAt": "ISODate" },
-    { "userId": "674c...", "username": "bob", "displayName": "Bob", "joinedAt": "ISODate" }
-  ],
-  "writePolicy": "any",     // "any" (any member can CAS state) | "host" (only hostId can CAS state)
-  "state": { "turn": "bob", "board": [0, 1, 0] }, // max 32 KB serialized JSON
-  "stateVersion": 12,       // monotonically incremented on every state write
-  "createdAt": "ISODate",
-  "updatedAt": "ISODate",
-  "expiresAt": "ISODate"    // sliding TTL (e.g. now + 30m on activity; 5m after empty/closed)
-}
-```
-
-**Indexes:**
-- `{ appId: 1, code: 1 }` — `unique: true`
-- `{ appId: 1, visibility: 1, status: 1, mode: 1, memberCount: 1, createdAt: 1 }` — quick-match & lobby browser
-- `{ appId: 1, "members.userId": 1 }` — find rooms a player belongs to
-- `{ expiresAt: 1 }` — TTL `expireAfterSeconds: 0`
-
-**Race-Free Join & Quick-Match:**
-- **Join by code:**
-  ```js
-  findOneAndUpdate(
-    {
-      appId,
-      code,
-      status: { $ne: "closed" },
-      "members.userId": { $ne: uid },
-      $expr: { $lt: ["$memberCount", "$maxPlayers"] }
-    },
-    {
-      $push: { members: memberDoc },
-      $inc: { memberCount: 1 },
-      $set: { updatedAt: now, expiresAt: now + roomTTL }
-    },
-    { returnDocument: "after" }
-  )
-  ```
-  *(If the caller is already in `members`, handle idempotently by returning the current room document instead of erroring.)*
-- **Quick-match:** Same `findOneAndUpdate` sorted by `{ createdAt: 1 }` against `{ appId, visibility: "public", status: "open", mode, "members.userId": { $ne: uid }, $expr: { $lt: ["$memberCount", "$maxPlayers"] } }`. If `None`, atomically create a new room with `memberCount: 1`.
-- **Host migration on leave:** If `hostId == uid` leaves and `members` is non-empty, promote `members[0].userId` to `hostId`. If `memberCount == 0`, set `status: "closed"` and `expiresAt: now + 60s`.
-- **State CAS write:**
-  Filter includes `{ appId, code, "members.userId": uid, stateVersion: expectedVersion }` (plus `hostId: uid` when `writePolicy == "host"`). Update applies `{ $set: { state, updatedAt, expiresAt }, $inc: { stateVersion: 1 } }`. Zero match -> `409 Conflict` with current `{ state, stateVersion }`.
-
-### 3.4 `messages` (Chat & System Room Events)
-
-```json
-{
-  "_id": "ObjectId",
-  "appId": "6749...",
-  "channel": "room:ABCD",   // "global" | "lobby:<id>" | "room:<CODE>" | "dm:<minUid>:<maxUid>"
-  "senderId": "674a...",
-  "senderName": "ada",
-  "kind": "chat",           // "chat" | "system"
-  "text": "gg!",            // validated <= 500 UTF-8 chars, trimmed
-  "createdAt": "ISODate",
-  "expiresAt": "ISODate"
-}
-```
-
-**Indexes:**
-- `{ appId: 1, channel: 1, _id: -1 }` — fast recent history & cursor pagination
-- `{ expiresAt: 1 }` — TTL `expireAfterSeconds: 0` (24h for rooms, 7d for global/dm)
-
-### 3.5 `presence` (Online & Room Presence)
-
-```json
-{
-  "_id": "ObjectId",
-  "appId": "6749...",
-  "userId": "674a...",
-  "username": "ada",
-  "status": "in_game",      // "online" | "away" | "in_game"
-  "roomCode": "ABCD",       // optional
-  "meta": { "map": "dust" },// optional <= 256 bytes
-  "instanceId": "dash-01",
-  "updatedAt": "ISODate",
-  "expiresAt": "ISODate"    // now + 45s; renewed by server heartbeat while WS/SSE active
-}
-```
-
-**Indexes:**
-- `{ appId: 1, userId: 1 }` — `unique: true`
-- `{ appId: 1, status: 1, updatedAt: -1 }`
-- `{ expiresAt: 1 }` — TTL `expireAfterSeconds: 0`
-
-### 3.6 `signals` (Multi-Node Ephemeral WebRTC Handshake Bus)
-
-Used only for relaying `offer` / `answer` / `ice` across multiple `m-dash` instances without Redis. If target peer is connected to the *same* `m-dash` instance, optionally short-circuit in memory or always route through `signals` (sub-10ms on local replica set) for uniform ordering.
-
-```json
-{
-  "_id": "ObjectId",
-  "appId": "6749...",
-  "roomCode": "ABCD",
-  "from": "674a...",
-  "to": "674c...",
-  "payload": { "kind": "offer", "sdp": "..." }, // max 16 KB
-  "createdAt": "ISODate",
-  "expiresAt": "ISODate"    // now + 15s
-}
-```
-
-**Indexes:**
-- `{ expiresAt: 1 }` — TTL `expireAfterSeconds: 0`
+- **Leaderboards (`board_configs`, `scores`):** Atomic `$max`, `$min`, `$inc`, or `$set` score upserts; `never`, `daily`, `weekly` (true ISO-8601 week), and `monthly` periods with automatic TTL expiration; `client` vs. privileged `server` (`role: "admin"`) write policies; index-backed `top`, `me`, `around`, and opt-in `publicTop` queries.
+- **Rooms & Matchmaking (`rooms`):** Unambiguous room codes, capacity-safe `$expr` atomic joins, FIFO `quick-match`, aggregation-pipeline host migration on leave, host kick with automatic channel eviction via `rooms` collection pre-images (`changeStreamPreAndPostImages`), and `stateVersion` CAS updates (`409 version_conflict` on stale writes).
+- **Chat & Presence (`messages`, `presence`):** Global, `lobby:{mode}`, `room:{code}`, and canonical `dm:{minUid}:{maxUid}` channels with strict subscribe/read/write authorization, rate limits, cursor history, and 45-second presence leases.
+- **Single-Stream Real-Time Engine (`stream.rs`, `hub.rs`):** Exactly **one** MongoDB Change Stream per `m-dash` process watches `rooms`, `scores`, `messages`, `presence`, `signals`, and `ephemeral` (5s TTL cross-node broadcast relay), fanning out through bounded `mpsc::channel(256)` queues so slow clients never stall the watcher.
+- **WebSocket + Ticketed SSE + WebRTC Signaling:** First-frame WebSocket auth (`GET /v1/ws?app=pk_…`), single-use 30s SSE tickets (`POST /v1/live/ticket` + `GET /v1/live`) with bounded per-channel `Last-Event-ID` replay, and targeted peer-to-peer `rtc.signal` relay so 30–60 Hz game physics stay on WebRTC DataChannels.
 
 ---
 
-## 4. Real-Time Engine & MongoDB Change-Stream Fan-Out
+## HTTP & WebSocket API Summary
 
-### 4.1 Architecture Rules
+### Studio & SDK
+- `GET /`, `GET /studio` — Embedded **m-dash Studio** web UI
+- `GET /mdash-embed.js` — Self-contained one-tag browser embed (`window.mStash` + `window.mDash`)
+- `GET /mdash.js`, `GET /mdash.d.ts` — ES Module client and full TypeScript declarations
+- `GET /.well-known/m-dash.json`, `GET /v1/studio/config` — Service & upstream discovery
+- `GET /v1/studio/integration.md?app=pk_…&name=…` — Tailored AI coding agent guide
+- `/v1/studio/auth/{signup,login}`, `/v1/studio/me`, `/v1/studio/apps`, `/v1/studio/apps/claim`, `/v1/studio/apps/{id}`, `/v1/studio/apps/{id}/{owner,rotate-secret,pulse}` — Stateless Studio control-plane bridge
 
-1. **One Change Stream per `m-dash` process** (on `m_dash` database), **never** one change stream per client.
-2. Open with `FullDocumentOption::UpdateLookup` and `FullDocumentBeforeChangeOption::WhenAvailable` (useful for detecting room kicks/leaves).
-3. Pipeline filter restricts events to `ns.coll` in `["rooms", "scores", "messages", "presence", "signals"]` and `operationType` in `["insert", "update", "replace", "delete"]`.
-4. Maintain an in-memory `Hub`:
-   - `channels: DashMap<(String /* appId */, String /* channel */), DashMap<ConnId, mpsc::Sender<ServerEvent>>>`
-   - `user_conns: DashMap<(String /* appId */, String /* userId */), Vec<ConnId>>`
-   - Bounded per-connection `mpsc::channel(256)` so a slow client never stalls the change-stream reader! On `TrySendError::Full`, drop non-critical frames or disconnect slow consumers with `slow_consumer`.
+### Gameplay Runtime (`X-M-Stash-App: pk_…` + `Authorization: Bearer <jwt>`)
+- **Leaderboards:** `PUT|GET /v1/boards/{board}/config`, `POST /v1/boards/{board}/scores`, `GET /v1/boards/{board}/{top,me,around}`, `GET /v1/public/boards/{board}/top?app=pk_…`
+- **Rooms:** `POST|GET /v1/rooms`, `POST /v1/rooms/quick-match`, `GET /v1/rooms/{code}`, `POST /v1/rooms/{code}/{join,leave,kick,status}`, `PUT /v1/rooms/{code}/state`
+- **Chat & Presence:** `GET|POST /v1/chat/{channel}/messages`, `PUT|GET /v1/presence`
+- **Real-Time:** `POST /v1/live/ticket`, `GET /v1/live?app=pk_…&ticket=sse_…`, `GET /v1/ws?app=pk_…`
+- **Operations:** `GET /healthz`, `GET /readyz`, `GET /metrics`
 
-### 4.2 Change-Stream Event Mapping
-
-| Collection | Operation | Target Hub Channel(s) | Event Name |
-| --- | --- | --- | --- |
-| `rooms` | `insert` | `room:{code}` (creator) + `lobby:{mode}` (if `visibility == "public"`) | `room.created` |
-| `rooms` | `update` / `replace` | `room:{code}` + (if `visibility == "public"` & metadata changed) `lobby:{mode}` | `room.state` / `room.members` |
-| `rooms` | `delete` | `room:{code}` + `lobby:{mode}` | `room.closed` |
-| `scores` | `insert` / `update` | `board:{board}` | `board.score` |
-| `messages` | `insert` | `{channel}` (e.g. `room:ABCD`, `global`, `dm:...`) | `chat.message` |
-| `presence` | `insert` / `update` / `delete` | `presence:{appId}` or `room:{roomCode}` | `presence.update` |
-| `signals` | `insert` | `user:{to}` (direct delivery only to target `uid`) | `rtc.signal` |
-
-### 4.3 Channel Authorization Matrix (Enforced on Subscribe AND Membership Removal)
-
-| Channel Pattern | Who May Subscribe | Enforcement |
-| --- | --- | --- |
-| `global` | Any verified user in `appId` | `claims.appId == channel.appId` |
-| `lobby:{mode}` | Any verified user in `appId` | `claims.appId == channel.appId` |
-| `board:{name}` | Any verified user in `appId` | `claims.appId == channel.appId` |
-| `presence` | Any verified user in `appId` | `claims.appId == channel.appId` |
-| `user:{uid}` | Only the user whose `claims.uid == uid` | Exact `uid` match |
-| `dm:{a}:{b}` | Only `claims.uid == a` or `claims.uid == b` | Canonical sorted pair check |
-| `room:{code}` | Only current members of `rooms` `(appId, code)` | DB membership check on subscribe; auto-unsubscribed on leave/kick |
-
-### 4.4 Ephemeral vs. Durable Data Rule (WebRTC Guidance)
-
-| Update Frequency / Durability | Path |
-| --- | --- |
-| Survives refresh / account-bound (inventory, currency, profiles) | `m-stash` (`/v1/me/resources`, `/v1/shared/resources`) |
-| Turn-based state, room joins, chat, leaderboards (~<= 2 Hz) | `m-dash` + MongoDB Change Stream |
-| 20–60 Hz action frames (positions, physics, voice/video) | WebRTC DataChannel (using `m-dash` `rtc.signal` for handshake only) |
-
-*(Note: Developer brings their own TURN server such as Cloudflare Calls, Twilio, or coturn when symmetric NAT traversal is required.)*
-
----
-
-## 5. HTTP & WebSocket API Specification
-
-All HTTP routes require `X-M-Stash-App: pk_...` and `Authorization: Bearer <jwt>` (except `/healthz`, `/readyz`, `/metrics`, and public read endpoints where enabled).
-
-### 5.1 REST Endpoints
-
-#### Leaderboards
-- `PUT /v1/boards/{board}/config` — *(Admin/Service only)* Upsert `board_configs` (`order`, `mode`, `writer`, `reset`, `retainPeriods`, `minScore`, `maxScore`).
-- `GET /v1/boards/{board}/config` — Read board configuration (returns effective defaults if unconfigured).
-- `POST /v1/boards/{board}/scores` — Submit score `{ "score": 1840, "meta": {...}, "userId"?: "..." }`.
-  - If `writer == "client"`: `userId` is **ignored** and forced to `claims.uid`.
-  - If `writer == "server"`: requires `claims.role == "admin" | "service"` and explicit `userId`.
-  - Returns `{ entry, rank, improved }`.
-- `GET /v1/boards/{board}/top?period=current&limit=20&cursor=...` — Top N entries (`limit` 1..100).
-- `GET /v1/boards/{board}/me?period=current` — Caller's entry + 1-based `rank` + `totalEntries`.
-- `GET /v1/boards/{board}/around?period=current&radius=5` — Caller's neighbors (`radius` 1..25) above and below.
-- `GET /v1/public/boards/{board}/top?app=pk_...&limit=20` — Anonymous public read (when board is public).
-
-#### Rooms & Matchmaking
-- `POST /v1/rooms` — Create room `{ "mode": "duel", "visibility": "public"|"private", "maxPlayers": 4, "writePolicy": "any"|"host", "state": {...} }`. Auto-joins creator as `hostId`.
-- `GET /v1/rooms?mode=duel&limit=20` — List `public` + `open` rooms in `appId`.
-- `POST /v1/rooms/quick-match` — `{ "mode": "duel", "maxPlayers": 2, "initialState"?: {...} }`. Atomically joins oldest open public room or creates one.
-- `GET /v1/rooms/{code}` — Read room (members only; or public metadata if `visibility == "public"`).
-- `POST /v1/rooms/{code}/join` — Atomic join.
-- `POST /v1/rooms/{code}/leave` — Leave room (migrates host or closes room).
-- `POST /v1/rooms/{code}/kick` — *(Host only)* `{ "userId": "..." }`.
-- `PUT /v1/rooms/{code}/state` — `{ "state": {...}, "ifVersion": 12 }`. Optimistic CAS update -> `200 { state, stateVersion }` or `409 Conflict`.
-- `POST /v1/rooms/{code}/status` — *(Host only)* `{ "status": "open" | "playing" | "closed" }`.
-
-#### Chat
-- `GET /v1/chat/{channel}/messages?limit=50&before=<objectId>` — Cursor-paginated history (enforces channel authorization).
-- `POST /v1/chat/{channel}/messages` — `{ "text": "..." }` (rate-limited, <= 500 chars).
-
-#### Presence & Live
-- `PUT /v1/presence` — `{ "status": "online"|"away"|"in_game", "roomCode"?: "ABCD", "meta"?: {...} }`.
-- `GET /v1/presence?users=uid1,uid2,...` — Batch lookup up to 100 `userId`s in `appId`.
-- `POST /v1/live/ticket` — Issues a 30s single-use SSE ticket (`sse_...`) bound to `(appId, uid, channels)` so `EventSource` never leaks JWTs in query strings.
-- `GET /v1/live?app=pk_...&ticket=sse_...` — Server-Sent Events stream with `id:` event IDs and `Last-Event-ID` support.
-
-#### Operations
-- `GET /healthz` — Liveness (`200 OK`).
-- `GET /readyz` — Checks MongoDB ping + change-stream active + `m-stash` reachability.
-- `GET /metrics` — Prometheus metrics (bearer-protected via `MDASH_METRICS_TOKEN`, matching `m-stash`).
-
-### 5.2 WebSocket Wire Protocol (`GET /v1/ws?app=pk_...`)
-
-JSON text frames (compact, debuggable, zero-build browser friendly):
-
-**Client -> Server:**
+### WebSocket JSON Frames (`GET /v1/ws?app=pk_…`)
 ```json
 { "id": "1", "op": "auth", "app": "pk_...", "token": "<jwt>" }
 { "id": "2", "op": "sub", "channels": ["room:ABCD", "board:weekly"] }
@@ -408,214 +190,48 @@ JSON text frames (compact, debuggable, zero-build browser friendly):
 { "op": "ping" }
 ```
 
-**Server -> Client:**
-```json
-{ "op": "ack", "id": "1", "ok": true, "data": { "uid": "674a...", "username": "ada" } }
-{ "op": "err", "id": "4", "code": "version_conflict", "error": "Room state changed", "data": { "stateVersion": 13, "state": {...} } }
-{ "op": "event", "channel": "room:ABCD", "event": "room.state", "data": { "stateVersion": 13, "state": {...}, "by": "674c..." } }
-{ "op": "event", "channel": "user:674c...", "event": "rtc.signal", "data": { "code": "ABCD", "from": "674a...", "payload": {...} } }
-{ "op": "pong" }
-```
-
-*Note on `room.broadcast`:* Ephemeral in-room relay (cursor, emote, typing) without MongoDB persistence—rate-limited per socket (e.g. 20 msg/sec) and only relayed to subscribers currently on `room:{code}` (local node immediately; cross-node optional via a 5s TTL `ephemeral` collection or single-node room pinning).
-
 ---
 
-## 6. Rust Project Layout & Crates
-
-```text
-m-dash/
-├── Cargo.toml
-├── Cargo.lock
-├── .env.example
-├── .dockerignore
-├── .gitignore
-├── Dockerfile
-├── docker-compose.yml
-├── docker-compose.mock.yml
-├── README.md
-├── dev/
-│   └── mock-mstash.py   # Lightweight mock auth server for standalone Compose testing
-└── src/
-    ├── main.rs          # Boot, config, MongoDB indexes, Change Stream task, Axum server + graceful shutdown
-    ├── config.rs        # Env parsing & validation
-    ├── error.rs         # Unified HTTP + WS error codes mapped cleanly to JSON
-    ├── auth.rs          # m-stash /v1/auth/verify & /v1/me/namespace client + TTL cache + Axum extractors
-    ├── db.rs            # Mongo client setup, index creation, pre-image config, wire sanitization
-    ├── hub.rs           # In-memory channel subscriptions, SSE replay buffer, & backpressure-safe fan-out
-    ├── stream.rs        # Single MongoDB Change Stream watcher + resume token + Hub dispatch
-    ├── boards.rs        # Leaderboard config, atomic score upsert, top/me/around/public queries
-    ├── rooms.rs         # Create, join, quick-match, leave, kick, CAS state, host migration
-    ├── chat.rs          # Channel auth, message persistence, cursor pagination
-    ├── presence.rs      # Presence heartbeat leases & batch query
-    ├── ws.rs            # WebSocket upgrade, auth timeout, frame dispatcher, keepalive
-    ├── sse.rs           # /v1/live/ticket & /v1/live SSE endpoint with Last-Event-ID replay
-    ├── limits.rs        # Bounded token-bucket rate limiter
-    ├── metrics.rs       # Prometheus counters/gauges
-    └── client.rs        # Static served client assets: /mdash.js and /mdash.d.ts
-```
-
-### `Cargo.toml` Dependencies
-
-```toml
-[dependencies]
-async-stream = "0.3"
-axum = { version = "0.8", features = ["ws", "macros"] }
-bson = "2"
-dashmap = "6"
-futures-util = "0.3"
-moka = { version = "0.12", features = ["future", "sync"] }
-mongodb = "3"
-rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-hex = "0.4"
-tokio = { version = "1", features = ["full"] }
-tower-http = { version = "0.6", features = ["cors", "trace", "limit"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-```
-
-### Docker & Local Quickstart
-
-With an existing `m-stash` server running (default `MSTASH_API_URL=http://host.docker.internal:4000`):
-
-```bash
-cp .env.example .env
-docker compose up --build
-```
-
-For standalone local testing without `m-stash` running, use the bundled mock auth override (accepts `X-M-Stash-App: pk_...` and tokens like `user:ada` or `admin:ops`):
-
-```bash
-docker compose -f docker-compose.yml -f docker-compose.mock.yml up --build
-```
-
-For local Cargo development:
-
-```bash
-cargo run
-```
-
-### Testing
-
-Unit tests run with no external services:
-
-```bash
-cargo test            # unit tests only (integration tests skip without MongoDB)
-```
-
-Integration tests boot the full Axum app plus an in-process mock `m-stash` against a
-MongoDB replica set and exercise concurrent quick-match pairing, room-state CAS `409`
-conflicts, cross-`appId` leaderboard isolation, server-writer privilege enforcement,
-WebSocket kick eviction via change-stream pre-images, and SSE `Last-Event-ID` replay.
-They are enabled by pointing `MDASH_TEST_MONGO_URI` at a replica set:
-
-```bash
-docker run -d --name mdash-mongo -p 37017:27017 mongo:8 mongod --replSet rs0 --bind_ip_all
-docker exec mdash-mongo mongosh --quiet --eval 'rs.initiate()'
-MDASH_TEST_MONGO_URI='mongodb://localhost:37017/?directConnection=true' cargo test
-```
-
-CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy -D warnings`,
-the full unit + integration suite against a MongoDB replica set, and a Docker build.
-
----
-
-## 7. Configuration & Limits
-
-### Environment Variables
+## Configuration & Safety Caps
 
 | Variable | Required | Default | Purpose |
 | --- | --- | --- | --- |
-| `MDASH_PORT` | No | `8090` | HTTP/WS listen port |
-| `MDASH_MONGO_URI` | Yes | — | Replica-set or sharded MongoDB URI |
-| `MDASH_MONGO_DB` | No | `m_dash` | Dedicated database name |
-| `MSTASH_API_URL` | Yes | — | Base URL of `m-stash` (e.g. `http://localhost:8080` or internal URL) |
-| `MDASH_ALLOWED_ORIGINS` | No | `*` (dev warning) | Comma-separated CORS / WS `Origin` allowlist |
-| `MDASH_VERIFY_CACHE_TTL` | No | `60s` | Max cache TTL for `user` token verification |
-| `MDASH_ADMIN_CACHE_TTL` | No | `10s` | Max cache TTL for `admin` token verification |
+| `MDASH_PORT` | No | `8090` | HTTP / WebSocket listen port |
+| `MDASH_MONGO_URI` | Yes | `mongodb://localhost:27017/?replicaSet=rs0` | MongoDB replica-set or sharded cluster URI |
+| `MDASH_MONGO_DB` | No | `m_dash` | Dedicated `m-dash` database name |
+| `MSTASH_API_URL` | Yes | `http://localhost:4000` | Upstream `m-stash` URL for server-to-server calls |
+| `MSTASH_PUBLIC_URL` | No | `MSTASH_API_URL` | Browser-facing `m-stash` URL stamped into `mdash-embed.js` when `MSTASH_API_URL` is container-internal |
+| `MDASH_ALLOWED_ORIGINS` | No | `*` | Comma-separated CORS allowlist (restrict in production) |
+| `MDASH_VERIFY_CACHE_TTL` | No | `60s` | Max verification cache TTL for regular players |
+| `MDASH_ADMIN_CACHE_TTL` | No | `10s` | Max verification cache TTL for privileged roles |
 | `MDASH_ROOM_TTL` | No | `30m` | Sliding TTL for active rooms |
-| `MDASH_CHAT_ROOM_TTL` | No | `24h` | TTL for room chat history |
-| `MDASH_CHAT_GLOBAL_TTL` | No | `168h` | TTL for global/DM chat history |
-| `MDASH_METRICS_TOKEN` | No | `""` | Bearer token guarding `/metrics` |
+| `MDASH_CHAT_ROOM_TTL` | No | `24h` | Retention TTL for room chat messages |
+| `MDASH_CHAT_GLOBAL_TTL` | No | `168h` | Retention TTL for global & DM chat messages |
+| `MDASH_METRICS_TOKEN` | No | `""` | Optional bearer token protecting `GET /metrics` |
+| `MDASH_REQUIRE_BOARD_CONFIG` | No | `false` | Require explicit `PUT /v1/boards/{board}/config` before score writes |
 
-### Hard Safety Caps (Preventing Abuse)
-
-- **WebSocket frame size:** max `64 KB`
-- **Room `state` payload:** max `32 KB` serialized JSON
-- **Chat message text:** max `500` UTF-8 chars; rate limit `10` messages / 10s per `(appId, uid)`
-- **WebRTC signal payload:** max `16 KB`; rate limit `30` signals / 10s per `(appId, uid)`
-- **Max players per room:** `64` (default `8`)
-- **Max concurrent WS connections per `(appId, uid)`:** `5`
-- **Max channel subscriptions per WS:** `20`
-- **Board `meta` payload:** max `512` bytes
+**Hard runtime bounds:** HTTP body `<= 128 KB`, WS frame `<= 64 KB`, room `state` `<= 32 KB`, WebRTC signal `<= 16 KB`, chat `<= 500` chars, board `meta` `<= 512 B`, presence `meta` `<= 256 B`, max `64` players/room, max `5` concurrent WS connections per `(appId, uid)`, max `20` subscriptions per socket.
 
 ---
 
-## 8. Client SDK (`mdash.js` & `mdash.d.ts`)
+## Testing & CI
 
-Mirrors `vibe_starter/mstash.js` — zero dependencies, works in browsers and Node 18+, and pairs directly with an `mstash` client instance:
+```bash
+# Fast pure-Rust unit suite (no external services needed)
+cargo test --lib
 
-```js
-import { createClient } from "https://m-stash.example/mstash.js";
-import { createDash } from "https://m-dash.example/mdash.js";
-
-const stash = createClient({ api: "https://m-stash.example", app: "pk_…" });
-await stash.login({ email, password });
-
-const dash = createDash({ url: "https://m-dash.example", app: "pk_…", stash });
-
-// Durable profile/save in m-stash
-await stash.me.update("save", "slot-1", {
-  title: "Slot 1",
-  visibility: "private",
-  data: { level: 4, coins: 220 },
-});
-
-// Ranked leaderboard in m-dash
-await dash.boards.submit("weekly", 1840);
-const { data: top } = await dash.boards.top("weekly", { limit: 10 });
-const { data: myRank } = await dash.boards.me("weekly");
-
-// Realtime room + WebRTC signaling in m-dash
-const room = await dash.rooms.quickMatch({ mode: "duel", maxPlayers: 2 });
-room.on("state", ({ state, stateVersion }) => render(state, stateVersion));
-room.on("chat", (msg) => appendChat(msg));
-room.on("signal", ({ from, payload }) => rtc.handleSignal(from, payload));
-
-await room.chat("glhf");
-await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });
-await room.signal(opponentUid, { kind: "offer", sdp });
+# Full end-to-end integration suite against a MongoDB 8 replica set
+docker run -d --rm --name mdash-mongo -p 37017:27017 mongo:8 mongod --replSet rs0 --bind_ip_all
+docker exec mdash-mongo mongosh --quiet --eval 'rs.initiate()'
+MDASH_TEST_MONGO_URI='mongodb://localhost:37017/?directConnection=true' cargo test --all-targets
 ```
 
-### Key SDK Guarantees
-- **Auto-reconnect with backoff** on WebSocket drop, automatically re-authenticating with the latest `stash.token` and re-subscribing active rooms/channels.
-- **SSE fallback via `dash.live(channels)`:** For `EventSource`/no-WebSocket environments, the SDK requests a single-use ticket (`POST /v1/live/ticket`) and opens `GET /v1/live`, returning a handle with `.on(event, fn)` and `.close()`.
-- **No manual `userId` plumbing:** The SDK never asks the developer to pass `userId` for score submission, chat sending, or room joins.
-- **Full TypeScript definitions (`mdash.d.ts`):** Distributed with `@ts-self-types="./mdash.d.ts"` and `X-TypeScript-Types`, matching `mstash.js` (`vibe_starter/mstash.d.ts`).
+CI ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml)) enforces `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, all unit and replica-set integration tests, and a clean multi-stage Docker build on every push.
 
 ---
 
-## 9. Phased Delivery & Verification Plan
+## Deep Dives
 
-### Phase 1 — Core Skeleton & Leaderboards
-- Boot `axum` + `mongodb` + `m-stash` `/v1/auth/verify` + `/v1/me/namespace` cache.
-- Implement `board_configs` and `scores` endpoints (`submit`, `top`, `me`, `around`, `public`).
-- **Verify:** Unit tests for rank ties, `$max`/`$min`/`$inc` modes, `writer: "server"` rejection for regular users, and cross-`appId` isolation.
+- **[The Live Layer](./blog-1.md)** — Why multiplayer games need a second backend, and how `m-dash` runs rooms, leaderboards, and fan-out on one MongoDB Change Stream with zero Redis.
+- **[One Script Tag, Zero Stored Secrets](./blog-2.md)** — How borrowed trust, `m-dash` Studio, and a framework-neutral browser embed eliminate both developer friction and cross-service credential blast radius.
 
-### Phase 2 — Rooms, Chat, & Change-Stream SSE
-- Implement `rooms` and `messages` CRUD + atomic CAS + quick-match.
-- Implement single-process MongoDB Change Stream watcher -> `Hub` -> `GET /v1/live` (SSE with `POST /v1/live/ticket`).
-- **Verify:** Concurrent quick-match integration test (e.g. 20 concurrent joins to `maxPlayers: 2` rooms -> exact pairs, zero overfill), CAS `409` test, unauthorized room-channel subscribe rejection.
-
-### Phase 3 — WebSocket, Presence, & WebRTC Signaling
-- Implement `/v1/ws` frame protocol, `presence` leases + heartbeats, and `signals` collection relay.
-- **Verify:** End-to-end 2-instance test (Client A on `m-dash-1`, Client B on `m-dash-2`, shared MongoDB): state updates, chat, presence expiry, and WebRTC offer/answer relay succeed across instances.
-
-### Phase 4 — SDK, Starter Game, & Optional `m-stash` Upgrades
-- Publish `mdash.js` + `mdash.d.ts` and a playable zero-build multiplayer starter (e.g. Tic-Tac-Toe or real-time P2P Pong).
-- Optional `m-stash` PRs: `POST /v1/auth/guest`, `POST /v1/auth/verify-secret` (`sk_...`), and EdDSA JWKS.
-- Optional `wasmtime` sandbox for authoritative server-tick rooms.

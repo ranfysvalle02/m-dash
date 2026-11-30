@@ -7,12 +7,13 @@ WORKDIR /src
 # Cache dependency compilation separately from application sources
 COPY Cargo.toml Cargo.lock* ./
 RUN mkdir -p src \
+    && echo '' > src/lib.rs \
     && echo 'fn main() {}' > src/main.rs \
     && cargo build --release \
     && rm -rf src
 
 COPY src ./src
-RUN touch src/main.rs && cargo build --release --locked 2>/dev/null || cargo build --release
+RUN touch src/lib.rs src/main.rs && (cargo build --release --locked 2>/dev/null || cargo build --release)
 
 FROM debian:bookworm-slim AS runtime
 

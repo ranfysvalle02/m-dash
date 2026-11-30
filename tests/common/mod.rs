@@ -9,15 +9,21 @@
 #![allow(dead_code)]
 
 use std::{
+    collections::HashMap,
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
 
-use axum::{Json, Router, http::HeaderMap, routing::get};
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    routing::{get, patch, post},
+};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
@@ -53,7 +59,8 @@ pub async fn setup() -> Option<TestCtx> {
         port: 0,
         mongo_uri,
         mongo_db: unique,
-        mstash_api_url: mstash_url,
+        mstash_api_url: mstash_url.clone(),
+        mstash_public_url: mstash_url,
         allowed_origins: "*".into(),
         verify_cache_ttl: Duration::from_secs(1),
         admin_cache_ttl: Duration::from_secs(1),
@@ -89,27 +96,207 @@ pub async fn setup() -> Option<TestCtx> {
     })
 }
 
-/// Minimal mock of the two m-stash endpoints m-dash calls, plus /healthz.
+#[derive(Clone, Default)]
+struct MockMStashState {
+    apps: Arc<Mutex<HashMap<String, (String, Value)>>>,
+}
+
+/// Minimal mock of m-stash player verification + builder control-plane endpoints.
 async fn spawn_mock_mstash() -> SocketAddr {
-    async fn verify(headers: HeaderMap) -> Json<Value> {
-        let (uid, app_id, role, _slug) = identity(&headers);
-        Json(json!({
-            "active": true,
-            "claims": {
-                "sub": uid,
-                "uid": uid,
-                "appId": app_id,
-                "role": role,
-                "iss": "m-stash-mock",
-                "aud": ["m-stash"],
-                "expiresAt": now_secs() + 3600,
+    async fn verify(
+        State(mock): State<MockMStashState>,
+        headers: HeaderMap,
+    ) -> (StatusCode, Json<Value>) {
+        let token = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or("");
+        if token == "trigger-500" {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "simulated upstream outage" })),
+            );
+        }
+        if token == "invalid-token" {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "invalid token" })),
+            );
+        }
+
+        let (uid, mut app_id, role, _slug) = identity(&headers);
+        let app_pk = headers
+            .get("X-M-Stash-App")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if let Ok(guard) = mock.apps.lock() {
+            for (id, (_owner, rec)) in guard.iter() {
+                if rec["publishableKey"].as_str() == Some(app_pk) {
+                    app_id = id.clone();
+                    break;
+                }
             }
-        }))
+        }
+        (
+            StatusCode::OK,
+            Json(json!({
+                "active": true,
+                "claims": {
+                    "sub": uid,
+                    "uid": uid,
+                    "appId": app_id,
+                    "role": role,
+                    "iss": "m-stash-mock",
+                    "aud": ["m-stash"],
+                    "expiresAt": now_secs() + 3600,
+                }
+            })),
+        )
     }
 
     async fn namespace(headers: HeaderMap) -> Json<Value> {
         let (_, _, _, slug) = identity(&headers);
         Json(json!({ "data": { "slug": slug, "displayName": slug, "avatarURL": null } }))
+    }
+
+    async fn manifest() -> Json<Value> {
+        Json(json!({
+            "apiVersion": "v1",
+            "service": "m-stash",
+            "capabilities": {
+                "builderSignup": { "enabled": true, "endpoint": "/v1/builder/auth/signup" },
+                "trySandbox": { "enabled": false, "endpoint": "/v1/try" }
+            }
+        }))
+    }
+
+    async fn builder_signup(Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+        let email = body["email"].as_str().unwrap_or("creator@example.com");
+        let id = hex24(email);
+        (
+            StatusCode::CREATED,
+            Json(json!({
+                "token": format!("builder:{email}"),
+                "builder": { "id": id, "email": email, "plan": "free", "operator": false }
+            })),
+        )
+    }
+
+    async fn create_app(
+        State(mock): State<MockMStashState>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        let Some(owner) = builder_owner(&headers) else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Builder credentials required" })),
+            );
+        };
+        let slug = body["slug"].as_str().unwrap_or("my-game");
+        let display_name = body["displayName"].as_str().unwrap_or(slug);
+        let app_id = hex24(&format!("{owner}:{slug}"));
+        let pk = format!("pk_studio_{}", &app_id[..12]);
+        let sk = format!("sk_studio_{}", &app_id[..16]);
+        let record = json!({
+            "id": app_id,
+            "slug": slug,
+            "displayName": display_name,
+            "publishableKey": pk,
+            "active": true,
+            "allowedOrigins": body.get("allowedOrigins").cloned().unwrap_or_else(|| json!([]))
+        });
+        mock.apps
+            .lock()
+            .unwrap()
+            .insert(app_id, (owner, record.clone()));
+        (
+            StatusCode::CREATED,
+            Json(json!({ "data": record, "secretKey": sk, "admin": null })),
+        )
+    }
+
+    async fn list_apps(
+        State(mock): State<MockMStashState>,
+        headers: HeaderMap,
+    ) -> (StatusCode, Json<Value>) {
+        let Some(owner) = builder_owner(&headers) else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Builder credentials required" })),
+            );
+        };
+        let list: Vec<Value> = mock
+            .apps
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(o, _)| o == &owner)
+            .map(|(_, r)| r.clone())
+            .collect();
+        (StatusCode::OK, Json(json!({ "data": list })))
+    }
+
+    async fn patch_app(
+        State(mock): State<MockMStashState>,
+        headers: HeaderMap,
+        Path(id): Path<String>,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        let Some(owner) = builder_owner(&headers) else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Builder credentials required" })),
+            );
+        };
+        let mut guard = mock.apps.lock().unwrap();
+        let Some((app_owner, rec)) = guard.get_mut(&id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Application not found" })),
+            );
+        };
+        if app_owner != &owner {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Application not found" })),
+            );
+        }
+        if let Some(origins) = body.get("allowedOrigins") {
+            rec["allowedOrigins"] = origins.clone();
+        }
+        (StatusCode::OK, Json(json!({ "data": rec.clone() })))
+    }
+
+    async fn app_usage(
+        State(mock): State<MockMStashState>,
+        headers: HeaderMap,
+        Path(id): Path<String>,
+    ) -> (StatusCode, Json<Value>) {
+        let Some(owner) = builder_owner(&headers) else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Builder credentials required" })),
+            );
+        };
+        let guard = mock.apps.lock().unwrap();
+        match guard.get(&id) {
+            Some((app_owner, _)) if app_owner == &owner => (
+                StatusCode::OK,
+                Json(json!({
+                    "data": {
+                        "users": 3,
+                        "records": 7,
+                        "limits": { "maxUsers": 1000, "maxRecords": 2000, "maxRecordBytes": 65536 }
+                    }
+                })),
+            ),
+            _ => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Application not found" })),
+            ),
+        }
     }
 
     async fn healthz() -> &'static str {
@@ -118,8 +305,14 @@ async fn spawn_mock_mstash() -> SocketAddr {
 
     let router = Router::new()
         .route("/healthz", get(healthz))
+        .route("/.well-known/m-stash.json", get(manifest))
         .route("/v1/auth/verify", get(verify))
-        .route("/v1/me/namespace", get(namespace));
+        .route("/v1/me/namespace", get(namespace))
+        .route("/v1/builder/auth/signup", post(builder_signup))
+        .route("/v1/builder/apps", get(list_apps).post(create_app))
+        .route("/v1/builder/apps/{id}", patch(patch_app))
+        .route("/v1/builder/apps/{id}/usage", get(app_usage))
+        .with_state(MockMStashState::default());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -127,6 +320,14 @@ async fn spawn_mock_mstash() -> SocketAddr {
         axum::serve(listener, router).await.unwrap();
     });
     addr
+}
+
+fn builder_owner(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer builder:"))
+        .map(|email| hex24(email.trim()))
 }
 
 fn now_secs() -> u64 {

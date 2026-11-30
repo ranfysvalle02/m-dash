@@ -110,6 +110,14 @@ pub async fn verify_token_with_mstash(
                 )
             })?;
 
+        if resp.status().is_server_error() {
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "auth_upstream_error",
+                format!("m-stash verify returned {}", resp.status()),
+            ));
+        }
+
         if !resp.status().is_success() {
             return Err(ApiError::unauthorized("Credentials rejected by m-stash"));
         }

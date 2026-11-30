@@ -502,6 +502,181 @@ async fn sse_replays_missed_events_via_last_event_id() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// 7. Upstream 5xx from m-stash maps to 502 Bad Gateway, while 401 stays 401.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn upstream_5xx_maps_to_502_while_invalid_token_is_401() {
+    let ctx = ctx_or_skip!();
+    let client = reqwest::Client::new();
+
+    let upstream_fail = req(
+        &client,
+        Method::POST,
+        &ctx.base,
+        "/v1/boards/weekly/scores",
+        APP_A,
+        "trigger-500",
+    )
+    .json(&json!({ "score": 100 }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(upstream_fail.status(), 502);
+    let body: Value = upstream_fail.json().await.unwrap();
+    assert_eq!(body["code"], "auth_upstream_error");
+
+    let unauthorized = req(
+        &client,
+        Method::POST,
+        &ctx.base,
+        "/v1/boards/weekly/scores",
+        APP_A,
+        "invalid-token",
+    )
+    .json(&json!({ "score": 100 }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(unauthorized.status(), 401);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Studio control plane provisions isolated games, serves 1-tag embed, and
+//    scopes live pulse telemetry strictly to the owning builder.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn studio_provisions_game_serves_embed_and_scopes_pulse() {
+    let ctx = ctx_or_skip!();
+    let client = reqwest::Client::new();
+
+    // Studio UI & one-tag embed script serve cleanly.
+    let ui_resp = client
+        .get(format!("{}/studio", ctx.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ui_resp.status(), 200);
+    let ui_html = ui_resp.text().await.unwrap();
+    assert!(ui_html.contains("m-dash Studio"));
+
+    let embed_resp = client
+        .get(format!("{}/mdash-embed.js", ctx.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(embed_resp.status(), 200);
+    let embed_js = embed_resp.text().await.unwrap();
+    assert!(embed_js.contains(&ctx.state.cfg.mstash_api_url));
+    assert!(embed_js.contains("global.mStash = bundle.stash;"));
+    assert!(embed_js.contains("global.mDash = bundle.dash;"));
+
+    // Creator signs up in Studio and provisions a game.
+    let signup: Value = client
+        .post(format!("{}/v1/studio/auth/signup", ctx.base))
+        .json(&json!({ "email": "creator@miami.dev", "password": "miami-nights-password" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let builder_token = signup["token"].as_str().unwrap();
+
+    let created_resp = client
+        .post(format!("{}/v1/studio/apps", ctx.base))
+        .bearer_auth(builder_token)
+        .json(&json!({
+            "slug": "vice-drift",
+            "displayName": "Vice Drift",
+            "allowedOrigins": ["http://localhost:5173"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created_resp.status(), 201);
+    let created: Value = created_resp.json().await.unwrap();
+    let game_id = created["data"]["id"].as_str().unwrap();
+    let game_pk = created["data"]["publishableKey"].as_str().unwrap();
+    assert!(game_pk.starts_with("pk_"));
+    assert!(created["secretKey"].as_str().unwrap().starts_with("sk_"));
+
+    // Creator updates allowed browser origins through Studio.
+    let patched: Value = client
+        .patch(format!("{}/v1/studio/apps/{game_id}", ctx.base))
+        .bearer_auth(builder_token)
+        .json(&json!({ "allowedOrigins": ["http://localhost:5173", "https://vicedrift.gg"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        patched["data"]["allowedOrigins"].as_array().unwrap().len(),
+        2
+    );
+
+    // Player submits a score on that game's pk_; Studio pulse reflects both layers.
+    let score_resp = req(
+        &client,
+        Method::POST,
+        &ctx.base,
+        "/v1/boards/weekly/scores",
+        game_pk,
+        "racer1",
+    )
+    .json(&json!({ "score": 4200 }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(score_resp.status(), 200);
+
+    let pulse: Value = client
+        .get(format!("{}/v1/studio/apps/{game_id}/pulse", ctx.base))
+        .bearer_auth(builder_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pulse["data"]["durable"]["users"].as_i64().unwrap(), 3);
+    assert_eq!(pulse["data"]["live"]["rankedScores"].as_i64().unwrap(), 1);
+
+    // A different builder cannot read this game's pulse.
+    let stranger: Value = client
+        .post(format!("{}/v1/studio/auth/signup", ctx.base))
+        .json(&json!({ "email": "stranger@miami.dev", "password": "another-long-password" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let forbidden = client
+        .get(format!("{}/v1/studio/apps/{game_id}/pulse", ctx.base))
+        .bearer_auth(stranger["token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), 404);
+
+    // Tailored integration.md downloads cleanly for AI agents.
+    let guide_resp = client
+        .get(format!(
+            "{}/v1/studio/integration.md?app={game_pk}&name=Vice%20Drift",
+            ctx.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guide_resp.status(), 200);
+    let guide_md = guide_resp.text().await.unwrap();
+    assert!(guide_md.contains(game_pk));
+    assert!(guide_md.contains("mdash-embed.js"));
+}
+
 // --------------------------- WebSocket helpers -----------------------------
 
 async fn next_ws_json(

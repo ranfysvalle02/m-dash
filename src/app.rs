@@ -10,7 +10,7 @@ use axum::{
     Json, Router,
     extract::State,
     http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
-    routing::{get, post, put},
+    routing::{get, patch, post, put},
 };
 use bson::doc;
 use moka::future::Cache;
@@ -32,7 +32,7 @@ use crate::{
     hub::Hub,
     limits::RateLimiter,
     metrics::Metrics,
-    presence, rooms, sse, ws,
+    presence, rooms, sse, studio, ws,
 };
 
 pub const MAX_HTTP_BODY_BYTES: usize = 128 * 1024;
@@ -101,6 +101,7 @@ fn build_cors(allowed_origins: &str) -> CorsLayer {
             Method::GET,
             Method::POST,
             Method::PUT,
+            Method::PATCH,
             Method::DELETE,
             Method::OPTIONS,
         ])
@@ -164,12 +165,43 @@ pub async fn init_state(
 pub fn build_router(state: AppState) -> Router {
     let allowed_origins = state.cfg.allowed_origins.clone();
     Router::new()
-        // Operations & SDK
+        // Studio UI, Discovery & One-Tag SDK
+        .route("/", get(studio::get_studio_ui))
+        .route("/studio", get(studio::get_studio_ui))
+        .route("/.well-known/m-dash.json", get(studio::get_studio_config))
         .route("/healthz", get(get_healthz))
         .route("/readyz", get(get_readyz))
         .route("/metrics", get(get_metrics))
         .route("/mdash.js", get(crate::client::get_mdash_js))
+        .route("/mdash-embed.js", get(crate::client::get_mdash_embed_js))
         .route("/mdash.d.ts", get(crate::client::get_mdash_dts))
+        // Stateless Studio Control-Plane Bridge (relays to m-stash /v1/builder/*)
+        .route("/v1/studio/config", get(studio::get_studio_config))
+        .route("/v1/studio/integration.md", get(studio::get_integration_md))
+        .route("/v1/studio/auth/signup", post(studio::post_studio_signup))
+        .route("/v1/studio/auth/login", post(studio::post_studio_login))
+        .route("/v1/studio/me", get(studio::get_studio_me))
+        .route(
+            "/v1/studio/apps",
+            get(studio::get_studio_apps).post(studio::post_studio_apps),
+        )
+        .route("/v1/studio/apps/claim", post(studio::post_studio_claim))
+        .route(
+            "/v1/studio/apps/{id}",
+            patch(studio::patch_studio_app).delete(studio::delete_studio_app),
+        )
+        .route(
+            "/v1/studio/apps/{id}/owner",
+            get(studio::get_studio_app_owner).put(studio::put_studio_app_owner),
+        )
+        .route(
+            "/v1/studio/apps/{id}/rotate-secret",
+            post(studio::post_studio_rotate_secret),
+        )
+        .route(
+            "/v1/studio/apps/{id}/pulse",
+            get(studio::get_studio_app_pulse),
+        )
         // Leaderboards
         .route(
             "/v1/boards/{board}/config",

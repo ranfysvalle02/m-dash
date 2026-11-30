@@ -2,7 +2,7 @@
 name = "m-dash"
 version = "0.1.0"
 edition = "2024"
-description = "Stateful, real-time, and ranked Rust game backend companion to m-stash"
+description = "Live multiplayer runtime, Creator Studio, and one-tag browser SDK companion to m-stash"
 license = "MIT"
 
 [dependencies]

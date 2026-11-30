@@ -32,6 +32,7 @@ pub struct Config {
     pub mongo_uri: String,
     pub mongo_db: String,
     pub mstash_api_url: String,
+    pub mstash_public_url: String,
     pub allowed_origins: String,
     pub verify_cache_ttl: Duration,
     pub admin_cache_ttl: Duration,
@@ -56,6 +57,11 @@ impl Config {
             .unwrap_or_else(|_| "http://localhost:4000".into())
             .trim_end_matches('/')
             .to_string();
+        let mstash_public_url = std::env::var("MSTASH_PUBLIC_URL")
+            .ok()
+            .map(|v| v.trim().trim_end_matches('/').to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| mstash_api_url.clone());
         let allowed_origins = std::env::var("MDASH_ALLOWED_ORIGINS").unwrap_or_else(|_| "*".into());
         let verify_cache_ttl = parse_duration_env("MDASH_VERIFY_CACHE_TTL", 60);
         let admin_cache_ttl = parse_duration_env("MDASH_ADMIN_CACHE_TTL", 10);
@@ -73,6 +79,7 @@ impl Config {
             mongo_uri,
             mongo_db,
             mstash_api_url,
+            mstash_public_url,
             allowed_origins,
             verify_cache_ttl,
             admin_cache_ttl,

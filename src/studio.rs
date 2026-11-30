@@ -1,0 +1,595 @@
+use std::time::Duration;
+
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    response::IntoResponse,
+};
+use bson::{Document, doc};
+use mongodb::Collection;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{
+    config::{AppState, bson_now},
+    error::ApiError,
+};
+
+const STUDIO_HTML: &str = include_str!("studio.html");
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub async fn get_studio_ui() -> impl IntoResponse {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-cache, no-store, must-revalidate"),
+            ),
+        ],
+        STUDIO_HTML,
+    )
+}
+
+pub async fn get_studio_config(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let manifest_url = format!("{}/.well-known/m-stash.json", state.cfg.mstash_api_url);
+    let mut upstream_reachable = false;
+    let mut builder_signup_enabled = false;
+    let mut try_sandbox_enabled = false;
+
+    if let Ok(resp) = state
+        .http
+        .get(&manifest_url)
+        .timeout(Duration::from_millis(2500))
+        .send()
+        .await
+        && resp.status().is_success()
+    {
+        upstream_reachable = true;
+        if let Ok(body) = resp.json::<Value>().await {
+            builder_signup_enabled = body
+                .pointer("/capabilities/builderSignup/enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            try_sandbox_enabled = body
+                .pointer("/capabilities/trySandbox/enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        }
+    }
+
+    if !upstream_reachable {
+        let health_url = format!("{}/healthz", state.cfg.mstash_api_url);
+        if let Ok(resp) = state
+            .http
+            .get(&health_url)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            && resp.status().is_success()
+        {
+            upstream_reachable = true;
+            // Standalone mock-mstash has no manifest endpoint; enable signup in mock mode.
+            builder_signup_enabled = true;
+        }
+    }
+
+    Ok(Json(json!({
+        "service": "m-dash",
+        "instanceId": state.cfg.instance_id,
+        "mstashApiUrl": state.cfg.mstash_public_url,
+        "upstreamReachable": upstream_reachable,
+        "builderSignupEnabled": builder_signup_enabled,
+        "trySandboxEnabled": try_sandbox_enabled,
+        "sdk": {
+            "embed": "/mdash-embed.js",
+            "module": "/mdash.js",
+            "types": "/mdash.d.ts",
+        }
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct IntegrationQuery {
+    pub app: String,
+    pub name: Option<String>,
+    pub dash_url: Option<String>,
+}
+
+pub async fn get_integration_md(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<IntegrationQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let app_pk = q.app.trim();
+    if !is_valid_app_key(app_pk) {
+        return Err(ApiError::bad_request(
+            "Valid ?app=pk_... publishable key required",
+        ));
+    }
+
+    let game_name = q
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 80)
+        .unwrap_or("My Game")
+        .replace(['\r', '\n'], " ");
+
+    let dash_base = q
+        .dash_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| (u.starts_with("http://") || u.starts_with("https://")) && u.len() <= 200)
+        .map(|u| u.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| infer_origin(&headers, state.cfg.port));
+
+    let markdown =
+        render_integration_markdown(&game_name, app_pk, &state.cfg.mstash_public_url, &dash_base);
+
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/markdown; charset=utf-8"),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=\"integration.md\""),
+            ),
+        ],
+        markdown,
+    ))
+}
+
+pub async fn post_studio_signup(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    relay_mstash(
+        &state,
+        Method::POST,
+        "/v1/builder/auth/signup",
+        None,
+        Some(body),
+    )
+    .await
+}
+
+pub async fn post_studio_login(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    relay_mstash(
+        &state,
+        Method::POST,
+        "/v1/builder/auth/login",
+        None,
+        Some(body),
+    )
+    .await
+}
+
+pub async fn get_studio_me(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let bearer = extract_bearer(&headers)?;
+    relay_mstash(&state, Method::GET, "/v1/builder/me", Some(bearer), None).await
+}
+
+pub async fn get_studio_apps(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let bearer = extract_bearer(&headers)?;
+    relay_mstash(&state, Method::GET, "/v1/builder/apps", Some(bearer), None).await
+}
+
+pub async fn post_studio_apps(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let bearer = extract_bearer(&headers)?;
+    relay_mstash(
+        &state,
+        Method::POST,
+        "/v1/builder/apps",
+        Some(bearer),
+        Some(body),
+    )
+    .await
+}
+
+pub async fn post_studio_claim(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let bearer = extract_bearer(&headers)?;
+    relay_mstash(
+        &state,
+        Method::POST,
+        "/v1/builder/apps/claim",
+        Some(bearer),
+        Some(body),
+    )
+    .await
+}
+
+pub async fn patch_studio_app(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    validate_resource_id(&id)?;
+    let bearer = extract_bearer(&headers)?;
+    relay_mstash(
+        &state,
+        Method::PATCH,
+        &format!("/v1/builder/apps/{id}"),
+        Some(bearer),
+        Some(body),
+    )
+    .await
+}
+
+pub async fn delete_studio_app(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    validate_resource_id(&id)?;
+    let bearer = extract_bearer(&headers)?;
+    relay_mstash(
+        &state,
+        Method::DELETE,
+        &format!("/v1/builder/apps/{id}"),
+        Some(bearer),
+        None,
+    )
+    .await
+}
+
+pub async fn get_studio_app_owner(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    validate_resource_id(&id)?;
+    let bearer = extract_bearer(&headers)?;
+    relay_mstash(
+        &state,
+        Method::GET,
+        &format!("/v1/builder/apps/{id}/owner"),
+        Some(bearer),
+        None,
+    )
+    .await
+}
+
+pub async fn put_studio_app_owner(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    validate_resource_id(&id)?;
+    let bearer = extract_bearer(&headers)?;
+    relay_mstash(
+        &state,
+        Method::PUT,
+        &format!("/v1/builder/apps/{id}/owner"),
+        Some(bearer),
+        Some(body),
+    )
+    .await
+}
+
+pub async fn post_studio_rotate_secret(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    validate_resource_id(&id)?;
+    let bearer = extract_bearer(&headers)?;
+    relay_mstash(
+        &state,
+        Method::POST,
+        &format!("/v1/builder/apps/{id}/rotate-secret"),
+        Some(bearer),
+        None,
+    )
+    .await
+}
+
+/// Verifies builder ownership of `id` via m-stash `/v1/builder/apps/{id}/usage`,
+/// then combines m-stash durable counts with m-dash live telemetry for `appId == id`.
+pub async fn get_studio_app_pulse(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    validate_resource_id(&id)?;
+    let bearer = extract_bearer(&headers)?;
+    let (status, Json(upstream)) = relay_mstash(
+        &state,
+        Method::GET,
+        &format!("/v1/builder/apps/{id}/usage"),
+        Some(bearer),
+        None,
+    )
+    .await?;
+
+    if !status.is_success() {
+        return Ok((status, Json(upstream)));
+    }
+
+    let now = bson_now();
+    let rooms: Collection<Document> = state.db.collection("rooms");
+    let presence: Collection<Document> = state.db.collection("presence");
+    let scores: Collection<Document> = state.db.collection("scores");
+    let messages: Collection<Document> = state.db.collection("messages");
+
+    let open_rooms = rooms
+        .count_documents(doc! {
+            "appId": &id,
+            "status": { "$in": ["open", "playing"] },
+            "expiresAt": { "$gt": now },
+        })
+        .await
+        .unwrap_or(0);
+
+    let online_players = presence
+        .count_documents(doc! {
+            "appId": &id,
+            "expiresAt": { "$gt": now },
+        })
+        .await
+        .unwrap_or(0);
+
+    let ranked_scores = scores
+        .count_documents(doc! { "appId": &id })
+        .await
+        .unwrap_or(0);
+
+    let chat_messages = messages
+        .count_documents(doc! { "appId": &id })
+        .await
+        .unwrap_or(0);
+
+    let durable = upstream.get("data").cloned().unwrap_or(upstream);
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "data": {
+                "durable": durable,
+                "live": {
+                    "openRooms": open_rooms,
+                    "onlinePlayers": online_players,
+                    "rankedScores": ranked_scores,
+                    "chatMessages": chat_messages,
+                }
+            }
+        })),
+    ))
+}
+
+fn extract_bearer(headers: &HeaderMap) -> Result<&str, ApiError> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| ApiError::unauthorized("Missing builder Authorization bearer token"))
+}
+
+fn validate_resource_id(id: &str) -> Result<(), ApiError> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(ApiError::bad_request("Invalid application identifier"));
+    }
+    Ok(())
+}
+
+fn is_valid_app_key(pk: &str) -> bool {
+    pk.starts_with("pk_")
+        && pk.len() >= 6
+        && pk.len() <= 80
+        && pk
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn infer_origin(headers: &HeaderMap, fallback_port: u16) -> String {
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|p| *p == "http" || *p == "https")
+        .unwrap_or("http");
+
+    if let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|h| !h.is_empty() && h.len() <= 120)
+    {
+        return format!("{proto}://{host}");
+    }
+    format!("http://localhost:{fallback_port}")
+}
+
+async fn relay_mstash(
+    state: &AppState,
+    method: Method,
+    upstream_path: &str,
+    bearer: Option<&str>,
+    body: Option<Value>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let url = format!("{}{}", state.cfg.mstash_api_url, upstream_path);
+    let mut req = state.http.request(method, &url).timeout(UPSTREAM_TIMEOUT);
+
+    if let Some(token) = bearer {
+        req = req.bearer_auth(token);
+    }
+    if let Some(json_body) = body {
+        req = req.json(&json_body);
+    }
+
+    let resp = req.send().await.map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "studio_upstream_error",
+            format!("Could not reach m-stash control plane: {e}"),
+        )
+    })?;
+
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    let payload = if text.trim().is_empty() {
+        json!({ "ok": status.is_success() })
+    } else {
+        serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({ "error": text }))
+    };
+
+    Ok((status, Json(payload)))
+}
+
+pub fn render_integration_markdown(
+    game_name: &str,
+    app_pk: &str,
+    mstash_url: &str,
+    mdash_url: &str,
+) -> String {
+    format!(
+        r#"# {game_name} — m-dash + m-stash Integration Guide
+
+Paste this file into your AI coding assistant (Cursor, GitHub Copilot, Claude Code) or drop it in your repo root and ask it to build your game.
+
+- **m-stash** (`{mstash_url}`) handles player sign-up, login, and durable ownership-scoped saves/profiles.
+- **m-dash** (`{mdash_url}`) handles live multiplayer rooms, quick-match, leaderboards, chat, presence, and WebRTC signaling.
+- **Publishable Game Key (safe in browser code):** `{app_pk}`
+
+## 1. One-Tag Browser Setup (No Build Step Required)
+
+Add this single `<script>` tag to any HTML page:
+
+```html
+<script src="{mdash_url}/mdash-embed.js" data-app-key="{app_pk}" data-persist="session"></script>
+```
+
+It synchronously initializes **both** framework-neutral globals for this game:
+- `window.mStash` — player auth + durable personal/shared records
+- `window.mDash` — real-time rooms, matchmaking, leaderboards, chat, and presence (automatically wired to `window.mStash`'s session)
+
+### TypeScript, React, & Vue (Same Single Client — No Separate SDK Needed)
+
+Drop `{mdash_url}/mdash.d.ts` into `src/mdash.d.ts` (`curl -fsSL {mdash_url}/mdash.d.ts -o src/mdash.d.ts`). It declares typed `window.mStash` and `window.mDash` globals out of the box:
+- **React:** Call `window.mDash.rooms.quickMatch<GameState>(...)` inside `useEffect`, subscribe via `const unsub = room.on("state", ...)`, and return `() => {{ unsub(); room.leave(); }}` on unmount.
+- **Vue:** Use `ref` + `onMounted` / `onUnmounted` against `window.mStash` and `window.mDash`.
+
+### Bundler / ES Module Alternative (Deno, Node 18+, SSR)
+
+```js
+import {{ createClient }} from "{mstash_url}/mstash.js";
+import {{ createDash }} from "{mdash_url}/mdash.js";
+
+const stash = createClient({{ api: "{mstash_url}", app: "{app_pk}" }});
+const dash = createDash({{ url: "{mdash_url}", app: "{app_pk}", stash }});
+```
+
+## 2. Player Auth & Durable Saves (`window.mStash`)
+
+- `await mStash.signup({{ email, password, username }})` → `{{ token, user, namespace }}` (password 12–72 chars; username 3–32 lowercase letters, digits, `-` or `_`).
+- `await mStash.login({{ email, password }})`, `mStash.logout()`, `mStash.token` (`null` when signed out).
+- `await mStash.me.create(type, {{ slug, title, visibility: "private", data }})`, `.get(type, slug)`, `.update(type, slug, record)`, `.list(type)`, `.increment(type, slug, field, by)`, `.remove(type, slug)`.
+- `mStash.shared.*` — app-wide config/catalogs (any signed-in player reads; only the game's owner admin or server `sk_` writes).
+- `mStash.public.list(type)`, `.get(type, slug)`, `.user(username, type, slug?)` — anonymous public reads.
+
+## 3. Live Multiplayer & Leaderboards (`window.mDash`)
+
+### Ranked Leaderboards
+- `await mDash.boards.submit("weekly", 1840, {{ character: "nova" }})` → `{{ entry, rank, improved }}`
+- `await mDash.boards.top("weekly", {{ period: "current", limit: 20 }})` → `{{ board, period, entries }}`
+- `await mDash.boards.me("weekly")` → `{{ entry, rank, totalEntries }}`
+- `await mDash.boards.around("weekly", {{ radius: 5 }})` → `{{ entries }}`
+
+### Rooms, Matchmaking & Optimistic CAS State
+```js
+const room = await mDash.rooms.quickMatch({{
+  mode: "duel",
+  maxPlayers: 2,
+  initialState: {{ turn: 0, board: Array(9).fill(null) }},
+}});
+
+room.on("state", (updated) => renderGame(updated.state, updated.stateVersion));
+room.on("chat", (msg) => renderChat(msg));
+room.on("signal", ({{ from, payload }}) => handleWebRtcSignal(from, payload));
+
+// Compare-and-swap state update (throws 409 version_conflict if stale):
+await room.setState({{ ...room.state, turn: room.state.turn + 1 }}, {{ ifVersion: room.stateVersion }});
+await room.chat("gg!");
+await room.leave();
+```
+
+- Also available: `mDash.rooms.create({{ mode, visibility, maxPlayers, writePolicy, state }})`, `mDash.rooms.join(code)`, `mDash.rooms.list(mode)`.
+- Global/lobby chat: `await mDash.chat.send("global", "anyone up for a match?")`, `await mDash.chat.history("global", 50)`.
+- Presence: `await mDash.presence.set("in_game", room.code, {{ map: "vice-bay" }})`.
+- SSE fallback (when WebSockets are blocked): `const feed = await mDash.live(["board:weekly", "global"])`.
+
+## 4. Rules (Do Not Break)
+
+1. **Never put a secret key (`sk_…`) in browser code.** Only `{app_pk}` belongs in the client.
+2. **Never pass client-invented `userId`s.** Both `m-stash` and `m-dash` derive `uid` and `appId` strictly from the verified bearer token.
+3. **Always add your game's exact browser origin** (e.g. `http://localhost:5173` and your production URL) under **Origins & Access** in m-dash Studio so browser logins succeed.
+4. **Keep >2 Hz physics/positions off the database:** use `room.signal(peerUid, payload)` to negotiate a WebRTC DataChannel for 30–60 Hz action frames, and use `room.setState` + `mDash.boards.submit` for authoritative checkpoints and match results.
+"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_app_ids_and_keys() {
+        assert!(validate_resource_id("6749a0b1c2d3e4f5a6b7c8d9").is_ok());
+        assert!(validate_resource_id("../admin").is_err());
+        assert!(validate_resource_id("bad/path").is_err());
+        assert!(is_valid_app_key("pk_vFt4yyBFkungj87c0qbLADJzAyM2-Obi"));
+        assert!(!is_valid_app_key("sk_secret_should_fail"));
+        assert!(!is_valid_app_key("pk_bad space"));
+    }
+
+    #[test]
+    fn renders_tailored_integration_markdown() {
+        let md = render_integration_markdown(
+            "Miami Drift",
+            "pk_test_12345",
+            "https://m-stash.com",
+            "https://dash.example.com",
+        );
+        assert!(md.contains("# Miami Drift"));
+        assert!(
+            md.contains(
+                r#"<script src="https://dash.example.com/mdash-embed.js" data-app-key="pk_test_12345" data-persist="session"></script>"#
+            )
+        );
+        assert!(md.contains("window.mStash"));
+        assert!(md.contains("window.mDash"));
+    }
+}

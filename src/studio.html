@@ -1,0 +1,1995 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>m-dash Studio — Live Multiplayer Game Platform</title>
+  <meta name="description" content="Create games, grab a single script tag, and ship real-time rooms, leaderboards, and chat powered by MongoDB and m-stash." />
+  <style>
+    :root {
+      --bg-canvas: #090f13;
+      --bg-elevated: rgba(16, 25, 32, 0.82);
+      --bg-card: #101920;
+      --bg-inset: #070c0f;
+      --bg-hover: rgba(255, 255, 255, 0.045);
+      --border-subtle: rgba(255, 255, 255, 0.075);
+      --border-strong: rgba(255, 255, 255, 0.14);
+      --text-primary: #edf4f7;
+      --text-secondary: #93a9b5;
+      --text-muted: #607784;
+      --mint: #00ed64;
+      --mint-hover: #22f57a;
+      --mint-soft: rgba(0, 237, 100, 0.12);
+      --cyan: #2ad4e8;
+      --cyan-soft: rgba(42, 212, 232, 0.12);
+      --coral: #ff6b8b;
+      --coral-soft: rgba(255, 107, 139, 0.12);
+      --amber: #f6b94d;
+      --radius-lg: 20px;
+      --radius-md: 14px;
+      --radius-sm: 10px;
+      --shadow-card: 0 24px 60px rgba(0, 0, 0, 0.42);
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", system-ui, sans-serif;
+      --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100vh;
+      background-color: var(--bg-canvas);
+      background-image:
+        radial-gradient(900px 480px at 14% -8%, rgba(0, 237, 100, 0.085), transparent 62%),
+        radial-gradient(820px 460px at 88% -6%, rgba(42, 212, 232, 0.08), transparent 60%),
+        radial-gradient(700px 380px at 50% 108%, rgba(255, 107, 139, 0.045), transparent 65%);
+      background-attachment: fixed;
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button, input, textarea, select {
+      font-family: inherit;
+      font-size: inherit;
+      color: inherit;
+    }
+
+    a { color: var(--cyan); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    .shell {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 24px 24px 64px;
+    }
+
+    /* Top Navigation */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 12px 18px;
+      background: var(--bg-elevated);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      border: 1px solid var(--border-subtle);
+      border-radius: 16px;
+      margin-bottom: 28px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      user-select: none;
+    }
+
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, rgba(0, 237, 100, 0.18), rgba(42, 212, 232, 0.18));
+      border: 1px solid rgba(0, 237, 100, 0.32);
+      display: grid;
+      place-items: center;
+      box-shadow: 0 0 24px rgba(0, 237, 100, 0.14);
+    }
+
+    .brand-title {
+      font-weight: 650;
+      font-size: 16px;
+      letter-spacing: -0.025em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .brand-tag {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(42, 212, 232, 0.11);
+      color: var(--cyan);
+      border: 1px solid rgba(42, 212, 232, 0.22);
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      background: rgba(255, 255, 255, 0.035);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--mint);
+      box-shadow: 0 0 10px var(--mint);
+    }
+    .dot.offline { background: var(--coral); box-shadow: 0 0 10px var(--coral); }
+    .dot.paused { background: var(--amber); box-shadow: none; }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      height: 36px;
+      padding: 0 14px;
+      border-radius: 10px;
+      font-weight: 560;
+      font-size: 13px;
+      border: 1px solid var(--border-subtle);
+      background: rgba(255, 255, 255, 0.045);
+      color: var(--text-primary);
+      cursor: pointer;
+      transition: all 0.15s ease;
+      white-space: nowrap;
+    }
+    .btn:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.085);
+      border-color: var(--border-strong);
+    }
+    .btn:disabled {
+      opacity: 0.48;
+      cursor: not-allowed;
+    }
+    .btn-primary {
+      background: var(--mint);
+      color: #04190e;
+      border-color: transparent;
+      font-weight: 620;
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--mint-hover);
+      border-color: transparent;
+      box-shadow: 0 6px 22px rgba(0, 237, 100, 0.24);
+    }
+    .btn-cyan {
+      background: var(--cyan-soft);
+      color: var(--cyan);
+      border-color: rgba(42, 212, 232, 0.28);
+    }
+    .btn-cyan:hover:not(:disabled) {
+      background: rgba(42, 212, 232, 0.2);
+      border-color: rgba(42, 212, 232, 0.45);
+    }
+    .btn-danger {
+      background: var(--coral-soft);
+      color: var(--coral);
+      border-color: rgba(255, 107, 139, 0.26);
+    }
+    .btn-danger:hover:not(:disabled) {
+      background: rgba(255, 107, 139, 0.2);
+      border-color: rgba(255, 107, 139, 0.45);
+    }
+    .btn-sm {
+      height: 30px;
+      padding: 0 11px;
+      font-size: 12px;
+      border-radius: 8px;
+    }
+
+    /* Inputs */
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 14px;
+    }
+    .field label {
+      font-size: 12px;
+      font-weight: 550;
+      color: var(--text-secondary);
+    }
+    .input {
+      height: 40px;
+      padding: 0 13px;
+      border-radius: 10px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-inset);
+      color: var(--text-primary);
+      outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+    .input:focus {
+      border-color: rgba(0, 237, 100, 0.55);
+      box-shadow: 0 0 0 3px rgba(0, 237, 100, 0.13);
+    }
+    .hint {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    /* Auth Gate */
+    .auth-wrap {
+      max-width: 440px;
+      margin: 56px auto 0;
+    }
+    .hero-head {
+      text-align: center;
+      margin-bottom: 26px;
+    }
+    .hero-head h1 {
+      font-size: 30px;
+      font-weight: 680;
+      letter-spacing: -0.03em;
+      margin: 0 0 10px;
+      background: linear-gradient(120deg, #ffffff 20%, #a5f3cf 65%, #7de8f5 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .hero-head p {
+      margin: 0;
+      color: var(--text-secondary);
+      font-size: 14.5px;
+    }
+
+    .card {
+      background: var(--bg-elevated);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      padding: 24px;
+      box-shadow: var(--shadow-card);
+    }
+
+    .seg {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px;
+      padding: 4px;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: 11px;
+      margin-bottom: 20px;
+    }
+    .seg button {
+      height: 34px;
+      border: none;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--text-secondary);
+      font-weight: 560;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .seg button.active {
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--text-primary);
+    }
+
+    /* Workspace Layout */
+    .workspace {
+      display: grid;
+      grid-template-columns: 280px minmax(0, 1fr);
+      gap: 22px;
+      align-items: start;
+    }
+    @media (max-width: 900px) {
+      .workspace { grid-template-columns: 1fr; }
+    }
+
+    .sidebar {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      padding: 16px;
+    }
+    .sidebar-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 2px 6px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+    }
+    .game-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .game-item {
+      width: 100%;
+      text-align: left;
+      padding: 11px 12px;
+      border-radius: 12px;
+      border: 1px solid transparent;
+      background: transparent;
+      cursor: pointer;
+      transition: all 0.14s ease;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .game-item:hover {
+      background: var(--bg-hover);
+    }
+    .game-item.selected {
+      background: linear-gradient(135deg, rgba(0, 237, 100, 0.09), rgba(42, 212, 232, 0.06));
+      border-color: rgba(0, 237, 100, 0.28);
+    }
+    .game-item-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+    .game-item-sub {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* Main Inspector */
+    .stage {
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .game-hero {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .game-hero h2 {
+      margin: 0;
+      font-size: 24px;
+      font-weight: 670;
+      letter-spacing: -0.025em;
+    }
+    .meta-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 6px;
+    }
+    .mono-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 8px;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+    }
+
+    /* Pulse Strip */
+    .pulse-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+    }
+    @media (max-width: 720px) {
+      .pulse-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .stat-card {
+      padding: 15px 16px;
+      border-radius: var(--radius-md);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+    }
+    .stat-label {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .stat-val {
+      font-size: 22px;
+      font-weight: 660;
+      letter-spacing: -0.02em;
+      margin-top: 4px;
+    }
+    .stat-sub {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      margin-top: 2px;
+    }
+
+    /* Tabs */
+    .tabs {
+      display: flex;
+      gap: 6px;
+      border-bottom: 1px solid var(--border-subtle);
+      padding-bottom: 10px;
+      flex-wrap: wrap;
+    }
+    .tab-btn {
+      height: 34px;
+      padding: 0 14px;
+      border-radius: 9px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      font-weight: 560;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .tab-btn:hover { color: var(--text-primary); background: var(--bg-hover); }
+    .tab-btn.active {
+      background: rgba(42, 212, 232, 0.11);
+      color: var(--cyan);
+      border-color: rgba(42, 212, 232, 0.25);
+    }
+
+    /* Code Blocks */
+    .code-box {
+      position: relative;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 15px 16px;
+      overflow-x: auto;
+      scrollbar-width: thin;
+      scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+    }
+    .code-box pre {
+      margin: 0;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.62;
+      color: #d7e8f0;
+    }
+    .code-caption {
+      font-size: 12px;
+      color: var(--text-secondary);
+      margin: 0 0 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .section-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin: 0 0 10px;
+    }
+    .section-title h3 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 620;
+      letter-spacing: -0.01em;
+    }
+
+    /* Chips */
+    .chip-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 10px 0 14px;
+    }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 10px;
+      border-radius: 8px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+    }
+    .chip button {
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      cursor: pointer;
+      padding: 0 2px;
+      font-size: 14px;
+      line-height: 1;
+    }
+    .chip button:hover { color: var(--coral); }
+
+    .banner {
+      padding: 13px 16px;
+      border-radius: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+      font-size: 13px;
+    }
+    .banner-info {
+      background: rgba(42, 212, 232, 0.08);
+      border: 1px solid rgba(42, 212, 232, 0.24);
+      color: #c9f3f9;
+    }
+    .banner-warn {
+      background: rgba(255, 107, 139, 0.09);
+      border: 1px solid rgba(255, 107, 139, 0.28);
+      color: #ffd6df;
+    }
+
+    /* Testbench Grid */
+    .bench-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+    @media (max-width: 820px) {
+      .bench-grid { grid-template-columns: 1fr; }
+    }
+    .event-log {
+      height: 210px;
+      overflow-y: auto;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-subtle);
+      border-radius: 12px;
+      padding: 12px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .event-line {
+      color: var(--text-secondary);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+      padding-bottom: 5px;
+      word-break: break-all;
+    }
+    .event-line .ts { color: var(--text-muted); margin-right: 6px; }
+    .event-line .ev { color: var(--mint); font-weight: 600; margin-right: 6px; }
+
+    /* Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(4, 8, 11, 0.76);
+      backdrop-filter: blur(8px);
+      display: grid;
+      place-items: center;
+      padding: 20px;
+      z-index: 100;
+    }
+    .modal {
+      width: 100%;
+      max-width: 480px;
+      background: #101920;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      padding: 24px;
+      box-shadow: var(--shadow-card);
+    }
+    .modal h3 {
+      margin: 0 0 6px;
+      font-size: 18px;
+      font-weight: 650;
+    }
+    .modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 10px;
+      margin-top: 20px;
+    }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      bottom: 24px;
+      right: 24px;
+      padding: 11px 16px;
+      border-radius: 12px;
+      background: #132229;
+      border: 1px solid rgba(0, 237, 100, 0.35);
+      color: var(--text-primary);
+      font-size: 13px;
+      box-shadow: var(--shadow-card);
+      z-index: 200;
+      animation: fadeUp 0.18s ease;
+    }
+    .toast.err { border-color: rgba(255, 107, 139, 0.5); }
+    @keyframes fadeUp {
+      from { opacity: 0; transform: translateY(8px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .empty-box {
+      text-align: center;
+      padding: 56px 24px;
+    }
+    .empty-box h3 {
+      margin: 0 0 8px;
+      font-size: 20px;
+      font-weight: 650;
+    }
+    .empty-box p {
+      color: var(--text-secondary);
+      max-width: 440px;
+      margin: 0 auto 20px;
+    }
+    .hidden { display: none !important; }
+  </style>
+  <script src="/mdash-embed.js" data-no-auto="true"></script>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+            <path d="M12 2.5C7.8 6.4 6 10.2 6 13.8C6 17.6 8.7 20.5 12 20.5C15.3 20.5 18 17.6 18 13.8C18 10.2 16.2 6.4 12 2.5Z" stroke="#00ED64" stroke-width="2" stroke-linejoin="round"/>
+            <path d="M4 15.5L9.5 12.5L13.5 15L20 10.5" stroke="#2AD4E8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div class="brand-title">
+          <span>m-dash</span>
+          <span class="brand-tag">Studio</span>
+        </div>
+      </div>
+      <div class="topbar-right" id="topbarRight"></div>
+    </header>
+
+    <main id="appRoot"></main>
+  </div>
+
+  <div id="modalRoot"></div>
+  <div id="toastRoot"></div>
+
+  <script>
+    (function () {
+      const SESSION_KEY = "mdash:studio:session";
+      const state = {
+        config: {
+          mstashApiUrl: "",
+          upstreamReachable: true,
+          builderSignupEnabled: true,
+        },
+        session: loadSession(),
+        authMode: "login",
+        apps: [],
+        selectedAppId: null,
+        activeTab: "embed",
+        snippetMode: "html",
+        pulse: null,
+        ownerEmails: [],
+        draftOrigins: [],
+        modal: null,
+        oneTimeSecret: null,
+        // Live Testbench state (per selected game)
+        bench: {
+          appKey: null,
+          bundle: null,
+          player: null,
+          mode: "signup",
+          room: null,
+          topEntries: [],
+          logs: [],
+        },
+      };
+
+      function loadSession() {
+        try {
+          const raw = sessionStorage.getItem(SESSION_KEY);
+          return raw ? JSON.parse(raw) : null;
+        } catch {
+          return null;
+        }
+      }
+
+      function saveSession(next) {
+        state.session = next;
+        try {
+          if (next) sessionStorage.setItem(SESSION_KEY, JSON.stringify(next));
+          else sessionStorage.removeItem(SESSION_KEY);
+        } catch {
+          // Ignore storage restrictions.
+        }
+      }
+
+      function esc(val) {
+        return String(val == null ? "" : val)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+
+      let toastTimer = null;
+      function toast(msg, isErr = false) {
+        const root = document.getElementById("toastRoot");
+        root.innerHTML = `<div class="toast ${isErr ? "err" : ""}">${esc(msg)}</div>`;
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => { root.innerHTML = ""; }, 3400);
+      }
+
+      async function copyText(text, label = "Copied to clipboard") {
+        try {
+          await navigator.clipboard.writeText(text);
+          toast(label);
+        } catch {
+          toast("Clipboard copy blocked by browser", true);
+        }
+      }
+
+      async function studioApi(method, path, body) {
+        const headers = { "Content-Type": "application/json" };
+        if (state.session && state.session.token) {
+          headers.Authorization = `Bearer ${state.session.token}`;
+        }
+        const res = await fetch(path, {
+          method,
+          headers,
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if ((res.status === 401 || res.status === 403) && state.session && path !== "/v1/studio/auth/login") {
+            saveSession(null);
+            render();
+          }
+          throw new Error(data.error || `Request failed (${res.status})`);
+        }
+        return data;
+      }
+
+      function selectedApp() {
+        return state.apps.find((a) => a.id === state.selectedAppId) || null;
+      }
+
+      function slugify(name) {
+        return String(name || "")
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-+|-+$/g, "")
+          .slice(0, 48);
+      }
+
+      function resetBenchForApp(app) {
+        if (state.bench.bundle && state.bench.bundle.dash) {
+          state.bench.bundle.dash.disconnect({ clearSubscriptions: true });
+        }
+        state.bench = {
+          appKey: app ? app.publishableKey : null,
+          bundle: null,
+          player: null,
+          mode: "signup",
+          room: null,
+          topEntries: [],
+          logs: [],
+        };
+      }
+
+      function logBench(evName, detail) {
+        const ts = new Date().toLocaleTimeString([], { hour12: false });
+        state.bench.logs.unshift({
+          ts,
+          ev: evName,
+          detail: typeof detail === "string" ? detail : JSON.stringify(detail),
+        });
+        if (state.bench.logs.length > 40) state.bench.logs.length = 40;
+        const box = document.getElementById("benchLogBox");
+        if (box) {
+          box.innerHTML = renderBenchLogs();
+        }
+      }
+
+      async function bootstrap() {
+        try {
+          const cfg = await studioApi("GET", "/v1/studio/config");
+          state.config = cfg;
+          if (!cfg.builderSignupEnabled && state.authMode === "signup") {
+            state.authMode = "login";
+          }
+        } catch {
+          state.config.upstreamReachable = false;
+        }
+
+        if (state.session && state.session.token) {
+          try {
+            await refreshApps();
+          } catch {
+            saveSession(null);
+          }
+        }
+        render();
+      }
+
+      async function refreshApps(preferId = null) {
+        const res = await studioApi("GET", "/v1/studio/apps");
+        state.apps = Array.isArray(res.data) ? res.data : [];
+        if (preferId && state.apps.some((a) => a.id === preferId)) {
+          state.selectedAppId = preferId;
+        } else if (!state.apps.some((a) => a.id === state.selectedAppId)) {
+          state.selectedAppId = state.apps[0] ? state.apps[0].id : null;
+        }
+        const current = selectedApp();
+        state.draftOrigins = current && Array.isArray(current.allowedOrigins)
+          ? [...current.allowedOrigins]
+          : [];
+        if (!current || state.bench.appKey !== current.publishableKey) {
+          resetBenchForApp(current);
+        }
+        if (current) {
+          loadInspectorExtras(current.id);
+        }
+      }
+
+      async function loadInspectorExtras(appId, resetFirst = false) {
+        if (resetFirst) {
+          state.pulse = null;
+          state.ownerEmails = [];
+        }
+        try {
+          const [pulseRes, ownerRes] = await Promise.all([
+            studioApi("GET", `/v1/studio/apps/${encodeURIComponent(appId)}/pulse`),
+            studioApi("GET", `/v1/studio/apps/${encodeURIComponent(appId)}/owner`).catch(() => ({ data: { emails: [] } })),
+          ]);
+          if (state.selectedAppId === appId) {
+            state.pulse = pulseRes.data || null;
+            state.ownerEmails = (ownerRes.data && ownerRes.data.emails) || [];
+            const pulseRoot = document.getElementById("pulseStripRoot");
+            if (pulseRoot) {
+              pulseRoot.innerHTML = renderPulseStrip();
+            }
+            const ownerStatus = document.getElementById("ownerCurrentText");
+            if (ownerStatus) {
+              ownerStatus.innerHTML = state.ownerEmails.length
+                ? `Current owner: <strong style="color:var(--text-primary)">${esc(state.ownerEmails.join(", "))}</strong>`
+                : "No owner login set yet.";
+            }
+          }
+        } catch {
+          // Non-fatal telemetry read.
+        }
+      }
+
+      function embedTagFor(app, multiline = false) {
+        const origin = window.location.origin;
+        if (multiline) {
+          return `<script\n  src="${origin}/mdash-embed.js"\n  data-app-key="${app.publishableKey}"\n  data-persist="session"\n><\/script>`;
+        }
+        return `<script src="${origin}/mdash-embed.js" data-app-key="${app.publishableKey}" data-persist="session"><\/script>`;
+      }
+
+      function starterCaptionFor(app) {
+        const origin = window.location.origin;
+        switch (state.snippetMode) {
+          case "ts":
+            return `Add the <script> tag to index.html and drop ${origin}/mdash.d.ts into src/mdash.d.ts — zero npm packages.`;
+          case "react":
+            return `Framework-neutral window.mStash + window.mDash work straight inside React hooks (add mdash.d.ts for types).`;
+          case "vue":
+            return `Vue 3 <script setup lang="ts"> binds directly to window.mStash + window.mDash and cleans up on unmount.`;
+          case "esm":
+            return `Direct ES Module imports for Deno, Node 18+, or explicit bundler setups (no <script> tag required).`;
+          default:
+            return `Plain HTML zero-build quickstart for ${app.displayName || app.slug}.`;
+        }
+      }
+
+      function starterSnippetFor(app) {
+        const origin = window.location.origin;
+        const stashUrl = state.config.mstashApiUrl || "https://m-stash.com";
+        const tag = embedTagFor(app);
+
+        if (state.snippetMode === "ts") {
+          return `// 1. index.html: ${tag}
+// 2. Save types once: curl -fsSL ${origin}/mdash.d.ts -o src/mdash.d.ts
+
+interface DuelState {
+  turn: number;
+  board: (string | null)[];
+}
+
+await window.mStash.login({ email, password });
+await window.mDash.boards.submit("weekly", 1840, { ship: "manta" });
+
+const room = await window.mDash.rooms.quickMatch<DuelState>({
+  mode: "duel",
+  maxPlayers: 2,
+  initialState: { turn: 0, board: Array(9).fill(null) },
+});
+
+room.on("state", (updated) => renderBoard(updated.state, updated.stateVersion));
+await room.setState(
+  { ...room.state, turn: room.state.turn + 1 },
+  { ifVersion: room.stateVersion }
+);`;
+        }
+
+        if (state.snippetMode === "react") {
+          return `// index.html includes: ${tag}
+// Optional TypeScript declarations: src/mdash.d.ts
+import { useEffect, useState } from "react";
+
+interface DuelState { turn: number; lastMoveBy?: string }
+
+export function DuelArena() {
+  const [state, setState] = useState<DuelState>({ turn: 0 });
+  const [roomCode, setRoomCode] = useState<string | null>(null);
+
+  useEffect(() => {
+    let activeRoom: Awaited<ReturnType<typeof window.mDash.rooms.quickMatch<DuelState>>> | null = null;
+    let unsub: (() => void) | null = null;
+
+    window.mDash.rooms
+      .quickMatch<DuelState>({ mode: "duel", maxPlayers: 2, initialState: { turn: 0 } })
+      .then((room) => {
+        activeRoom = room;
+        setRoomCode(room.code);
+        setState(room.state);
+        unsub = room.on("state", (next) => setState(next.state));
+      });
+
+    return () => {
+      unsub?.();
+      activeRoom?.leave().catch(() => {});
+    };
+  }, []);
+
+  return <div>Room {roomCode ?? "matching…"} · Turn {state.turn}</div>;
+}`;
+        }
+
+        if (state.snippetMode === "vue") {
+          return `<!-- index.html includes: ${tag} -->
+<script setup lang="ts">
+import { onMounted, onUnmounted, ref } from "vue";
+
+interface DuelState { turn: number }
+
+const roomCode = ref("matching…");
+const turn = ref(0);
+let cleanup: (() => void) | null = null;
+
+onMounted(async () => {
+  const room = await window.mDash.rooms.quickMatch<DuelState>({
+    mode: "duel",
+    maxPlayers: 2,
+    initialState: { turn: 0 },
+  });
+  roomCode.value = room.code;
+  turn.value = room.state.turn;
+  const off = room.on("state", (next) => { turn.value = next.state.turn; });
+  cleanup = () => { off(); room.leave().catch(() => {}); };
+});
+
+onUnmounted(() => cleanup?.());
+<\/script>
+
+<template>
+  <section>Room {{ roomCode }} · Turn {{ turn }}</section>
+</template>`;
+        }
+
+        if (state.snippetMode === "esm") {
+          return `import { createClient } from "${stashUrl}/mstash.js";
+import { createDash } from "${origin}/mdash.js";
+
+const stash = createClient({ api: "${stashUrl}", app: "${app.publishableKey}" });
+const dash = createDash({ url: "${origin}", app: "${app.publishableKey}", stash });
+
+await stash.login({ email, password });
+await dash.boards.submit("weekly", 1840);
+
+const room = await dash.rooms.quickMatch({ mode: "duel", maxPlayers: 2 });
+room.on("state", ({ state }) => render(state));
+await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
+        }
+
+        return `${tag}
+<script type="module">
+  // window.mStash (auth + saves) & window.mDash (rooms + leaderboards + chat) are ready:
+  await mStash.signup({ email: "ada@example.com", password: "correct-horse-battery", username: "ada" });
+
+  await mDash.boards.submit("weekly", 1840, { ship: "manta" });
+  const room = await mDash.rooms.quickMatch({ mode: "duel", maxPlayers: 2 });
+
+  room.on("state", (next) => console.log("live state:", next.state));
+  room.on("chat", (msg) => console.log(msg.senderName + ":", msg.text));
+
+  await room.chat("glhf from Miami");
+<\/script>`;
+      }
+
+      function renderTopbar() {
+        const el = document.getElementById("topbarRight");
+        const stashHost = state.config.mstashApiUrl
+          ? state.config.mstashApiUrl.replace(/^https?:\/\//, "")
+          : "m-stash";
+        const statusHtml = `
+          <span class="status-pill" title="Identity & app control plane">
+            <span class="dot ${state.config.upstreamReachable ? "" : "offline"}"></span>
+            <span>${esc(stashHost)}</span>
+          </span>`;
+
+        if (!state.session) {
+          el.innerHTML = statusHtml;
+          return;
+        }
+
+        const builder = state.session.builder || {};
+        const plan = builder.operator ? "operator" : (builder.plan || "unlimited");
+        el.innerHTML = `
+          ${statusHtml}
+          <span class="status-pill">${esc(builder.email || "creator")} · <strong style="color:var(--mint)">${esc(plan)}</strong></span>
+          <button class="btn btn-sm" id="btnClaimModal">Claim Sandbox</button>
+          <button class="btn btn-sm btn-primary" id="btnNewGameModal">+ New Game</button>
+          <button class="btn btn-sm" id="btnSignOut">Sign out</button>
+        `;
+
+        document.getElementById("btnNewGameModal").onclick = () => {
+          state.modal = "new-game";
+          renderModal();
+        };
+        document.getElementById("btnClaimModal").onclick = () => {
+          state.modal = "claim";
+          renderModal();
+        };
+        document.getElementById("btnSignOut").onclick = () => {
+          resetBenchForApp(null);
+          saveSession(null);
+          state.apps = [];
+          state.selectedAppId = null;
+          render();
+          toast("Signed out of Studio");
+        };
+      }
+
+      function renderAuthGate() {
+        const canSignup = state.config.builderSignupEnabled;
+        return `
+          <div class="auth-wrap">
+            <div class="hero-head">
+              <h1>Ship multiplayer in one tag.</h1>
+              <p>Sign in with your m-stash builder account, create a game, and get an isolated <code style="font-family:var(--font-mono);color:var(--mint)">pk_</code> + live runtime.</p>
+            </div>
+            <div class="card">
+              ${canSignup ? `
+                <div class="seg">
+                  <button type="button" class="${state.authMode === "login" ? "active" : ""}" data-auth-mode="login">Sign in</button>
+                  <button type="button" class="${state.authMode === "signup" ? "active" : ""}" data-auth-mode="signup">Create builder account</button>
+                </div>
+              ` : `
+                <div class="banner banner-info" style="margin-bottom:18px">
+                  <span>Self-serve signup is disabled on this m-stash deployment. Sign in with an operator-provisioned builder account.</span>
+                </div>
+              `}
+              <form id="authForm">
+                <div class="field">
+                  <label for="authEmail">Builder Email</label>
+                  <input class="input" id="authEmail" type="email" required autocomplete="email" placeholder="you@studio.dev" />
+                </div>
+                <div class="field">
+                  <label for="authPassword">Password</label>
+                  <input class="input" id="authPassword" type="password" required minlength="12" maxlength="72" autocomplete="${state.authMode === "signup" ? "new-password" : "current-password"}" placeholder="12+ characters" />
+                  ${state.authMode === "signup" ? `<span class="hint">Free tier includes up to 3 isolated games. No secret keys stored on m-dash.</span>` : ""}
+                </div>
+                <button class="btn btn-primary" style="width:100%;height:40px;margin-top:6px" type="submit" id="authSubmitBtn">
+                  ${state.authMode === "signup" ? "Create builder account" : "Sign in to Studio"}
+                </button>
+              </form>
+            </div>
+          </div>
+        `;
+      }
+
+      function renderPulseStrip() {
+        const p = state.pulse;
+        const users = p && p.durable ? p.durable.users : "—";
+        const maxUsers = p && p.durable && p.durable.limits && p.durable.limits.maxUsers
+          ? ` / ${p.durable.limits.maxUsers.toLocaleString()}`
+          : "";
+        const records = p && p.durable ? p.durable.records : "—";
+        const maxRecords = p && p.durable && p.durable.limits && p.durable.limits.maxRecords
+          ? ` / ${p.durable.limits.maxRecords.toLocaleString()} per ns`
+          : " durable docs";
+        const openRooms = p && p.live ? p.live.openRooms : "—";
+        const onlinePlayers = p && p.live ? p.live.onlinePlayers : 0;
+        const rankedScores = p && p.live ? p.live.rankedScores : "—";
+        const chatMessages = p && p.live ? p.live.chatMessages : 0;
+
+        return `
+          <div class="pulse-grid">
+            <div class="stat-card">
+              <div class="stat-label"><span>Players</span><span style="color:var(--cyan)">m-stash</span></div>
+              <div class="stat-val">${esc(users)}</div>
+              <div class="stat-sub">Registered${esc(maxUsers)}</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label"><span>Saved Records</span><span style="color:var(--cyan)">m-stash</span></div>
+              <div class="stat-val">${esc(records)}</div>
+              <div class="stat-sub">${esc(maxRecords)}</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label"><span>Active Rooms</span><span style="color:var(--mint)">m-dash</span></div>
+              <div class="stat-val">${esc(openRooms)}</div>
+              <div class="stat-sub">${esc(onlinePlayers)} online leases</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label"><span>Ranked Scores</span><span style="color:var(--mint)">m-dash</span></div>
+              <div class="stat-val">${esc(rankedScores)}</div>
+              <div class="stat-sub">${esc(chatMessages)} recent chat msgs</div>
+            </div>
+          </div>
+        `;
+      }
+
+      function renderEmbedTab(app) {
+        const origin = window.location.origin;
+        const origins = Array.isArray(app.allowedOrigins) ? app.allowedOrigins : [];
+        const hasAnyOrigin = origins.length > 0;
+        const integrationUrl = `/v1/studio/integration.md?app=${encodeURIComponent(app.publishableKey)}&name=${encodeURIComponent(app.displayName || app.slug)}&dash_url=${encodeURIComponent(origin)}`;
+
+        return `
+          <div class="card" style="display:flex;flex-direction:column;gap:22px">
+            ${!hasAnyOrigin ? `
+              <div class="banner banner-info">
+                <span>No browser origins configured yet for <strong>${esc(app.displayName)}</strong>. Add your local dev port (e.g. <code style="font-family:var(--font-mono)">http://localhost:5173</code>) so player logins succeed from the browser.</span>
+                <button class="btn btn-sm btn-cyan" id="btnQuickJumpOrigins">Configure Origins →</button>
+              </div>
+            ` : ""}
+
+            <div>
+              <div class="section-title">
+                <h3>1. Paste one tag into your game HTML</h3>
+                <button class="btn btn-sm btn-primary" id="btnCopyEmbedTag">Copy &lt;script&gt; Tag</button>
+              </div>
+              <p class="hint" style="margin:0 0 10px">Exposes framework-neutral <code style="font-family:var(--font-mono);color:var(--text-primary)">window.mStash</code> + <code style="font-family:var(--font-mono);color:var(--text-primary)">window.mDash</code> synchronously — works in plain HTML, TypeScript, React, and Vue with no extra SDKs.</p>
+              <div class="code-box"><pre>${esc(embedTagFor(app, true))}</pre></div>
+            </div>
+
+            <div>
+              <div class="section-title">
+                <h3>2. AI agent guide &amp; TypeScript declarations</h3>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  <button class="btn btn-sm btn-cyan" id="btnCopyAiGuide">Copy AI Guide</button>
+                  <a class="btn btn-sm" href="${esc(integrationUrl)}" download="integration.md">Download integration.md</a>
+                  <a class="btn btn-sm" href="/mdash.d.ts" download="mdash.d.ts">Download mdash.d.ts</a>
+                </div>
+              </div>
+              <p class="hint" style="margin:0">Drop <code style="font-family:var(--font-mono);color:var(--text-primary)">integration.md</code> into Cursor, Copilot, or Claude Code, and include <code style="font-family:var(--font-mono);color:var(--text-primary)">mdash.d.ts</code> in TypeScript, React, or Vue projects for typed globals.</p>
+            </div>
+
+            <div>
+              <div class="section-title">
+                <h3>3. Framework quickstarts</h3>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button class="btn btn-sm ${state.snippetMode === "html" ? "btn-cyan" : ""}" data-snippet-mode="html">Embed HTML</button>
+                  <button class="btn btn-sm ${state.snippetMode === "ts" ? "btn-cyan" : ""}" data-snippet-mode="ts">TypeScript</button>
+                  <button class="btn btn-sm ${state.snippetMode === "react" ? "btn-cyan" : ""}" data-snippet-mode="react">React</button>
+                  <button class="btn btn-sm ${state.snippetMode === "vue" ? "btn-cyan" : ""}" data-snippet-mode="vue">Vue</button>
+                  <button class="btn btn-sm ${state.snippetMode === "esm" ? "btn-cyan" : ""}" data-snippet-mode="esm">ES Module</button>
+                  <button class="btn btn-sm btn-primary" id="btnCopyStarter">Copy Code</button>
+                </div>
+              </div>
+              <p class="code-caption"><span>${esc(starterCaptionFor(app))}</span></p>
+              <div class="code-box"><pre>${esc(starterSnippetFor(app))}</pre></div>
+            </div>
+          </div>
+        `;
+      }
+
+      function renderBenchLogs() {
+        if (!state.bench.logs.length) {
+          return `<div style="color:var(--text-muted)">Real-time frames (WebSocket acks, scores, room state, chat) will appear here…</div>`;
+        }
+        return state.bench.logs
+          .map((l) => `<div class="event-line"><span class="ts">${esc(l.ts)}</span><span class="ev">${esc(l.ev)}</span><span>${esc(l.detail)}</span></div>`)
+          .join("");
+      }
+
+      function renderTestbenchTab(app) {
+        const myOrigin = window.location.origin;
+        const origins = Array.isArray(app.allowedOrigins) ? app.allowedOrigins : [];
+        const originAllowed = origins.includes("*") || origins.includes(myOrigin);
+        const player = state.bench.player;
+        const room = state.bench.room;
+
+        return `
+          <div class="card" style="display:flex;flex-direction:column;gap:18px">
+            ${!originAllowed ? `
+              <div class="banner banner-warn">
+                <span>To sign in a test player right inside Studio, allow <strong>${esc(myOrigin)}</strong> on this game's m-stash app.</span>
+                <button class="btn btn-sm btn-primary" id="btnAllowStudioOrigin">Allow ${esc(myOrigin)}</button>
+              </div>
+            ` : ""}
+
+            <div class="bench-grid">
+              <div style="display:flex;flex-direction:column;gap:14px">
+                <div class="section-title" style="margin:0">
+                  <h3>Player Session (${esc(app.slug)})</h3>
+                  ${player ? `<button class="btn btn-sm" id="btnBenchLogout">Sign out player</button>` : ""}
+                </div>
+
+                ${!player ? `
+                  <div class="seg" style="margin-bottom:4px">
+                    <button type="button" class="${state.bench.mode === "signup" ? "active" : ""}" data-bench-mode="signup">New Test Player</button>
+                    <button type="button" class="${state.bench.mode === "login" ? "active" : ""}" data-bench-mode="login">Existing Player</button>
+                  </div>
+                  <form id="benchAuthForm">
+                    <div class="field">
+                      <label>Player Email</label>
+                      <input class="input" id="benchEmail" type="email" required value="player1@example.com" />
+                    </div>
+                    ${state.bench.mode === "signup" ? `
+                      <div class="field">
+                        <label>Username (3–32 lowercase)</label>
+                        <input class="input" id="benchUsername" type="text" required minlength="3" maxlength="32" value="player-${Math.floor(100 + Math.random() * 900)}" />
+                      </div>
+                    ` : ""}
+                    <div class="field">
+                      <label>Password (12+ chars)</label>
+                      <input class="input" id="benchPassword" type="password" required minlength="12" value="test-player-pass-123" />
+                    </div>
+                    <button class="btn btn-primary" type="submit" style="width:100%">
+                      ${state.bench.mode === "signup" ? "Sign up & Connect WebSocket" : "Log in & Connect WebSocket"}
+                    </button>
+                  </form>
+                ` : `
+                  <div class="banner banner-info">
+                    <span>Signed in as <strong>${esc(player.email || player.username || "player")}</strong></span>
+                    <span class="mono-pill">WS live</span>
+                  </div>
+
+                  <div style="display:flex;gap:8px;flex-wrap:wrap">
+                    <button class="btn btn-primary btn-sm" id="btnBenchScore">Submit Random Score (weekly)</button>
+                    <button class="btn btn-cyan btn-sm" id="btnBenchMatch">${room ? `Room ${esc(room.code)} (v${esc(room.stateVersion)})` : "Quick-Match Duel"}</button>
+                    ${room ? `<button class="btn btn-sm" id="btnBenchBump">Bump CAS State</button>` : ""}
+                    ${room ? `<button class="btn btn-sm" id="btnBenchChat">Send "gg!"</button>` : ""}
+                  </div>
+
+                  ${state.bench.topEntries.length ? `
+                    <div class="code-box" style="padding:10px 14px">
+                      <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:6px">Leaderboard · weekly</div>
+                      ${state.bench.topEntries.map((e, idx) => `
+                        <div style="display:flex;justify-content:space-between;font-family:var(--font-mono);font-size:12px;padding:2px 0">
+                          <span>#${idx + 1} ${esc(e.username)}</span>
+                          <span style="color:var(--mint)">${esc(e.score)}</span>
+                        </div>
+                      `).join("")}
+                    </div>
+                  ` : ""}
+                `}
+              </div>
+
+              <div>
+                <div class="section-title">
+                  <h3>Live Change-Stream Feed</h3>
+                  <button class="btn btn-sm" id="btnClearBenchLogs">Clear</button>
+                </div>
+                <div class="event-log" id="benchLogBox">${renderBenchLogs()}</div>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      function renderAccessTab(app) {
+        const myOrigin = window.location.origin;
+        const presets = [myOrigin, "http://localhost:5173", "http://localhost:3000", "http://localhost:8080"];
+
+        return `
+          <div style="display:flex;flex-direction:column;gap:18px">
+            <div class="card">
+              <div class="section-title">
+                <h3>Allowed Browser Origins</h3>
+                <button class="btn btn-sm btn-primary" id="btnSaveOrigins">Save Origins</button>
+              </div>
+              <p class="hint" style="margin:0 0 10px">Exact browser origins permitted to sign up, log in, and read/write player records on this game's <code style="font-family:var(--font-mono)">pk_</code>.</p>
+
+              <div class="chip-list">
+                ${state.draftOrigins.length
+                  ? state.draftOrigins.map((o, idx) => `
+                      <span class="chip">
+                        <span>${esc(o)}</span>
+                        <button type="button" data-remove-origin="${idx}" title="Remove">×</button>
+                      </span>
+                    `).join("")
+                  : `<span class="hint">None set (falls back to m-stash deployment defaults until you add origins).</span>`
+                }
+              </div>
+
+              <form id="addOriginForm" style="display:flex;gap:8px;margin-bottom:10px">
+                <input class="input" id="newOriginInput" style="flex:1;height:36px" type="url" placeholder="https://my-game.vercel.app" />
+                <button class="btn btn-sm" type="submit">Add Origin</button>
+              </form>
+
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                ${presets.map((p) => `
+                  <button type="button" class="btn btn-sm" data-preset-origin="${esc(p)}">+ ${esc(p.replace(/^https?:\/\//, ""))}</button>
+                `).join("")}
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="section-title">
+                <h3>Game Owner Login (<code style="font-family:var(--font-mono);color:var(--cyan)">role: "admin"</code>)</h3>
+              </div>
+              <p class="hint" style="margin:0 0 12px">
+                Used by trusted game servers to submit authoritative scores (<code style="font-family:var(--font-mono)">writer: "server"</code>) or write shared app configs.
+                <span id="ownerCurrentText">${state.ownerEmails.length ? `Current owner: <strong style="color:var(--text-primary)">${esc(state.ownerEmails.join(", "))}</strong>` : "No owner login set yet."}</span>
+              </p>
+              <form id="ownerForm" style="display:grid;grid-template-columns:1fr 1fr auto;gap:10px;align-items:end">
+                <div class="field" style="margin:0">
+                  <label>Owner Email</label>
+                  <input class="input" id="ownerEmailInput" type="email" required value="${esc(state.ownerEmails[0] || "")}" placeholder="admin@mygame.dev" />
+                </div>
+                <div class="field" style="margin:0">
+                  <label>New Password (12+ chars)</label>
+                  <input class="input" id="ownerPassInput" type="password" required minlength="12" maxlength="72" placeholder="12+ characters" />
+                </div>
+                <button class="btn btn-primary" style="height:40px" type="submit">Set Owner Login</button>
+              </form>
+            </div>
+
+            <div class="card" style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap">
+              <div>
+                <h3 style="margin:0 0 4px;font-size:15px">Credentials & Lifecycle</h3>
+                <span class="hint">Rotate the server-only <code style="font-family:var(--font-mono)">sk_…</code> secret key, pause traffic, or permanently delete this game.</span>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <button class="btn btn-sm" id="btnRotateSecret">Rotate Secret (sk_)</button>
+                <button class="btn btn-sm" id="btnToggleActive">${app.active === false ? "Resume Game" : "Pause Game"}</button>
+                <button class="btn btn-sm btn-danger" id="btnDeleteGame">Delete Game</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      function renderWorkspace() {
+        if (!state.apps.length) {
+          return `
+            <div class="card empty-box">
+              <h3>Create your first multiplayer game</h3>
+              <p>Each game gets its own isolated m-stash tenant, publishable <code style="font-family:var(--font-mono);color:var(--mint)">pk_</code> key, and one-line <code style="font-family:var(--font-mono);color:var(--cyan)">&lt;script&gt;</code> embed.</p>
+              <div style="display:flex;justify-content:center;gap:10px">
+                <button class="btn btn-primary" id="btnEmptyCreate">+ Create First Game</button>
+                <button class="btn" id="btnEmptyClaim">Claim Existing Sandbox</button>
+              </div>
+            </div>
+          `;
+        }
+
+        const app = selectedApp() || state.apps[0];
+        return `
+          <div class="workspace">
+            <aside class="sidebar">
+              <div class="sidebar-head">
+                <span>Your Games (${state.apps.length})</span>
+              </div>
+              <div class="game-list">
+                ${state.apps.map((item) => `
+                  <button type="button" class="game-item ${item.id === app.id ? "selected" : ""}" data-select-app="${esc(item.id)}">
+                    <div class="game-item-top">
+                      <span>${esc(item.displayName || item.slug)}</span>
+                      <span class="dot ${item.active === false ? "paused" : ""}"></span>
+                    </div>
+                    <div class="game-item-sub">${esc(item.publishableKey)}</div>
+                  </button>
+                `).join("")}
+              </div>
+            </aside>
+
+            <section class="stage">
+              <div class="card">
+                <div class="game-hero">
+                  <div>
+                    <h2>${esc(app.displayName || app.slug)}</h2>
+                    <div class="meta-row">
+                      <span class="mono-pill">slug: ${esc(app.slug)}</span>
+                      <span class="mono-pill">appId: ${esc(app.id)}</span>
+                      <span class="mono-pill" style="color:var(--mint)">${esc(app.publishableKey)}</span>
+                    </div>
+                  </div>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap">
+                    <button class="btn btn-sm" id="btnCopyPk">Copy pk_</button>
+                    <button class="btn btn-sm btn-primary" id="btnCopyOneTagQuick">Copy 1-Tag Embed</button>
+                    <button class="btn btn-sm" id="btnRefreshPulse" title="Refresh counts">↻</button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="pulseStripRoot">${renderPulseStrip()}</div>
+
+              <div class="tabs">
+                <button type="button" class="tab-btn ${state.activeTab === "embed" ? "active" : ""}" data-tab="embed">1-Tag Embed & AI Kit</button>
+                <button type="button" class="tab-btn ${state.activeTab === "bench" ? "active" : ""}" data-tab="bench">Live Testbench</button>
+                <button type="button" class="tab-btn ${state.activeTab === "access" ? "active" : ""}" data-tab="access">Origins & Access</button>
+              </div>
+
+              ${state.activeTab === "embed" ? renderEmbedTab(app) : ""}
+              ${state.activeTab === "bench" ? renderTestbenchTab(app) : ""}
+              ${state.activeTab === "access" ? renderAccessTab(app) : ""}
+            </section>
+          </div>
+        `;
+      }
+
+      function renderModal() {
+        const root = document.getElementById("modalRoot");
+        if (state.oneTimeSecret) {
+          const sec = state.oneTimeSecret;
+          root.innerHTML = `
+            <div class="modal-backdrop">
+              <div class="modal">
+                <h3>Save your one-time server secret</h3>
+                <p class="hint" style="margin:0 0 14px">
+                  <strong>${esc(sec.title)}</strong> is ready. This <code style="font-family:var(--font-mono);color:var(--coral)">sk_…</code> key is shown once and never stored by m-dash. Never place it in browser code—your game HTML uses <code style="font-family:var(--font-mono);color:var(--mint)">${esc(sec.pk)}</code>.
+                </p>
+                <div class="code-box"><pre>${esc(sec.secretKey)}</pre></div>
+                <div class="modal-actions">
+                  <button class="btn" id="btnCopySecretOnce">Copy sk_ Secret</button>
+                  <button class="btn btn-primary" id="btnDismissSecret">Done, I saved it</button>
+                </div>
+              </div>
+            </div>
+          `;
+          document.getElementById("btnCopySecretOnce").onclick = () => copyText(sec.secretKey, "Copied server secret key");
+          document.getElementById("btnDismissSecret").onclick = () => {
+            state.oneTimeSecret = null;
+            renderModal();
+          };
+          return;
+        }
+
+        if (state.modal === "new-game") {
+          const myOrigin = window.location.origin;
+          const defaultOrigins = Array.from(new Set([myOrigin, "http://localhost:5173", "http://localhost:3000"])).join(", ");
+          root.innerHTML = `
+            <div class="modal-backdrop" id="modalBg">
+              <div class="modal">
+                <h3>Create a new game</h3>
+                <p class="hint" style="margin:0 0 16px">Provisions an isolated m-stash app with its own <code style="font-family:var(--font-mono);color:var(--mint)">pk_</code> and live m-dash namespace.</p>
+                <form id="createGameForm">
+                  <div class="field">
+                    <label>Game Title</label>
+                    <input class="input" id="cgName" type="text" required maxlength="80" placeholder="Vice Drift Arena" />
+                  </div>
+                  <div class="field">
+                    <label>Unique Slug (3–64 lowercase letters, numbers, hyphens)</label>
+                    <input class="input" id="cgSlug" type="text" required minlength="3" maxlength="64" placeholder="vice-drift-arena" />
+                  </div>
+                  <div class="field">
+                    <label>Allowed Browser Origins (comma-separated)</label>
+                    <input class="input" id="cgOrigins" type="text" value="${esc(defaultOrigins)}" />
+                    <span class="hint">Pre-includes Studio and standard local dev ports so you can playtest immediately.</span>
+                  </div>
+                  <div class="modal-actions">
+                    <button type="button" class="btn" id="btnCancelModal">Cancel</button>
+                    <button type="submit" class="btn btn-primary" id="btnCreateSubmit">Create Game</button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          `;
+          const nameEl = document.getElementById("cgName");
+          const slugEl = document.getElementById("cgSlug");
+          let slugTouched = false;
+          slugEl.oninput = () => { slugTouched = true; };
+          nameEl.oninput = () => {
+            if (!slugTouched) {
+              const base = slugify(nameEl.value);
+              slugEl.value = base ? `${base}-${Math.floor(100 + Math.random() * 900)}` : "";
+            }
+          };
+          document.getElementById("btnCancelModal").onclick = () => { state.modal = null; renderModal(); };
+          document.getElementById("createGameForm").onsubmit = async (ev) => {
+            ev.preventDefault();
+            const btn = document.getElementById("btnCreateSubmit");
+            btn.disabled = true;
+            btn.textContent = "Provisioning…";
+            try {
+              const origins = document.getElementById("cgOrigins").value
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean);
+              const res = await studioApi("POST", "/v1/studio/apps", {
+                displayName: nameEl.value.trim(),
+                slug: slugEl.value.trim().toLowerCase(),
+                allowedOrigins: origins,
+              });
+              state.modal = null;
+              const created = res.data;
+              if (res.secretKey && created) {
+                state.oneTimeSecret = {
+                  title: created.displayName || created.slug,
+                  pk: created.publishableKey,
+                  secretKey: res.secretKey,
+                };
+              }
+              await refreshApps(created ? created.id : null);
+              state.activeTab = "embed";
+              render();
+              renderModal();
+              toast("Game created");
+            } catch (err) {
+              btn.disabled = false;
+              btn.textContent = "Create Game";
+              toast(err.message, true);
+            }
+          };
+          return;
+        }
+
+        if (state.modal === "claim") {
+          root.innerHTML = `
+            <div class="modal-backdrop">
+              <div class="modal">
+                <h3>Claim an m-stash sandbox</h3>
+                <p class="hint" style="margin:0 0 16px">Turn an ephemeral sandbox into a permanent live game without changing its <code style="font-family:var(--font-mono)">pk_</code>.</p>
+                <form id="claimGameForm">
+                  <div class="field">
+                    <label>Publishable Key (pk_…)</label>
+                    <input class="input" id="clPk" type="text" required placeholder="pk_..." />
+                  </div>
+                  <div class="field">
+                    <label>One-Time Claim Token</label>
+                    <input class="input" id="clToken" type="text" required placeholder="clm_..." />
+                  </div>
+                  <div class="modal-actions">
+                    <button type="button" class="btn" id="btnCancelClaim">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Claim Game</button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          `;
+          document.getElementById("btnCancelClaim").onclick = () => { state.modal = null; renderModal(); };
+          document.getElementById("claimGameForm").onsubmit = async (ev) => {
+            ev.preventDefault();
+            try {
+              const res = await studioApi("POST", "/v1/studio/apps/claim", {
+                publishableKey: document.getElementById("clPk").value.trim(),
+                claimToken: document.getElementById("clToken").value.trim(),
+                allowedOrigins: [window.location.origin, "http://localhost:5173"],
+              });
+              state.modal = null;
+              if (res.secretKey && res.data) {
+                state.oneTimeSecret = {
+                  title: res.data.displayName || res.data.slug,
+                  pk: res.data.publishableKey,
+                  secretKey: res.secretKey,
+                };
+              }
+              await refreshApps(res.data ? res.data.id : null);
+              render();
+              renderModal();
+              toast("Sandbox claimed as live game");
+            } catch (err) {
+              toast(err.message, true);
+            }
+          };
+          return;
+        }
+
+        root.innerHTML = "";
+      }
+
+      function bindWorkspaceEvents() {
+        const emptyCreate = document.getElementById("btnEmptyCreate");
+        if (emptyCreate) emptyCreate.onclick = () => { state.modal = "new-game"; renderModal(); };
+        const emptyClaim = document.getElementById("btnEmptyClaim");
+        if (emptyClaim) emptyClaim.onclick = () => { state.modal = "claim"; renderModal(); };
+
+        document.querySelectorAll("[data-select-app]").forEach((btn) => {
+          btn.onclick = () => {
+            const id = btn.getAttribute("data-select-app");
+            if (id && id !== state.selectedAppId) {
+              state.selectedAppId = id;
+              const current = selectedApp();
+              state.draftOrigins = current && Array.isArray(current.allowedOrigins) ? [...current.allowedOrigins] : [];
+              resetBenchForApp(current);
+              if (current) loadInspectorExtras(current.id, true);
+              render();
+            }
+          };
+        });
+
+        document.querySelectorAll("[data-tab]").forEach((btn) => {
+          btn.onclick = () => {
+            state.activeTab = btn.getAttribute("data-tab");
+            render();
+          };
+        });
+
+        const app = selectedApp();
+        if (!app) return;
+
+        const copyPk = document.getElementById("btnCopyPk");
+        if (copyPk) copyPk.onclick = () => copyText(app.publishableKey, "Copied publishable key");
+
+        const copyOneTagQuick = document.getElementById("btnCopyOneTagQuick");
+        if (copyOneTagQuick) copyOneTagQuick.onclick = () => copyText(embedTagFor(app), "Copied 1-tag embed");
+
+        const refreshPulse = document.getElementById("btnRefreshPulse");
+        if (refreshPulse) refreshPulse.onclick = () => loadInspectorExtras(app.id);
+
+        // Embed tab bindings
+        const jumpOrigins = document.getElementById("btnQuickJumpOrigins");
+        if (jumpOrigins) jumpOrigins.onclick = () => { state.activeTab = "access"; render(); };
+
+        const copyEmbedTag = document.getElementById("btnCopyEmbedTag");
+        if (copyEmbedTag) copyEmbedTag.onclick = () => copyText(embedTagFor(app), "Copied <script> embed tag");
+
+        const copyStarter = document.getElementById("btnCopyStarter");
+        if (copyStarter) copyStarter.onclick = () => copyText(starterSnippetFor(app), "Copied starter code");
+
+        const copyAiGuide = document.getElementById("btnCopyAiGuide");
+        if (copyAiGuide) {
+          copyAiGuide.onclick = async () => {
+            try {
+              const url = `/v1/studio/integration.md?app=${encodeURIComponent(app.publishableKey)}&name=${encodeURIComponent(app.displayName || app.slug)}&dash_url=${encodeURIComponent(window.location.origin)}`;
+              const res = await fetch(url);
+              const md = await res.text();
+              await copyText(md, "Copied integration.md for your AI agent");
+            } catch (err) {
+              toast(err.message, true);
+            }
+          };
+        }
+
+        document.querySelectorAll("[data-snippet-mode]").forEach((btn) => {
+          btn.onclick = () => {
+            state.snippetMode = btn.getAttribute("data-snippet-mode");
+            render();
+          };
+        });
+
+        // Testbench bindings
+        const allowStudioBtn = document.getElementById("btnAllowStudioOrigin");
+        if (allowStudioBtn) {
+          allowStudioBtn.onclick = async () => {
+            try {
+              const next = Array.from(new Set([...(app.allowedOrigins || []), window.location.origin]));
+              await studioApi("PATCH", `/v1/studio/apps/${encodeURIComponent(app.id)}`, { allowedOrigins: next });
+              await refreshApps(app.id);
+              render();
+              toast(`Allowed ${window.location.origin}`);
+            } catch (err) {
+              toast(err.message, true);
+            }
+          };
+        }
+
+        document.querySelectorAll("[data-bench-mode]").forEach((btn) => {
+          btn.onclick = () => {
+            state.bench.mode = btn.getAttribute("data-bench-mode");
+            render();
+          };
+        });
+
+        const clearLogsBtn = document.getElementById("btnClearBenchLogs");
+        if (clearLogsBtn) clearLogsBtn.onclick = () => { state.bench.logs = []; render(); };
+
+        const benchAuthForm = document.getElementById("benchAuthForm");
+        if (benchAuthForm) {
+          benchAuthForm.onsubmit = async (ev) => {
+            ev.preventDefault();
+            try {
+              const bundle = window.MDash.createGameBundle({
+                appKey: app.publishableKey,
+                dashUrl: window.location.origin,
+                stashUrl: state.config.mstashApiUrl || window.MDash.defaultStashUrl,
+                persist: null,
+              });
+              const email = document.getElementById("benchEmail").value.trim();
+              const password = document.getElementById("benchPassword").value;
+              let authRes;
+              if (state.bench.mode === "signup") {
+                const username = document.getElementById("benchUsername").value.trim();
+                authRes = await bundle.stash.signup({ email, password, username });
+              } else {
+                authRes = await bundle.stash.login({ email, password });
+              }
+              const ack = await bundle.dash.connect();
+              await bundle.dash.subscribe("board:weekly");
+              bundle.dash.on("board.score", (d) => logBench("board.score", d));
+
+              state.bench.bundle = bundle;
+              state.bench.player = { email, username: ack.username, uid: ack.uid || (authRes.user && authRes.user.id) };
+              logBench("ws.auth", ack);
+              const top = await bundle.dash.boards.top("weekly", { limit: 5 });
+              state.bench.topEntries = top.entries || [];
+              loadInspectorExtras(app.id);
+              render();
+              toast("Test player connected");
+            } catch (err) {
+              toast(err.message, true);
+            }
+          };
+        }
+
+        const benchLogout = document.getElementById("btnBenchLogout");
+        if (benchLogout) {
+          benchLogout.onclick = () => {
+            resetBenchForApp(app);
+            render();
+          };
+        }
+
+        const benchScore = document.getElementById("btnBenchScore");
+        if (benchScore) {
+          benchScore.onclick = async () => {
+            try {
+              const pts = Math.floor(500 + Math.random() * 2500);
+              const res = await state.bench.bundle.dash.boards.submit("weekly", pts);
+              logBench("score.submit", { score: pts, rank: res.rank, improved: res.improved });
+              const top = await state.bench.bundle.dash.boards.top("weekly", { limit: 5 });
+              state.bench.topEntries = top.entries || [];
+              loadInspectorExtras(app.id);
+              render();
+            } catch (err) {
+              toast(err.message, true);
+            }
+          };
+        }
+
+        const benchMatch = document.getElementById("btnBenchMatch");
+        if (benchMatch) {
+          benchMatch.onclick = async () => {
+            try {
+              const room = await state.bench.bundle.dash.rooms.quickMatch({
+                mode: "duel",
+                maxPlayers: 4,
+                initialState: { turn: 1, vibe: "miami" },
+              });
+              room.on("state", (r) => {
+                state.bench.room = { ...room, state: r.state, stateVersion: r.stateVersion };
+                logBench("room.updated", { code: r.code, v: r.stateVersion, state: r.state });
+                render();
+              });
+              room.on("chat", (m) => logBench("chat.message", `${m.senderName}: ${m.text}`));
+              state.bench.room = room;
+              logBench("quickMatch", { code: room.code, members: room.memberCount });
+              loadInspectorExtras(app.id);
+              render();
+            } catch (err) {
+              toast(err.message, true);
+            }
+          };
+        }
+
+        const benchBump = document.getElementById("btnBenchBump");
+        if (benchBump && state.bench.room) {
+          benchBump.onclick = async () => {
+            try {
+              const cur = state.bench.room;
+              const nextTurn = ((cur.state && cur.state.turn) || 0) + 1;
+              await cur.setState({ turn: nextTurn, updatedBy: state.bench.player.username }, { ifVersion: cur.stateVersion });
+              render();
+            } catch (err) {
+              toast(err.message, true);
+            }
+          };
+        }
+
+        const benchChat = document.getElementById("btnBenchChat");
+        if (benchChat && state.bench.room) {
+          benchChat.onclick = async () => {
+            try {
+              await state.bench.room.chat("gg! live from Studio");
+            } catch (err) {
+              toast(err.message, true);
+            }
+          };
+        }
+
+        // Access tab bindings
+        document.querySelectorAll("[data-remove-origin]").forEach((btn) => {
+          btn.onclick = () => {
+            const idx = Number(btn.getAttribute("data-remove-origin"));
+            state.draftOrigins.splice(idx, 1);
+            render();
+          };
+        });
+
+        document.querySelectorAll("[data-preset-origin]").forEach((btn) => {
+          btn.onclick = () => {
+            const val = btn.getAttribute("data-preset-origin");
+            if (val && !state.draftOrigins.includes(val)) {
+              state.draftOrigins.push(val);
+              render();
+            }
+          };
+        });
+
+        const addOriginForm = document.getElementById("addOriginForm");
+        if (addOriginForm) {
+          addOriginForm.onsubmit = (ev) => {
+            ev.preventDefault();
+            const raw = document.getElementById("newOriginInput").value.trim().replace(/\/+$/, "");
+            if (raw && !state.draftOrigins.includes(raw)) {
+              state.draftOrigins.push(raw);
+              render();
+            }
+          };
+        }
+
+        const saveOriginsBtn = document.getElementById("btnSaveOrigins");
+        if (saveOriginsBtn) {
+          saveOriginsBtn.onclick = async () => {
+            try {
+              await studioApi("PATCH", `/v1/studio/apps/${encodeURIComponent(app.id)}`, {
+                allowedOrigins: state.draftOrigins,
+              });
+              await refreshApps(app.id);
+              render();
+              toast("Allowed origins updated");
+            } catch (err) {
+              toast(err.message, true);
+            }
+          };
+        }
+
+        const ownerForm = document.getElementById("ownerForm");
+        if (ownerForm) {
+          ownerForm.onsubmit = async (ev) => {
+            ev.preventDefault();
+            try {
+              const email = document.getElementById("ownerEmailInput").value.trim();
+              const password = document.getElementById("ownerPassInput").value;
+              await studioApi("PUT", `/v1/studio/apps/${encodeURIComponent(app.id)}/owner`, { email, password });
+              document.getElementById("ownerPassInput").value = "";
+              await loadInspectorExtras(app.id);
+              toast("Game owner login saved");
+            } catch (err) {
+              toast(err.message, true);
+            }
+          };
+        }
+
+        const rotateBtn = document.getElementById("btnRotateSecret");
+        if (rotateBtn) {
+          rotateBtn.onclick = async () => {
+            if (!confirm(`Rotate the server secret key (sk_) for ${app.displayName || app.slug}? Any backend using the previous sk_ will stop working immediately.`)) return;
+            try {
+              const res = await studioApi("POST", `/v1/studio/apps/${encodeURIComponent(app.id)}/rotate-secret`);
+              if (res.secretKey) {
+                state.oneTimeSecret = {
+                  title: app.displayName || app.slug,
+                  pk: app.publishableKey,
+                  secretKey: res.secretKey,
+                };
+                renderModal();
+              }
+            } catch (err) {
+              toast(err.message, true);
+            }
+          };
+        }
+
+        const toggleActiveBtn = document.getElementById("btnToggleActive");
+        if (toggleActiveBtn) {
+          toggleActiveBtn.onclick = async () => {
+            try {
+              const nextActive = app.active === false;
+              await studioApi("PATCH", `/v1/studio/apps/${encodeURIComponent(app.id)}`, { active: nextActive });
+              await refreshApps(app.id);
+              render();
+              toast(nextActive ? "Game resumed" : "Game paused");
+            } catch (err) {
+              toast(err.message, true);
+            }
+          };
+        }
+
+        const deleteBtn = document.getElementById("btnDeleteGame");
+        if (deleteBtn) {
+          deleteBtn.onclick = async () => {
+            if (!confirm(`Permanently delete "${app.displayName || app.slug}" and all of its m-stash users and records?`)) return;
+            try {
+              await studioApi("DELETE", `/v1/studio/apps/${encodeURIComponent(app.id)}`);
+              await refreshApps();
+              render();
+              toast("Game deleted");
+            } catch (err) {
+              toast(err.message, true);
+            }
+          };
+        }
+      }
+
+      function render() {
+        renderTopbar();
+        const root = document.getElementById("appRoot");
+        if (!state.session) {
+          root.innerHTML = renderAuthGate();
+          document.querySelectorAll("[data-auth-mode]").forEach((btn) => {
+            btn.onclick = () => {
+              state.authMode = btn.getAttribute("data-auth-mode");
+              render();
+            };
+          });
+          const form = document.getElementById("authForm");
+          if (form) {
+            form.onsubmit = async (ev) => {
+              ev.preventDefault();
+              const submitBtn = document.getElementById("authSubmitBtn");
+              submitBtn.disabled = true;
+              try {
+                const email = document.getElementById("authEmail").value.trim();
+                const password = document.getElementById("authPassword").value;
+                const endpoint = state.authMode === "signup"
+                  ? "/v1/studio/auth/signup"
+                  : "/v1/studio/auth/login";
+                const res = await studioApi("POST", endpoint, { email, password });
+                saveSession({ token: res.token, builder: res.builder });
+                await refreshApps();
+                render();
+                toast(state.authMode === "signup" ? "Welcome to m-dash Studio" : "Signed in");
+              } catch (err) {
+                submitBtn.disabled = false;
+                toast(err.message, true);
+              }
+            };
+          }
+          return;
+        }
+
+        root.innerHTML = renderWorkspace();
+        bindWorkspaceEvents();
+      }
+
+      bootstrap();
+    })();
+  </script>
+</body>
+</html>

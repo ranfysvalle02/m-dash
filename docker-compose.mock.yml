@@ -24,6 +24,7 @@ services:
   m-dash:
     environment:
       MSTASH_API_URL: http://mock-mstash:4000
+      MSTASH_PUBLIC_URL: http://localhost:${MOCK_MSTASH_PORT:-4000}
     depends_on:
       mock-mstash:
         condition: service_healthy
