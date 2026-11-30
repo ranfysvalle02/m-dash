@@ -1,6 +1,6 @@
 # The Secret We Never Keep: Zero-Credential Multiplayer and the One-Tag Studio
 
-*6 min read*
+*8 min read*
 
 Every time two backend services meet, somebody reaches for a god-key.
 
@@ -8,11 +8,13 @@ A shared `JWT_SECRET` gets copied into a second deployment's environment variabl
 
 When we built **m-dash**—the Rust real-time runtime and Creator Studio layered beside **m-stash**—the obvious question came up immediately: *don't we need a private m-stash token on the backend?*
 
-The answer is no. Grep `m-dash`'s entire configuration for an `m-stash` signing key, secret key, or platform token and you find a single public URL:
+The answer is no. Grep `m-dash`'s entire configuration for an `m-stash` signing key, secret key, or platform token and you find a public URL:
 
 ```env
 MSTASH_API_URL=https://m-stash.com
 ```
+
+(Plus, optionally, `MSTASH_PUBLIC_URL` when browsers reach m-stash at a different address than the server does. It is also just a URL.)
 
 Turning that apparent "missing credential" into the spine of both our security posture and our one-tag developer experience is the cleanest architectural decision in the project.
 
@@ -43,7 +45,7 @@ When a player submits a score, joins a duel room, or opens a WebSocket, `m-dash`
 
 Engineers righteously distrust "zero-trust" slogans that hide the bill, so let's measure both sides honestly.
 
-**First, the exact blast radius.** If an attacker compromised an `m-dash` host environment, they would obtain `m-dash`'s own MongoDB URI—exposing ephemeral rooms, chat logs, and leaderboards inside the `m_dash` database. That is a real operational incident requiring network allowlists, least-privilege DB credentials, and key rotation. What they would **not** obtain is any ability to mint or forge tokens, impersonate an admin, read player emails or private `m-stash` saves, or pivot laterally into `m-stash`. Cross-service and identity blast radius is **zero** because the credential that would grant it does not exist on the machine.
+**First, the exact blast radius.** If an attacker compromised an `m-dash` host environment, they would obtain `m-dash`'s own MongoDB URI, which exposes everything in the `m_dash` database: rooms, chat logs, leaderboards, presence, player profile cards, referee modules, hosted game files, and recent vibe-coding prompts. They would also get whatever operational keys that host holds, such as a `GEMINI_API_KEY` or a metrics token. That is a real operational incident requiring network allowlists, least-privilege DB credentials, and key rotation. What they would **not** obtain is any ability to mint or forge tokens, impersonate an admin, read player emails or private `m-stash` saves, or pivot laterally into `m-stash`. Cross-service and identity blast radius is **zero** because the credential that would grant it does not exist on the machine.
 
 **Second, the tax we pay for it: availability coupling.** Borrowing trust live means an uncached authentication check depends on `m-stash` answering within three seconds. **We explicitly traded availability independence for a zero-secret blast radius.**
 
@@ -65,7 +67,19 @@ Instead, `m-stash` already separates **control-plane builders** (`role: "builder
 2. Studio relays `/v1/studio/*` calls server-to-server to `{MSTASH_API_URL}/v1/builder/*` using the creator's own bearer token, stripping cookies so browser sessions stay immune to cross-site request forgery and never persisting credentials or one-time `sk_` keys.
 3. Clicking **+ New Game** provisions an isolated `m-stash` tenant with its own `pk_…`, configures per-game **Allowed Browser Origins** (`PATCH /v1/builder/apps/{id}`) so `m-stash`'s deployment-wide CORS stays locked down, lets creators deploy and simulate **sandboxed `wasmtime` room referees** per game mode, and surfaces unified telemetry across both layers—registered players and durable records from `m-stash` alongside live rooms, presence leases, WASM hooks, and leaderboard entries from `m-dash`.
 
+Studio also hosts games and writes them. **Hosting** gives any single HTML file a public link for five days, and **vibe coding** turns a description into a game, reviews it, and hosts it. Both put strangers' code in front of players, which is the subject of the next section.
+
 One person can be both a creator and a player without muddying scopes: they manage games with their builder account, configure an optional per-game `admin` owner login for server-authoritative writes, and playtest inside each game's isolated player roster.
+
+## Hosting Code You Didn't Write
+
+The zero-secret rule has a twin: **never let untrusted code share an origin with anything it could abuse.** A hosted game might be a creator's first experiment or the output of a model, and either way the platform has to assume it is hostile.
+
+- **One origin per game.** Every hosted site is served from its own subdomain (`{id}.play.example.com`). Player sessions live in that origin's storage, so one game can never read another game's tokens. The sites zone serves hosted games and nothing else, so no game shares an origin with Studio's builder session.
+- **A browser-enforced fence.** Each page gets a strict Content-Security-Policy and sandbox. It may load the embed only from m-dash, connect only to m-dash and m-stash, and use only `data:`/`blob:` images. No `eval`, no remote scripts, no frames, no form posts, no navigating away with data.
+- **Explain before enforcing.** Every upload runs a deterministic audit (raw network calls, obfuscated property access like `window['fe'+'tch']`, credential reads) and is refused with reasons. Vibe-coded games additionally pass an AI reviewer that fails closed and treats any text addressed to it as an attack.
+
+Player avatars follow the same philosophy. An avatar is never a URL; it's a code like `"pixels:3f9a1c2b"` that the embed draws locally as an SVG. A URL-based avatar is a tracking pixel waiting to happen, since every render tells a third party who looked at whom. A code-based avatar can't phone home, renders under the strictest CSP, and every player has one from their first request.
 
 ## Why One `<script>` Tag Beats Five Framework Wrappers
 
@@ -84,7 +98,7 @@ Browser globals—done cleanly—solve this at the root. Every game created in S
 When the browser parses that tag, `/mdash-embed.js` (stamped with the deployment's `m-stash` origin) **synchronously** initializes both framework-neutral globals before the next script executes:
 
 - **`window.mStash`** — player sign-up, login, optional `sessionStorage`/`localStorage` persistence, and private/shared record CRUD.
-- **`window.mDash`** — leaderboards, capacity-safe rooms, `quickMatch`, CAS state, chat, presence, and live WebSocket/SSE subscriptions.
+- **`window.mDash`** — leaderboards, capacity-safe rooms, `quickMatch`, CAS state, refereed actions, chat, presence, player profiles and generated avatars, and live WebSocket/SSE subscriptions.
 
 Crucially, the embed wires their lifecycles together: calling `mStash.logout()` or switching accounts automatically invokes `mDash.disconnect()`, tearing down any authenticated WebSocket so a live room connection can never outlive the token that authorized it.
 

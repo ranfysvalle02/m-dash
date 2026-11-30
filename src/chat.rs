@@ -31,7 +31,7 @@ pub async fn authorize_channel(
     player: &VerifiedPlayer,
     channel: &str,
 ) -> Result<bool, ApiError> {
-    if channel == "global" || channel == "presence" {
+    if matches!(channel, "global" | "presence" | "profiles") {
         return Ok(true);
     }
     if let Some(mode) = channel.strip_prefix("lobby:") {
@@ -171,6 +171,8 @@ pub async fn insert_chat_message(
         "channel": &channel,
         "senderId": &player.uid,
         "senderName": &profile.username,
+        "senderDisplayName": &profile.display_name,
+        "senderAvatar": &profile.avatar,
         "kind": "chat",
         "text": text,
         "createdAt": now,

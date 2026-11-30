@@ -6,9 +6,110 @@ use axum::{
 
 use crate::config::AppState;
 
-const MDASH_CORE_JS: &str = r#"function createDash({ url, app, stash }) {
+const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
   if (!url || !app) throw new Error("createDash needs { url, app }");
   const base = String(url).replace(/\/+$/, "");
+  // Generated avatars: a code like "pixels:3f9a1c2b" (style + 32-bit seed),
+  // drawn here as an inline SVG. Nothing is fetched, so avatars work under
+  // strict CSPs (img-src data:) and can never act as tracking pixels.
+  const AVATAR_STYLES = ["pixels", "rings", "orbit", "bauhaus"];
+  const AVATAR_CODE = /^(pixels|rings|orbit|bauhaus):[0-9a-f]{8}$/;
+  const AVATAR_COLORS = ["#ff4fd8", "#22d3ee", "#00ed64", "#ffb547", "#8b5cf6", "#ff5d6c", "#3b82f6", "#a3e635"];
+  const AVATAR_INK = "#10131c";
+  // FNV-1a over UTF-8; the server derives the same default.
+  function fnv1a(text) {
+    let h = 0x811c9dc5;
+    for (const b of new TextEncoder().encode(String(text ?? ""))) {
+      h ^= b;
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h;
+  }
+  const hex8 = (n) => (n >>> 0).toString(16).padStart(8, "0");
+  const isAvatar = (code) => typeof code === "string" && AVATAR_CODE.test(code);
+  function avatarFor(uid) {
+    const h = fnv1a(uid);
+    return `${AVATAR_STYLES[h % AVATAR_STYLES.length]}:${hex8(h)}`;
+  }
+  function randomAvatar(style) {
+    const [a, b] = globalThis.crypto.getRandomValues(new Uint32Array(2));
+    const pick = AVATAR_STYLES.includes(style) ? style : AVATAR_STYLES[a % AVATAR_STYLES.length];
+    return `${pick}:${hex8(b)}`;
+  }
+  // mulberry32: a tiny deterministic PRNG, so one seed always draws one picture.
+  function seeded(seed) {
+    let t = seed >>> 0;
+    return () => {
+      t = (t + 0x6d2b79f5) >>> 0;
+      let x = Math.imul(t ^ (t >>> 15), t | 1);
+      x ^= x + Math.imul(x ^ (x >>> 7), x | 61);
+      return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const n1 = (v) => Number(v.toFixed(1));
+  const AVATAR_ART = {
+    // A GitHub-style identicon: a mirrored 5×5 grid in one color, with accents.
+    pixels(r, [fg, accent]) {
+      const cells = [];
+      for (let y = 0; y < 5; y++) {
+        for (let x = 0; x < 3; x++) {
+          if (r() < 0.5) continue;
+          const color = r() < 0.18 ? accent : fg;
+          for (const cx of new Set([x, 4 - x])) {
+            cells.push(`<rect x="${12 + cx * 8}" y="${12 + y * 8}" width="8.4" height="8.4" fill="${color}"/>`);
+          }
+        }
+      }
+      if (!cells.length) cells.push(`<rect x="28" y="28" width="8.4" height="8.4" fill="${fg}"/>`);
+      return `<rect width="64" height="64" fill="${AVATAR_INK}"/>${cells.join("")}`;
+    },
+    // Off-center concentric circles.
+    rings(r, colors) {
+      const cx = n1(22 + r() * 20);
+      const cy = n1(22 + r() * 20);
+      const rings = [46, 34, 22, 11].map((radius, i) =>
+        `<circle cx="${cx}" cy="${cy}" r="${n1(radius - r() * 4)}" fill="${colors[i + 1]}"/>`);
+      return `<rect width="64" height="64" fill="${colors[0]}"/>${rings.join("")}`;
+    },
+    // A planet with a tilted ring and a moon or two.
+    orbit(r, [planet, ring, moon]) {
+      const tilt = n1(-40 + r() * 80);
+      const size = n1(12 + r() * 6);
+      const moons = Array.from({ length: 1 + Math.floor(r() * 2) }, () => {
+        const a = r() * Math.PI * 2;
+        const d = 22 + r() * 5;
+        return `<circle cx="${n1(32 + Math.cos(a) * d)}" cy="${n1(32 + Math.sin(a) * d)}" r="${n1(2.5 + r() * 2.5)}" fill="${moon}"/>`;
+      });
+      return `<rect width="64" height="64" fill="${AVATAR_INK}"/>` +
+        `<circle cx="32" cy="32" r="${size}" fill="${planet}"/>` +
+        `<ellipse cx="32" cy="32" rx="${n1(size + 9)}" ry="${n1(size / 3)}" fill="none" stroke="${ring}" stroke-width="3" transform="rotate(${tilt} 32 32)"/>` +
+        moons.join("");
+    },
+    // Overlapping Bauhaus shapes: a turned square, a disc, and a bar.
+    bauhaus(r, [bg, disc, square, bar]) {
+      const spin = (max) => n1(-max + r() * max * 2);
+      return `<rect width="64" height="64" fill="${bg}"/>` +
+        `<rect x="${n1(8 + r() * 14)}" y="${n1(8 + r() * 14)}" width="30" height="30" fill="${square}" transform="rotate(${spin(45)} 32 32)"/>` +
+        `<circle cx="${n1(22 + r() * 20)}" cy="${n1(22 + r() * 20)}" r="${n1(11 + r() * 6)}" fill="${disc}"/>` +
+        `<rect x="2" y="${n1(28 + r() * 8)}" width="60" height="6" fill="${bar}" transform="rotate(${spin(60)} 32 32)"/>`;
+    },
+  };
+  function avatarSvg(code) {
+    const [style, seed] = (isAvatar(code) ? code : "pixels:00000000").split(":");
+    const r = seeded(parseInt(seed, 16));
+    const colors = AVATAR_COLORS
+      .map((color) => [r(), color])
+      .sort((a, b) => a[0] - b[0])
+      .map(([, color]) => color);
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">` +
+      `<clipPath id="c"><circle cx="32" cy="32" r="32"/></clipPath>` +
+      `<g clip-path="url(#c)">${AVATAR_ART[style](r, colors)}</g></svg>`;
+  }
+  function avatarUrl(code, size = 64) {
+    const px = Math.max(16, Math.min(512, Math.round(Number(size) || 64)));
+    const svg = avatarSvg(code).replace("<svg ", `<svg width="${px}" height="${px}" `);
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  }
   let ws = null;
   let wsReady = null;
   let manualClose = false;
@@ -182,7 +283,7 @@ const MDASH_CORE_JS: &str = r#"function createDash({ url, app, stash }) {
     };
     es.onmessage = dispatch;
     for (const name of ["ready", "resync", "room.updated", "room.created", "room.closed",
-      "chat.message", "board.score", "presence.update", "rtc.signal"]) {
+      "chat.message", "board.score", "presence.update", "profile.updated", "rtc.signal"]) {
       es.addEventListener(name, dispatch);
     }
     return {
@@ -228,6 +329,10 @@ const MDASH_CORE_JS: &str = r#"function createDash({ url, app, stash }) {
       },
       signal(to, payload) {
         return send({ op: "rtc.signal", code, to, payload });
+      },
+      // Unpersisted relay to everyone in the room (cursors, emotes); listen with room.on(event, fn).
+      broadcast(event, data) {
+        return send({ op: "room.broadcast", code, event, data });
       },
       leave() {
         activeSubs.delete(ch);
@@ -295,8 +400,33 @@ const MDASH_CORE_JS: &str = r#"function createDash({ url, app, stash }) {
       set: (status, roomCode, meta) => request("PUT", "/v1/presence", { status, roomCode, meta }),
       get: (users) => request("GET", `/v1/presence?users=${encodeURIComponent(users.join(","))}`),
     },
+    profile: {
+      me: async () => (await request("GET", "/v1/profiles/me")).profile,
+      update: async (patch) => (await request("PATCH", "/v1/profiles/me", patch)).profile,
+      get: async ({ ids = [], usernames = [] } = {}) => {
+        const q = new URLSearchParams();
+        if (ids.length) q.set("ids", ids.join(","));
+        if (usernames.length) q.set("usernames", usernames.join(","));
+        return (await request("GET", `/v1/profiles?${q}`)).profiles;
+      },
+      watch: async (fn) => {
+        const off = on("profiles:profile.updated", fn);
+        await subscribe("profiles");
+        return off;
+      },
+    },
+    avatars: {
+      styles: [...AVATAR_STYLES],
+      isValid: isAvatar,
+      url: avatarUrl,
+      svg: avatarSvg,
+      random: randomAvatar,
+      defaultFor: avatarFor,
+      /** The avatar a player shows: their chosen one, else their default. */
+      of: (player) => (isAvatar(player?.avatar) ? player.avatar : avatarFor(player?.userId ?? player?.uid)),
+    },
   };
-}"#;
+}"##;
 
 const EMBED_WRAPPER_TEMPLATE: &str = r#"// m-dash one-tag browser embed: wires BOTH window.mStash (identity + saves)
 // and window.mDash (leaderboards + rooms + chat + presence + live fan-out).
@@ -648,6 +778,34 @@ export interface AuthAckData {
   uid: string;
   username: string;
   displayName: string;
+  avatar: AvatarId;
+}
+
+export type AvatarStyle = "pixels" | "rings" | "orbit" | "bauhaus";
+
+/** A generated avatar: style plus an 8-hex-digit seed, e.g. "pixels:3f9a1c2b". Draw it with `mDash.avatars.url`. */
+export type AvatarId = `${AvatarStyle}:${string}`;
+
+/** A player's card in this game. `username` is their m-stash handle and never changes. */
+export interface PlayerProfile {
+  _id?: string;
+  appId: string;
+  userId: string;
+  username: string;
+  displayName: string;
+  avatar: AvatarId;
+  bio?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+/** Fields to change. `null` resets: displayName to the username, avatar to the default, bio to none. */
+export interface ProfileUpdate {
+  /** 1–24 characters with at least one letter or digit; staff-like names are refused. */
+  displayName?: string | null;
+  avatar?: AvatarId | null;
+  /** Up to 140 characters. */
+  bio?: string | null;
 }
 
 export type RoomVisibility = "public" | "private";
@@ -663,6 +821,7 @@ export interface BoardEntry {
   userId: string;
   username: string;
   displayName: string;
+  avatar: AvatarId;
   score: number;
   rank?: number;
   meta?: Record<string, unknown>;
@@ -711,6 +870,7 @@ export interface RoomMember {
   userId: string;
   username: string;
   displayName: string;
+  avatar: AvatarId;
   joinedAt: string;
 }
 
@@ -754,7 +914,11 @@ export interface ChatMessage {
   appId: string;
   channel: string;
   senderId: string;
+  /** The sender's username. */
   senderName: string;
+  /** Display name and avatar at the time the message was sent. */
+  senderDisplayName: string;
+  senderAvatar: AvatarId;
   kind: "chat" | "system";
   text: string;
   createdAt: string;
@@ -770,6 +934,8 @@ export interface PresenceEntry {
   appId: string;
   userId: string;
   username: string;
+  displayName: string;
+  avatar: AvatarId;
   status: PresenceStatus;
   roomCode?: string;
   meta?: Record<string, unknown>;
@@ -834,6 +1000,8 @@ export interface DashRoom<TState = Record<string, unknown>> extends RoomData<TSt
   ): Promise<RoomActionResult<TState>>;
   chat(text: string): Promise<{ message: ChatMessage }>;
   signal<TPayload = unknown>(to: string, payload: TPayload): Promise<Record<string, never>>;
+  /** Relays `data` to every member (not stored; 20/s per player). Receive with `room.on(event, fn)`. */
+  broadcast<TData = unknown>(event: string, data: TData): Promise<Record<string, never>>;
   leave(): Promise<RoomData<TState>>;
 }
 
@@ -912,6 +1080,30 @@ export interface DashClient {
       meta?: Record<string, unknown>
     ): Promise<PresenceEntry>;
     get(users: string[]): Promise<{ presence: PresenceEntry[] }>;
+  };
+  profile: {
+    /** Your card in this game (created the first time m-dash sees you). */
+    me(): Promise<PlayerProfile>;
+    /** Changes your card. Open rooms, presence, and leaderboard rows update live. Limited to 6 per minute. */
+    update(patch: ProfileUpdate): Promise<PlayerProfile>;
+    /** Other players' cards, by user id and/or username (50 at most). */
+    get(query: { ids?: string[]; usernames?: string[] }): Promise<PlayerProfile[]>;
+    /** Calls `fn` whenever any player in this game changes their card. Returns an unsubscribe function. */
+    watch(fn: (profile: PlayerProfile) => void): Promise<() => void>;
+  };
+  avatars: {
+    styles: AvatarStyle[];
+    isValid(code: unknown): code is AvatarId;
+    /** An SVG data URL for <img src>; works under strict CSPs. `size` is in CSS pixels (16–512). */
+    url(code: string, size?: number): string;
+    /** The SVG markup itself, for inline use. */
+    svg(code: string): string;
+    /** A fresh random avatar, optionally of one style: the "shuffle" button. */
+    random(style?: AvatarStyle): AvatarId;
+    /** The avatar a player has until they pick one (same choice as the server). */
+    defaultFor(userId: string): AvatarId;
+    /** The avatar to show for a member, entry, or profile: its `avatar`, else the default for its user id. */
+    of(player: { avatar?: string; userId?: string; uid?: string } | null | undefined): AvatarId;
   };
 }
 
@@ -1020,5 +1212,8 @@ mod tests {
         assert!(js.contains("global.mStash = bundle.stash;"));
         assert!(js.contains("global.mDash = bundle.dash;"));
         assert!(js.contains("function createDash("));
+        // The embed validates the same avatar styles the server accepts.
+        let styles = crate::avatars::STYLES.join("|");
+        assert!(js.contains(&format!("/^({styles}):[0-9a-f]{{8}}$/")));
     }
 }

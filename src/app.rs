@@ -22,14 +22,14 @@ use tower_http::{
 use tracing::{info_span, warn};
 
 use crate::{
-    boards, chat,
+    avatars, boards, chat,
     config::{AppState, Config},
     db,
     error::ApiError,
     hub::Hub,
     limits::RateLimiter,
     metrics::Metrics,
-    presence,
+    presence, profiles,
     rooms::{self, RoomLanes},
     sites, sse, starters, studio, vibe,
     wasm::{self, WasmRuntime},
@@ -137,6 +137,7 @@ pub async fn init_state(
     let db = client.database(&cfg.mongo_db);
 
     db::ensure_indexes(&db).await?;
+    profiles::ensure_indexes(&db).await?;
 
     Ok(AppState {
         cfg: cfg.clone(),
@@ -150,7 +151,8 @@ pub async fn init_state(
             .time_to_live(cfg.admin_cache_ttl)
             .max_capacity(5_000)
             .build(),
-        profile_cache: Cache::builder()
+        profile_cards: Default::default(),
+        identity_cache: Cache::builder()
             .time_to_live(Duration::from_secs(300))
             .max_capacity(50_000)
             .build(),
@@ -274,6 +276,13 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/chat/{channel}/messages",
             get(chat::get_chat_messages).post(chat::post_chat_message),
         )
+        // Player profiles & pre-baked avatars
+        .route("/v1/avatars", get(avatars::get_avatars))
+        .route(
+            "/v1/profiles/me",
+            get(profiles::get_my_profile).patch(profiles::patch_my_profile),
+        )
+        .route("/v1/profiles", get(profiles::get_profiles))
         // Presence & Real-Time
         .route(
             "/v1/presence",

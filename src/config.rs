@@ -9,10 +9,11 @@ use mongodb::Database;
 use tokio::sync::broadcast;
 
 use crate::{
-    auth::{CachedAuth, PlayerProfile},
+    auth::{CachedAuth, Identity},
     hub::Hub,
     limits::RateLimiter,
     metrics::Metrics,
+    profiles::ProfileCards,
     rooms::RoomLanes,
     sse::SseTicket,
     wasm::{DEFAULT_WASM_FUEL, WasmRuntime, default_wasm_concurrency},
@@ -364,7 +365,10 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub user_auth_cache: Cache<String, CachedAuth>,
     pub admin_auth_cache: Cache<String, CachedAuth>,
-    pub profile_cache: Cache<(String, String), PlayerProfile>,
+    /// m-stash identities by `(appId, uid)`.
+    pub identity_cache: Cache<(String, String), Identity>,
+    /// Player profile cards by `(appId, uid)`, kept fresh by the change stream.
+    pub profile_cards: Arc<ProfileCards>,
     pub sse_tickets: Cache<String, SseTicket>,
     pub hub: Arc<Hub>,
     pub room_lanes: Arc<RoomLanes>,

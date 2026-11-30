@@ -17,6 +17,7 @@ use crate::{
     config::AppState,
     db::{extract_member_uids, sanitize_doc_for_wire},
     hub::Hub,
+    profiles::ProfileCards,
     projection::split_room_wire,
     routing::{self, Anchor, Feed, StreamCursor, StreamFilter},
     wasm::WasmRuntime,
@@ -187,7 +188,13 @@ async fn watch_feed(state: AppState, feed: Feed) {
                         .flatten();
                     if dedupe.admit(&id) {
                         state.metrics.stream_events.fetch_add(1, Ordering::Relaxed);
-                        dispatch_change_event(&hub, &state.wasm, ev, Some(&id));
+                        dispatch_change_event(
+                            &hub,
+                            &state.wasm,
+                            &state.profile_cards,
+                            ev,
+                            Some(&id),
+                        );
                     } else {
                         state
                             .metrics
@@ -333,6 +340,7 @@ fn anchor_of(ev: &ChangeStreamEvent<Document>) -> Option<Anchor> {
 pub fn dispatch_change_event(
     hub: &Hub,
     wasm: &WasmRuntime,
+    profile_cards: &ProfileCards,
     ev: ChangeStreamEvent<Document>,
     event_id: Option<&str>,
 ) {
@@ -354,6 +362,23 @@ pub fn dispatch_change_event(
             wasm.invalidate_hook(app_id, mode);
         } else {
             wasm.invalidate_all_meta();
+        }
+        return;
+    }
+    if coll == routing::PROFILES {
+        if let Some(card) = ev.full_document.as_ref() {
+            profile_cards.refresh(card);
+            if let Ok(app_id) = card.get_str("appId")
+                && hub.has_interest(app_id, "profiles")
+            {
+                hub.publish(
+                    app_id,
+                    "profiles",
+                    "profile.updated",
+                    sanitize_doc_for_wire(card),
+                    event_id,
+                );
+            }
         }
         return;
     }

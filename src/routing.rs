@@ -11,7 +11,8 @@
 //!
 //! Insert-only collections (`messages`, `signals`, `ephemeral`) are filtered on
 //! `fullDocument` fields, which MongoDB also pushes into the oplog scan for
-//! inserts.
+//! inserts. Low-volume control collections (`room_hooks`, `profiles`) are
+//! watched by every node, because every node caches what they hold.
 
 use std::{
     borrow::Cow,
@@ -32,6 +33,7 @@ pub const MESSAGES: &str = "messages";
 pub const SIGNALS: &str = "signals";
 pub const EPHEMERAL: &str = "ephemeral";
 pub const ROOM_HOOKS: &str = "room_hooks";
+pub const PROFILES: &str = "profiles";
 
 const WATCHED_OPS: [&str; 4] = ["insert", "update", "replace", "delete"];
 
@@ -54,6 +56,10 @@ pub fn room_id(app_id: &str, code: &str) -> String {
 
 pub fn presence_id(app_id: &str, uid: &str) -> String {
     format!("{}:p:{}", esc(app_id), esc(uid))
+}
+
+pub fn profile_id(app_id: &str, uid: &str) -> String {
+    format!("{}:u:{}", esc(app_id), esc(uid))
 }
 
 pub fn score_id(app_id: &str, board: &str, period: &str, uid: &str) -> String {
@@ -111,6 +117,8 @@ impl AppInterest {
             self.boards.insert(board.to_string());
         } else if channel == "presence" {
             self.presence = true;
+        } else if channel == "profiles" {
+            // Every node already watches all profile changes (see `routes`).
         } else if channel.starts_with("user:") {
             self.users = true;
         } else {
@@ -311,7 +319,7 @@ impl StreamFilter {
         match (self, feed) {
             (Self::All, Feed::Rooms) => branches.push(doc! { "ns.coll": ROOMS }),
             (Self::All, Feed::Activity) => branches.push(doc! {
-                "ns.coll": { "$in": [PRESENCE, SCORES, MESSAGES, SIGNALS, EPHEMERAL, ROOM_HOOKS] }
+                "ns.coll": { "$in": [PRESENCE, SCORES, MESSAGES, SIGNALS, EPHEMERAL, ROOM_HOOKS, PROFILES] }
             }),
             (Self::Interest(apps), Feed::Rooms) => {
                 let mut room_ids = Vec::new();
@@ -328,7 +336,7 @@ impl StreamFilter {
                 }
             }
             (Self::Interest(apps), Feed::Activity) => {
-                branches.push(doc! { "ns.coll": ROOM_HOOKS });
+                branches.push(doc! { "ns.coll": { "$in": [ROOM_HOOKS, PROFILES] } });
                 branches.push(doc! {
                     "ns.coll": { "$in": [MESSAGES, SIGNALS, EPHEMERAL] },
                     "operationType": "insert",

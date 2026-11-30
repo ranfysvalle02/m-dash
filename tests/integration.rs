@@ -1977,6 +1977,203 @@ async fn vibe_pipeline_audits_reviews_and_repairs_before_deploying() {
     assert_eq!(anonymous.status(), 401);
 }
 
+#[tokio::test]
+async fn player_profiles_follow_players_onto_every_live_surface() {
+    let ctx = ctx_or_skip!();
+    let node_b = add_node(&ctx, "dash-b").await;
+    let client = reqwest::Client::new();
+    let call = |method: Method, base: &str, path: &str, token: &str| {
+        req(&client, method, base, path, APP_A, token)
+    };
+    let patch = |body: Value| {
+        call(Method::PATCH, &ctx.base, "/v1/profiles/me", "alice")
+            .json(&body)
+            .send()
+    };
+
+    // First sight: every player gets a card seeded from m-stash and a default avatar.
+    let catalog: Value = client
+        .get(format!("{}/v1/avatars", ctx.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog["styles"],
+        json!(["pixels", "rings", "orbit", "bauhaus"])
+    );
+    let me: Value = call(Method::GET, &ctx.base, "/v1/profiles/me", "alice")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alice = me["profile"]["userId"].as_str().unwrap().to_string();
+    assert_eq!(me["profile"]["username"], "alice");
+    assert_eq!(me["profile"]["displayName"], "alice");
+    assert_eq!(
+        me["profile"]["avatar"],
+        m_dash::avatars::default_for(&alice)
+    );
+
+    // Alice shares a room with Bob, who plays on node B; she has a score and is online.
+    let code = create_room(&client, &ctx.base, "alice").await;
+    let room_ch = format!("room:{code}");
+    let joined = call(
+        Method::POST,
+        &node_b.base,
+        &format!("/v1/rooms/{code}/join"),
+        "bob",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(joined.status(), 200);
+    let channels = [room_ch.clone(), "profiles".into(), "board:hall".into()];
+    let mut bob = ws_subscribed(&node_b.base, "bob", &channels).await;
+    let scored = call(Method::POST, &ctx.base, "/v1/boards/hall/scores", "alice")
+        .json(&json!({ "score": 42 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(scored.status(), 200);
+    let online = call(Method::PUT, &ctx.base, "/v1/presence", "alice")
+        .json(&json!({ "status": "online" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(online.status(), 200);
+    // Node B caches Alice's card before she changes it on node A.
+    let cached = call(Method::GET, &node_b.base, "/v1/profiles/me", "alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cached.status(), 200);
+    while next_ws_json(&mut bob, Duration::from_millis(800))
+        .await
+        .is_some()
+    {}
+
+    // Hidden characters are stripped; the handle never changes.
+    let res = patch(
+        json!({ "displayName": "  Ace \u{202E}Pilot ", "avatar": "orbit:0badc0de", "bio": "gg" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    let card: Value = res.json().await.unwrap();
+    assert_eq!(card["profile"]["displayName"], "Ace Pilot");
+    assert_eq!(card["profile"]["avatar"], "orbit:0badc0de");
+    assert_eq!(card["profile"]["username"], "alice");
+
+    // Bob sees the new look through subscriptions he already had, on another node.
+    let (mut in_room, mut on_board, mut announced) = (false, false, false);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !(in_room && on_board && announced) && tokio::time::Instant::now() < deadline {
+        let Some(v) = next_ws_json(&mut bob, Duration::from_secs(2)).await else {
+            continue;
+        };
+        match v["event"].as_str() {
+            Some("room.updated") => {
+                in_room |= v["data"]["members"].as_array().unwrap().iter().any(|m| {
+                    m["userId"] == alice.as_str()
+                        && m["displayName"] == "Ace Pilot"
+                        && m["avatar"] == "orbit:0badc0de"
+                })
+            }
+            Some("board.score") => {
+                on_board |=
+                    v["data"]["userId"] == alice.as_str() && v["data"]["avatar"] == "orbit:0badc0de"
+            }
+            Some("profile.updated") => {
+                announced |= v["data"]["userId"] == alice.as_str() && v["data"]["bio"] == "gg"
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        in_room && on_board && announced,
+        "room={in_room} board={on_board} profiles={announced}"
+    );
+    let presence: Value = call(
+        Method::GET,
+        &ctx.base,
+        &format!("/v1/presence?users={alice}"),
+        "bob",
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(presence["presence"][0]["displayName"], "Ace Pilot");
+    assert_eq!(presence["presence"][0]["avatar"], "orbit:0badc0de");
+
+    // Node B's cached card was refreshed from the change stream, so what Alice
+    // does there next carries her new look.
+    let sent: Value = call(
+        Method::POST,
+        &node_b.base,
+        &format!("/v1/chat/{room_ch}/messages"),
+        "alice",
+    )
+    .json(&json!({ "text": "gg" }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(sent["message"]["senderName"], "alice");
+    assert_eq!(sent["message"]["senderDisplayName"], "Ace Pilot");
+    assert_eq!(sent["message"]["senderAvatar"], "orbit:0badc0de");
+
+    let found: Value = call(
+        Method::GET,
+        &ctx.base,
+        "/v1/profiles?usernames=alice,bob",
+        "bob",
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let mut names: Vec<&str> = found["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["displayName"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Ace Pilot", "bob"]);
+
+    // Invalid changes are refused without spending the rate limit; null resets.
+    for bad in [
+        json!({ "displayName": "Admin" }),
+        json!({ "avatar": "https://evil.example/pixel.png" }),
+        json!({ "role": "admin" }),
+    ] {
+        assert_eq!(patch(bad.clone()).await.unwrap().status(), 400, "{bad}");
+    }
+    let reset: Value = patch(json!({ "avatar": null }))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        reset["profile"]["avatar"],
+        m_dash::avatars::default_for(&alice)
+    );
+    assert_eq!(reset["profile"]["displayName"], "Ace Pilot");
+}
+
 // --------------------------- WebSocket helpers -----------------------------
 
 async fn next_ws_json(

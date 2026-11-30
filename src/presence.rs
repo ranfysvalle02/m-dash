@@ -62,6 +62,8 @@ pub async fn upsert_presence(
     let mut unchanged = vec![
         Bson::Document(doc! { "$eq": ["$status", lit(status.into())] }),
         Bson::Document(doc! { "$eq": ["$username", lit(profile.username.clone().into())] }),
+        Bson::Document(doc! { "$eq": ["$displayName", lit(profile.display_name.clone().into())] }),
+        Bson::Document(doc! { "$eq": ["$avatar", lit(profile.avatar.clone().into())] }),
         Bson::Document(doc! { "$eq": [
             { "$ifNull": ["$roomCode", Bson::Null] },
             lit(room_code.clone().map_or(Bson::Null, Bson::String)),
@@ -71,6 +73,8 @@ pub async fn upsert_presence(
         "appId": lit(player.app_id.clone().into()),
         "userId": lit(player.uid.clone().into()),
         "username": lit(profile.username.clone().into()),
+        "displayName": lit(profile.display_name.clone().into()),
+        "avatar": lit(profile.avatar.clone().into()),
         "status": lit(status.into()),
         "roomCode": room_code.map_or(Bson::String("$$REMOVE".into()), |rc| lit(rc.into())),
         "instanceId": lit(state.cfg.instance_id.clone().into()),

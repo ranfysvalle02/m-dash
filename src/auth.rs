@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     config::{AppState, now_unix_secs},
     error::ApiError,
+    profiles,
 };
 
 #[derive(Clone, Debug)]
@@ -41,18 +42,32 @@ impl VerifiedPlayer {
     }
 }
 
+/// Who a player is, according to m-stash.
+#[derive(Clone, Debug)]
+pub struct Identity {
+    /// The m-stash handle (namespace slug); never changes.
+    pub username: String,
+    pub display_name: String,
+    /// False for a stand-in used while m-stash could not be asked. Stand-ins
+    /// are never cached and never seed a profile.
+    pub verified: bool,
+}
+
+/// How a player appears in this game (see `profiles.rs`). Stamped on room
+/// members, chat messages, presence leases, and leaderboard rows.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PlayerProfile {
     pub username: String,
     pub display_name: String,
-    pub avatar_url: Option<String>,
+    /// A generated-avatar code, `"{style}:{seed}"` (see `avatars.rs`).
+    pub avatar: String,
 }
 
 pub async fn verify_token_with_mstash(
     state: &AppState,
     app_pk: &str,
     token: &str,
-) -> Result<(VerifiedPlayer, PlayerProfile), ApiError> {
+) -> Result<(VerifiedPlayer, Identity), ApiError> {
     if !app_pk.starts_with("pk_") || token.is_empty() {
         return Err(ApiError::unauthorized(
             "Missing or malformed X-M-Stash-App / Bearer token",
@@ -159,94 +174,70 @@ pub async fn verify_token_with_mstash(
         vp
     };
 
-    let prof_key = (player.app_id.clone(), player.uid.clone());
-    let profile = if let Some(prof) = state.profile_cache.get(&prof_key).await {
-        prof
-    } else {
-        let ns_resp = state
-            .http
-            .get(format!("{}/v1/me/namespace", state.cfg.mstash_api_url))
-            .header("X-M-Stash-App", app_pk)
-            .bearer_auth(token)
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await;
+    let key = (player.app_id.clone(), player.uid.clone());
+    if let Some(identity) = state.identity_cache.get(&key).await {
+        return Ok((player, identity));
+    }
+    let identity = fetch_identity(state, &player, app_pk, token).await;
+    if identity.verified {
+        state.identity_cache.insert(key, identity.clone()).await;
+    }
+    Ok((player, identity))
+}
 
-        let (prof, should_cache) = match ns_resp {
-            Ok(r) if r.status().is_success() => {
-                let v: Value = r.json().await.unwrap_or_default();
-                let data = v.get("data").unwrap_or(&v);
-                let slug = data
-                    .get("slug")
-                    .and_then(|s| s.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("player")
-                    .to_string();
-                let display_name = data
-                    .get("displayName")
-                    .and_then(|s| s.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&slug)
-                    .to_string();
-                let avatar_url = data
-                    .get("avatarURL")
-                    .and_then(|s| s.as_str())
-                    .map(|s| s.to_string());
-                (
-                    PlayerProfile {
-                        username: slug,
-                        display_name,
-                        avatar_url,
-                    },
-                    true,
-                )
+/// The player's m-stash namespace: their handle and display name.
+async fn fetch_identity(
+    state: &AppState,
+    player: &VerifiedPlayer,
+    app_pk: &str,
+    token: &str,
+) -> Identity {
+    let short = &player.uid[..4.min(player.uid.len())];
+    let stand_in = |verified: bool| {
+        if player.is_privileged() {
+            Identity {
+                username: "admin".into(),
+                display_name: "Admin".into(),
+                verified,
             }
-            Ok(r) if r.status().is_client_error() && player.is_privileged() => (
-                PlayerProfile {
-                    username: "admin".into(),
-                    display_name: "Admin".into(),
-                    avatar_url: None,
-                },
-                true,
-            ),
-            Ok(r) if r.status().is_client_error() => {
-                let short = &player.uid[..4.min(player.uid.len())];
-                (
-                    PlayerProfile {
-                        username: format!("player-{short}"),
-                        display_name: format!("Player {short}"),
-                        avatar_url: None,
-                    },
-                    true,
-                )
+        } else {
+            Identity {
+                username: format!("player-{short}"),
+                display_name: format!("Player {short}"),
+                verified,
             }
-            _ => {
-                let short = &player.uid[..4.min(player.uid.len())];
-                let fallback = if player.is_privileged() {
-                    PlayerProfile {
-                        username: "admin".into(),
-                        display_name: "Admin".into(),
-                        avatar_url: None,
-                    }
-                } else {
-                    PlayerProfile {
-                        username: format!("player-{short}"),
-                        display_name: format!("Player {short}"),
-                        avatar_url: None,
-                    }
-                };
-                // Avoid caching transient upstream errors for 5 minutes
-                (fallback, false)
-            }
-        };
-
-        if should_cache {
-            state.profile_cache.insert(prof_key, prof.clone()).await;
         }
-        prof
     };
-
-    Ok((player, profile))
+    let response = state
+        .http
+        .get(format!("{}/v1/me/namespace", state.cfg.mstash_api_url))
+        .header("X-M-Stash-App", app_pk)
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await;
+    match response {
+        Ok(r) if r.status().is_success() => {
+            let v: Value = r.json().await.unwrap_or_default();
+            let data = v.get("data").unwrap_or(&v);
+            let text = |key: &str| {
+                data.get(key)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let username = text("slug").unwrap_or_else(|| "player".into());
+            Identity {
+                display_name: text("displayName").unwrap_or_else(|| username.clone()),
+                username,
+                verified: true,
+            }
+        }
+        // m-stash answered: this player has no namespace (e.g. a server role).
+        Ok(r) if r.status().is_client_error() => stand_in(true),
+        // m-stash is unreachable: play on under a stand-in, but don't remember it.
+        _ => stand_in(false),
+    }
 }
 
 pub struct AuthedUser {
@@ -273,7 +264,8 @@ impl FromRequestParts<AppState> for AuthedUser {
             .and_then(|v| v.strip_prefix("Bearer "))
             .unwrap_or("");
 
-        let (player, profile) = verify_token_with_mstash(state, app_pk, bearer).await?;
+        let (player, identity) = verify_token_with_mstash(state, app_pk, bearer).await?;
+        let profile = profiles::resolve(state, &player, &identity).await;
         Ok(AuthedUser { player, profile })
     }
 }

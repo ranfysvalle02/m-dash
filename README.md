@@ -2,9 +2,11 @@
 
 **Player two has entered the game.** *Live rooms, WebAssembly referees, leaderboards, chat, and presence on the MongoDB you already run—no Redis, no sidecar broker, one `<script>` tag.*
 
-`m-dash` is the live multiplayer companion to [`m-stash`](https://github.com/ranfysvalle02/m-stash). Where `m-stash` owns *who you are and what you keep* (accounts, personal saves, app-wide records), `m-dash` owns *what happens between players right now*: atomic rooms, compare-and-swap (CAS) match state, ranked leaderboards, chat, presence leases, WebRTC signaling, and real-time WebSocket/SSE fan-out over MongoDB change streams that each node filters down to its own players—with **zero Redis** and **zero stored `m-stash` secrets**.
+`m-dash` is the live multiplayer companion to [`m-stash`](https://github.com/ranfysvalle02/m-stash). Where `m-stash` owns *who you are and what you keep* (accounts, personal saves, app-wide records), `m-dash` owns *what happens between players right now*: atomic rooms, compare-and-swap (CAS) match state, server-side WebAssembly referees, ranked leaderboards, chat, presence leases, player profiles with generated avatars, WebRTC signaling, and real-time WebSocket/SSE fan-out over MongoDB change streams that each node filters down to its own players—with **zero Redis** and **zero stored `m-stash` secrets**.
 
-The same single binary also serves **m-dash Studio** (`/studio`) and a framework-neutral **one-tag browser embed** (`/mdash-embed.js`) that works across plain HTML, TypeScript, React, and Vue without separate SDK packages.
+The same single binary also serves **m-dash Studio** (`/studio`), a framework-neutral **one-tag browser embed** (`/mdash-embed.js`) that works across plain HTML, TypeScript, React, and Vue without separate SDK packages, 5-day **game hosting** with per-game origins, and **vibe coding** that turns a description into a reviewed, hosted multiplayer game.
+
+**Guides:** [Best practices](./BEST-PRACTICES.md) · [WASM referees](./REFEREE.md) · [Hosting](./HOSTING.md) · [Vibe coding](./VIBES.md) · [Deploying](./DEPLOY.md)
 
 ---
 
@@ -60,51 +62,24 @@ Four ways to run them:
 - **Host it for 5 days.** **🚀 Host** deploys the starter to this m-dash's hosting (see below) and opens a public link you can share right away.
 - **Ship the file.** **Download .html** gives you the starter wired to your game. Host it anywhere and add that origin under **Origins & Access**. To use a file straight from this repo, replace `__MDASH_URL__` and `__APP_KEY__` in its `<script>` tag.
 
-Every starter follows the same pattern: `mStash.signup` for a one-click guest player, `mDash.rooms.create({ visibility: "private" })` / `rooms.join(code)` / `rooms.quickMatch` + `room.on("state")` for live rooms, `room.act(...)` for refereed moves, and `mDash.rooms.get(code)` after subscribing so a join can never slip between the snapshot and the stream. Matches that the referee decides close their room, so quick-match never seats a newcomer in a finished game.
+Every starter follows the same pattern: `mStash.signup` for a one-click guest player, a profile chip (tap it to pick a display name and a generated avatar), `mDash.rooms.create({ visibility: "private" })` / `rooms.join(code)` / `rooms.quickMatch` + `room.on("state")` for live rooms, `room.act(...)` for refereed moves, and `mDash.rooms.get(code)` after subscribing so a join can never slip between the snapshot and the stream. Matches that the referee decides close their room, so quick-match never seats a newcomer in a finished game. [BEST-PRACTICES.md](./BEST-PRACTICES.md) walks through each pattern.
 
 ### Hosting: share a game without a server
 
-**Studio → Hosting** deploys any single HTML file (a starter, a download you edited, or something your AI agent wrote) and gives it a public URL on its own subdomain: with `MDASH_SITES_URL=https://*.play.example.com`, site `k3x9…` lives at `https://k3x9….play.example.com/`.
+**Studio → Hosting** deploys any single HTML file (a starter, a download you edited, or something your AI agent wrote) and gives it a public link on **its own origin**: with `MDASH_SITES_URL=https://*.play.example.com`, a site lives at `https://k3x9….play.example.com/` for 5 days after its last deploy (5 sites per game, 192 KB each).
 
-| Rule | Value |
-| --- | --- |
-| Lifetime | 5 days after the last deploy (TTL index on `sites`); redeploying the same name keeps the URL and restarts the clock |
-| Sites per game | 5 |
-| Size | 192 KB of HTML per site |
-| Origin | One per site (the site id replaces `*` in `MDASH_SITES_URL`), never the Studio origin |
-| Upload check | The deterministic security rules used by vibe coding; a failing page is rejected with `422 unsafe_html` and the findings |
+- **Isolated from Studio and from each other.** Every game gets its own subdomain, so games can never read each other's storage or player sessions, and the sites zone serves hosted games and nothing else.
+- **Locked to the platform.** A strict CSP and sandbox let a page load the embed only from this m-dash and talk only to m-dash and m-stash: no `eval`, remote scripts or images, popups, forms, frames, or navigation.
+- **Checked on upload.** Every deploy runs the same security audit as vibe coding and is refused with `422 unsafe_html` (and the reasons) if it fails.
+- **Logins just work.** Studio adds each site's origin to the game's allowed origins, and removes it on delete.
 
-Hosted pages run untrusted creator code, so **every site gets its own origin**, and every one is served under a strict, browser-enforced policy:
-
-```
-Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline' {MDASH_PUBLIC_URL};
-  connect-src {MDASH_PUBLIC_URL} {its ws:// form} {m-stash}; img-src data: blob:; form-action 'none';
-  frame-src 'none'; worker-src 'none'; base-uri 'none'; …
-  sandbox allow-scripts allow-same-origin allow-forms allow-modals allow-pointer-lock
-```
-
-Whatever the HTML contains, it can load the embed only from this m-dash and talk only to this m-dash and m-stash. It cannot `eval`, pull remote images or fonts, post forms elsewhere, open popups, or navigate the page that embeds it.
-
-- **Isolated from Studio and from each other.** Point a wildcard DNS record and certificate (`*.play.example.com`) at the same m-dash. On a site's host, m-dash serves that site at `/` plus health probes and nothing else; Studio, every API, and unknown hosts in the zone return 404, and the main origin never serves hosted HTML. A hosted page can never read Studio's session or act as a builder, and one game can never read another game's `localStorage`, IndexedDB, or player session.
-- **Checked on upload.** Manual deploys run the same rules as vibe coding (`vibe_audit.rs`): raw network calls, remote URLs, dynamic code, obfuscated access (`window['fe'+'tch']`, `atob`, `String.fromCharCode`, `\x` escapes, `.constructor`, `Reflect`), credential access, frames, workers, and navigating away. The CSP enforces; the audit tells creators *why* before anything ships.
-- **Logins just work.** Deploying from Studio adds the site's exact origin to the game's allowed browser origins, and deleting the site removes it.
-
-Hosting is off until both `MDASH_PUBLIC_URL` (this m-dash's own address) and `MDASH_SITES_URL` are set, and m-dash refuses a pattern whose zone contains the public URL's host. The Docker Compose stack uses `http://localhost:8090` for Studio and `http://*.localhost:8090` for sites; browsers resolve `*.localhost` to loopback, so local per-site origins need no DNS setup.
+Hosting is on when both `MDASH_PUBLIC_URL` and `MDASH_SITES_URL` are set. Locally, `http://*.localhost:8090` works with no DNS setup. **[HOSTING.md](./HOSTING.md)** has the full policy, the audit rules, the API, and setup.
 
 ### Vibe coding: describe a game, play it, ship it
 
-**Studio → ✨ Vibe Code** turns a description into a complete multiplayer game on the one-tag embed. It is hosted for 5 days so you can play it in a live preview and send invite links, refined by describing changes, and exported as an installable PWA `.zip` (`index.html`, web manifest, offline service worker, 192/512 icons, deploy README). Set `GEMINI_API_KEY` to enable it.
+**Studio → ✨ Vibe Code** turns a description into a complete multiplayer game on the one-tag embed: guest sign-in, profiles and avatars, lobbies with invite links, live state, leaderboards, and chat. It is hosted on its own origin so you can play it in a live preview and send invite links right away. You refine it by describing changes, and export it as an installable PWA `.zip`. Set `GEMINI_API_KEY` (with hosting on) to enable it.
 
-Nothing the model writes reaches players unverified. Each request runs as a server-side job:
-
-1. **Generate.** The creator's words go to the model as untrusted data inside delimiters it cannot close, under a system prompt that states the platform contract and security rules and includes a complete working game as the reference. Gemini safety settings and finish reasons are enforced.
-2. **Normalize.** Text around the document is stripped, and exactly one canonical embed tag is forced in.
-3. **Policy audit.** Deterministic rules (`vibe_audit.rs`) block raw network calls, remote URLs, dynamic code, obfuscated property access, credential and cookie access, frames, workers, escaping or navigating the page, room modes outside the `vibe-` namespace, and state writes without `version_conflict` handling.
-4. **AI review.** A separate model call (temperature 0, JSON schema) reviews the code as hostile input for security (exfiltration, XSS, phishing), stability (contract violations that would fail at runtime), and content. Text in the code that addresses the reviewer is itself a blocking finding, and approval fails closed.
-5. **Repair.** Blocking findings go back to the generator, and steps 2–4 repeat, up to 3 rounds. A game that still fails is never deployed; Studio shows why.
-6. **Deploy.** The server fills in `MDASH_PUBLIC_URL` and the game key and hosts the approved page itself, under the CSP above.
-
-Studio shows each build's report: what was fixed automatically and what the reviewer noted. Generations are capped per game and per day (`MDASH_VIBE_APP_DAILY_CAP`, `MDASH_VIBE_DAILY_CAP`), only one job per game runs at a time, and the API key never leaves the server.
+Nothing the model writes reaches players unverified. Each request is a server-side job: **generate** (the creator's words fenced as untrusted data) → **normalize** (exactly one canonical embed tag) → **policy audit** (deterministic security and contract rules) → **AI review** (a second model call, temperature 0, fails closed, and treats any text addressing the reviewer as an attack) → **repair** (up to 3 rounds) → **deploy** under the hosting CSP. A game that still fails is never deployed. Generations are capped per game and per day, one job per game runs at a time, and the API key never leaves the server. **[VIBES.md](./VIBES.md)** covers the pipeline, the prompt contract, limits, and PWA export.
 
 ---
 
@@ -125,8 +100,9 @@ Studio shows each build's report: what was fixed automatically and what the revi
 │ • Builder accounts & apps (pk/sk)│                 │ • Creator Studio   │
 │ • Player Auth / OAuth            │                 │ • 1-Tag Embed SDK  │
 │ • Personal & Shared Namespaces   │                 │ • Leaderboards     │
-│ • Transactional Outbox / Webhooks│                 │ • Rooms & CAS State│
+│ • Transactional Outbox / Webhooks│                 │ • Rooms & Referees │
 └────────────────┬─────────────────┘                 │ • Chat & Presence  │
+                 │                                   │ • Profiles/Avatars │
                  │                                   │ • WS / SSE / WebRTC│
                  ▼                                   └─────────┬──────────┘
             DB: m_stash                                        ▼
@@ -137,6 +113,21 @@ Studio shows each build's report: what was fixed automatically and what the revi
 - **Creators (`m-stash` builders):** Sign into **m-dash Studio** (`/studio`) with their `m-stash` builder account. Studio relays control-plane actions statelessly to `{MSTASH_API_URL}/v1/builder/*`—never storing passwords, builder tokens, or `sk_` secrets.
 - **Games (`m-stash` apps):** Clicking **+ New Game** provisions an isolated `m-stash` tenant with its own publishable key (`pk_…`), browser-origin allowlist, one-time server secret (`sk_…`), and tailored `integration.md` for AI coding agents.
 - **Players (`m-stash` app members):** Sign up against a specific game's `pk_…`. `m-dash` verifies `(pk_, bearer)` live via `GET /v1/auth/verify`, caches verdicts strictly within token expiry (`60s` for players, `10s` for privileged roles), and scopes every score, room, message, and channel subscription to the verified `(appId, uid)`.
+
+### Player Profiles & Generated Avatars
+
+Identity stays in `m-stash`; presentation lives in `m-dash`. The first time a player shows up in a game, `m-dash` creates their **profile card**: their `m-stash` handle as an unchangeable `username`, a `displayName` seeded from `m-stash`, a generated `avatar`, and an optional `bio`.
+
+```js
+const me = await mDash.profile.me();
+await mDash.profile.update({ displayName: "Ace Pilot", avatar: mDash.avatars.random("pixels") });
+img.src = mDash.avatars.url(mDash.avatars.of(member), 64);   // any member, board entry, or card
+```
+
+- **Avatars are codes, not URLs.** `"pixels:3f9a1c2b"` is a style plus a seed. The embed draws it locally as an SVG data URL in four styles: GitHub-style `pixels` identicons, `rings`, `orbit`, and `bauhaus`. Every player has a default derived from their id (the server and embed agree on it), avatars render under the strict hosted-game CSP, and they can never be used as tracking pixels.
+- **One write, live everywhere.** `PATCH /v1/profiles/me` updates the card, then copies the new name and avatar onto the player's open rooms, presence lease, and leaderboard rows. Each of those is an ordinary change event, so everyone watching sees the new look through subscriptions they already have. Chat messages keep the name and avatar they were sent with.
+- **Every node stays fresh.** Cards are channel-addressed (`{appId}:u:{uid}`) and every node's activity feed watches `profiles`, so a change on one node refreshes the cached card on all of them and is announced as `profile.updated` on the game's `profiles` channel.
+- **Names are cleaned.** 1–24 characters with at least one letter or digit; control, bidi-override, and invisible characters are stripped; staff-like names (`admin`, `moderator`, `m-dash`, …) are refused. Bios are up to 140 characters. Profile updates are limited to 6 per minute.
 
 ---
 
@@ -155,7 +146,7 @@ Drop one `<script>` tag into your game's `index.html`:
 It synchronously initializes two framework-neutral globals:
 
 - `window.mStash` — `signup`, `login`, `logout`, `me.*` (private saves), `shared.*` (app-wide config), `public.*`
-- `window.mDash` — `boards.*`, `rooms.*`, `chat.*`, `presence.*`, `live()`, `connect()`, `disconnect()` (automatically resetting active WebSockets on `mStash.logout()` or account switch)
+- `window.mDash` — `boards.*`, `rooms.*`, `chat.*`, `presence.*`, `profile.*`, `avatars.*`, `live()`, `connect()`, `disconnect()` (automatically resetting active WebSockets on `mStash.logout()` or account switch)
 
 ### Plain HTML
 
@@ -225,6 +216,10 @@ const dash = createDash({ url: "https://m-dash.example", app: "pk_…", stash })
 
 - **Leaderboards (`board_configs`, `scores`):** Atomic `$max`, `$min`, `$inc`, or `$set` score upserts; `never`, `daily`, `weekly` (true ISO-8601 week), and `monthly` periods with automatic TTL expiration; `client` vs. privileged `server` (`role: "admin"`) write policies; index-backed `top`, `me`, `around`, and opt-in `publicTop` queries.
 - **Rooms, Matchmaking, & Sandboxed WASM Referees (`rooms`, `room_hooks`):** Unambiguous room codes, capacity-safe `$expr` atomic joins, FIFO `quick-match`, aggregation-pipeline host migration on leave, host kick with automatic channel eviction via `rooms` collection pre-images (`changeStreamPreAndPostImages`), optimistic `stateVersion` CAS updates (`409 version_conflict`), and **server-authoritative WebAssembly room referees (`wasmtime`)** with zero WASI, `2 MB` memory ceilings, instruction fuel metering, and execution on Tokio's blocking pool behind a bounded executor (`MDASH_WASM_CONCURRENCY`, `503 wasm_busy` when saturated).
+- **Chat & Presence (`messages`, `presence`):** Global, `lobby:{mode}`, `room:{code}`, and canonical `dm:{minUid}:{maxUid}` channels with strict subscribe/read/write authorization, rate limits, cursor history, and 45-second presence leases.
+- **Player Profiles (`profiles`):** One card per player per game (display name, generated avatar, bio), seeded on first sight, validated server-side, and propagated live to rooms, presence, and leaderboards (see [above](#player-profiles--generated-avatars)).
+- **Interest-Filtered Real-Time Engine (`routing.rs`, `stream.rs`, `hub.rs`):** Each `m-dash` process runs two MongoDB change streams: a **rooms** feed with exact per-event post-images, and an **activity** feed for `scores`, `messages`, `presence`, `signals`, `ephemeral` (5s TTL cross-node broadcast relay), `room_hooks`, and `profiles`. Each feed's server-side filter is exactly what that node's players watch. Events fan out through bounded `mpsc::channel(256)` queues so slow clients never stall the watcher. See [Scaling](#scaling-without-swapping-backends).
+- **WebSocket + Ticketed SSE + WebRTC Signaling:** First-frame WebSocket auth (`GET /v1/ws?app=pk_…`), single-use 30s SSE tickets (`POST /v1/live/ticket` + `GET /v1/live`) with bounded per-channel `Last-Event-ID` replay, and targeted peer-to-peer `rtc.signal` relay so 30–60 Hz game physics stay on WebRTC DataChannels.
 
 ### Authoritative WASM Rooms
 
@@ -246,10 +241,7 @@ Deploy a referee to a room mode (`PUT /v1/rooms/modes/{mode}/hook`, or **Studio 
 - **`host` rooms** follow the listen-server model: the host receives and writes the full state (deal cards into `private[uid]`), everyone else gets their own view.
 - **`any` rooms** merge member writes in one aggregation-pipeline update: a member can only replace public keys and their own `private[uid]`; `secret` and other players' entries are preserved, and all client values are wrapped in `$literal` so strings like `"$state.secret"` are stored verbatim, never evaluated.
 
-Keys are by `uid` (not seat index) so a player leaving never shifts another player's private data into view. Referees write them with `secret_get_i64` / `secret_set_i64(key, …)` and `private_get_i64` / `private_set_i64(seat, key, …)`, or directly via the raw JSON ABI (`read_input` / `set_output`). `random_u32()` returns server-seeded randomness per action for shuffles and dice. The **Sealed Rock-Paper-Scissors** Studio template shows the pattern end to end.
-- **Chat & Presence (`messages`, `presence`):** Global, `lobby:{mode}`, `room:{code}`, and canonical `dm:{minUid}:{maxUid}` channels with strict subscribe/read/write authorization, rate limits, cursor history, and 45-second presence leases.
-- **Interest-Filtered Real-Time Engine (`routing.rs`, `stream.rs`, `hub.rs`):** Each `m-dash` process runs two MongoDB change streams: a **rooms** feed with exact per-event post-images, and an **activity** feed for `scores`, `messages`, `presence`, `signals`, `ephemeral` (5s TTL cross-node broadcast relay), and `room_hooks`. Each feed's server-side filter is exactly what that node's players watch. Events fan out through bounded `mpsc::channel(256)` queues so slow clients never stall the watcher. See [Scaling](#scaling-without-swapping-backends).
-- **WebSocket + Ticketed SSE + WebRTC Signaling:** First-frame WebSocket auth (`GET /v1/ws?app=pk_…`), single-use 30s SSE tickets (`POST /v1/live/ticket` + `GET /v1/live`) with bounded per-channel `Last-Event-ID` replay, and targeted peer-to-peer `rtc.signal` relay so 30–60 Hz game physics stay on WebRTC DataChannels.
+Keys are by `uid` (not seat index) so a player leaving never shifts another player's private data into view. Referees write them with `secret_get_i64` / `secret_set_i64(key, …)` and `private_get_i64` / `private_set_i64(seat, key, …)`, or directly via the raw JSON ABI (`read_input` / `set_output`). `random_u32()` returns server-seeded randomness per action for shuffles and dice. The **Sealed Rock-Paper-Scissors** Studio template shows the pattern end to end. **[REFEREE.md](./REFEREE.md)** documents the full host API and limits, and includes a complete referee written in Rust.
 
 ---
 
@@ -266,10 +258,11 @@ What keeps per-node cost proportional to *local* players instead of global traff
   | `rooms` | `{appId}:r:{code}` | `room:{code}` (exact id) or any `lobby:*` (the app's `:r:` range) |
   | `presence` | `{appId}:p:{uid}` | `presence` or any `room:*` in that app |
   | `scores` | `{appId}:b:{board}:{period}:{uid}` | `board:{board}` (the board's prefix range) |
+  | `profiles` | `{appId}:u:{uid}` | Always (low volume; every node caches cards). Published on `profiles` |
 
   `documentKey._id` is on every change event, including updates and deletes, and MongoDB evaluates `_id` predicates **inside the oplog scan, before any post-image or `updateLookup` read** (visible in a change stream `explain`). Each node's filter is the exact set of rooms, boards, and apps its players watch, so another app's traffic, or another node's rooms, never costs this node a database read, a network byte, or a decode. Insert-only collections (`messages`, `signals`, `ephemeral`) are filtered on `fullDocument.appId`/`channel`/`roomCode`, which MongoDB also pushes into the oplog scan for inserts. The `_id` doubles as the natural-key unique index, so routing costs no extra index.
 - **Gapless filter rebuilds.** When a channel gets its first local subscriber, the hub records the stream position at that instant. The feed reopens with the widened filter (at most every `MDASH_STREAM_REBUILD_MS`), resuming from that recorded position, so events the old filter skipped are replayed. Events it already delivered are skipped by id. Narrowing happens lazily once a minute. Past `MDASH_STREAM_FILTER_MAX_KEYS` exact keys, a feed widens to whole apps rather than sending huge filters. Operators watch `mdash_changestream_filter_keys{feed}`, `mdash_changestream_rebuilds_total`, and `mdash_changestream_replay_skips_total`.
-- **Lease renewals never leave the database.** Presence writes are pipeline updates that bump `rev` only when a visible field (status, room, username, meta) changes. The stream drops presence updates without `rev` in their delta, so a heartbeat costs one write and zero fan-out. TTL expiry is routed from the `_id` alone and published as `status: "offline"`.
+- **Lease renewals never leave the database.** Presence writes are pipeline updates that bump `rev` only when a visible field (status, room, name, avatar, meta) changes. The stream drops presence updates without `rev` in their delta, so a heartbeat costs one write and zero fan-out. TTL expiry is routed from the `_id` alone and published as `status: "offline"`.
 - **Exact per-event room snapshots.** The rooms feed reads post-images (the pre-image that `rooms` already stores for kick detection plus the oplog delta) instead of `updateLookup`. Every `room.updated` carries its own `stateVersion`, never a later one, and costs no extra collection read.
 - **Interest-gated dispatch.** Even within a feed, the dispatcher checks whether any local socket (or live replay ring) cares about a channel *before* sanitizing or serializing anything.
 - **Serialize once, share by reference.** Each event becomes one immutable frame (`Utf8Bytes`); delivering it to 64 sockets is 64 reference-count bumps, and the WebSocket writer sends it without copying.
@@ -334,13 +327,14 @@ How to read it:
 - **Leaderboards:** `PUT|GET /v1/boards/{board}/config`, `POST /v1/boards/{board}/scores`, `GET /v1/boards/{board}/{top,me,around}`, `GET /v1/public/boards/{board}/top?app=pk_…`
 - **Rooms & WASM Referees:** `POST|GET /v1/rooms`, `POST /v1/rooms/quick-match`, `PUT|GET|DELETE /v1/rooms/modes/{mode}/hook`, `GET /v1/rooms/{code}` (`mDash.rooms.get`), `POST /v1/rooms/{code}/{join,leave,kick,action,status}`, `PUT /v1/rooms/{code}/state`
 - **Chat & Presence:** `GET|POST /v1/chat/{channel}/messages`, `PUT|GET /v1/presence`
+- **Profiles & Avatars:** `GET|PATCH /v1/profiles/me`, `GET /v1/profiles?ids=…&usernames=…`, `GET /v1/avatars` (styles and code format); live `profile.updated` events on the `profiles` channel
 - **Real-Time:** `POST /v1/live/ticket`, `GET /v1/live?app=pk_…&ticket=sse_…`, `GET /v1/ws?app=pk_…`
 - **Operations:** `GET /healthz`, `GET /readyz`, `GET /metrics`
 
 ### WebSocket JSON Frames (`GET /v1/ws?app=pk_…`)
 ```json
 { "id": "1", "op": "auth", "app": "pk_...", "token": "<jwt>" }
-{ "id": "2", "op": "sub", "channels": ["room:ABCD", "board:weekly"] }
+{ "id": "2", "op": "sub", "channels": ["room:ABCD", "board:weekly", "profiles"] }
 { "id": "3", "op": "unsub", "channels": ["board:weekly"] }
 { "id": "4", "op": "room.state", "code": "ABCD", "ifVersion": 12, "state": { "turn": "p2" } }
 { "id": "5", "op": "room.action", "code": "ABCD", "action": { "cell": 4 } }
@@ -381,7 +375,7 @@ How to read it:
 | `MDASH_STREAM_REBUILD_MS` | No | `150` | Minimum time between change-stream filter rebuilds |
 | `MDASH_STREAM_FILTER_MAX_KEYS` | No | `5000` | Exact rooms/boards/channels per filter before it widens to whole apps |
 
-**Hard runtime bounds:** HTTP body `<= 512 KB`, WASM module `<= 256 KB` (`<= 2 MB` linear memory, `<= 256 KB` stack), WS frame `<= 64 KB`, room `state` `<= 32 KB`, room `action` `<= 8 KB`, WebRTC signal `<= 16 KB`, chat `<= 500` chars, board `meta` `<= 512 B`, presence `meta` `<= 256 B`, max `64` players/room, max `5` concurrent WS connections per `(appId, uid)`, max `20` subscriptions per socket.
+**Hard runtime bounds:** HTTP body `<= 512 KB`, WASM module `<= 256 KB` (`<= 2 MB` linear memory, `<= 256 KB` stack), WS frame `<= 64 KB`, room `state` `<= 32 KB`, room `action` `<= 8 KB`, WebRTC signal `<= 16 KB`, chat `<= 500` chars, board `meta` `<= 512 B`, presence `meta` `<= 256 B`, profile `displayName` `<= 24` chars and `bio` `<= 140` chars (6 updates/min), max `64` players/room, max `5` concurrent WS connections per `(appId, uid)`, max `20` subscriptions per socket.
 
 ---
 
@@ -405,4 +399,12 @@ CI ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml)) enforces `cargo fm
 
 - **[The Live Layer](./blog-1.md)** — Why multiplayer games need a second backend, and how `m-dash` runs rooms, leaderboards, and fan-out on interest-filtered MongoDB change streams with zero Redis.
 - **[One Script Tag, Zero Stored Secrets](./blog-2.md)** — How borrowed trust, `m-dash` Studio, and a framework-neutral browser embed eliminate both developer friction and cross-service credential blast radius.
+
+## Guides
+
+- **[BEST-PRACTICES.md](./BEST-PRACTICES.md)** — Write policies, rooms that never miss an update, shareable invite links, CAS retries, hidden information, profiles and avatars, sessions, fast-moving data, leaderboards, and error handling.
+- **[REFEREE.md](./REFEREE.md)** — Writing server-authoritative WebAssembly referees: the host API, limits, hidden state, the simulator, and a complete Rust example.
+- **[HOSTING.md](./HOSTING.md)** — 5-day game hosting on per-game origins: the CSP, the upload audit, the API, and setup.
+- **[VIBES.md](./VIBES.md)** — Vibe coding: the generate → audit → review → repair pipeline, the prompt contract, limits, and PWA export.
+- **[DEPLOY.md](./DEPLOY.md)** — Production runbook: Render, wildcard DNS and TLS, MongoDB Atlas, verification, and troubleshooting.
 

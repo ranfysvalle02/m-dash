@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::{
-    auth::{PlayerProfile, VerifiedPlayer, verify_token_with_mstash},
+    auth::{Identity, VerifiedPlayer, verify_token_with_mstash},
     chat::{authorize_channel, insert_chat_message},
     config::{
         AppState, MAX_SIGNAL_BYTES, MAX_SUBS_PER_CONN, MAX_WS_FRAME_BYTES, bson_after, bson_now,
@@ -27,6 +27,7 @@ use crate::{
     error::ApiError,
     hub::{ConnId, Frame, FrameSender},
     presence::upsert_presence,
+    profiles,
     rooms::{apply_room_action, apply_room_state_cas},
     routing,
 };
@@ -108,7 +109,7 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, query_app: Str
     let token = auth_msg["token"].as_str().unwrap_or("");
     let auth_id = auth_msg.get("id").cloned().unwrap_or(Value::Null);
 
-    let (player, profile) = match verify_token_with_mstash(&state, app_pk, token).await {
+    let (player, identity) = match verify_token_with_mstash(&state, app_pk, token).await {
         Ok(res) => res,
         Err(err) => {
             let _ = ws_tx
@@ -147,6 +148,7 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, query_app: Str
         .subscribe(&player.app_id, &user_ch, conn_id, &player.uid, tx.clone());
     subs.lock().await.insert(user_ch);
 
+    let profile = profiles::resolve(&state, &player, &identity).await;
     let _ = tx
         .send(Frame::control(
             json!({
@@ -157,6 +159,7 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, query_app: Str
                     "uid": player.uid,
                     "username": profile.username,
                     "displayName": profile.display_name,
+                    "avatar": profile.avatar,
                 }
             })
             .to_string(),
@@ -203,7 +206,7 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, query_app: Str
                     send_ws_err(&tx, Value::Null, "bad_json", "Invalid JSON frame", None);
                     continue;
                 };
-                dispatch_ws_frame(&state, &player, &profile, conn_id, &tx, &subs, msg).await;
+                dispatch_ws_frame(&state, &player, &identity, conn_id, &tx, &subs, msg).await;
             }
             Message::Close(_) => break,
             _ => {}
@@ -246,7 +249,7 @@ fn send_ws_ack(tx: &FrameSender, id: Value, data: Value) {
 async fn dispatch_ws_frame(
     state: &AppState,
     player: &VerifiedPlayer,
-    profile: &PlayerProfile,
+    identity: &Identity,
     conn_id: ConnId,
     tx: &FrameSender,
     subs: &Arc<Mutex<HashSet<String>>>,
@@ -327,7 +330,8 @@ async fn dispatch_ws_frame(
             let code = msg["code"].as_str().unwrap_or("").to_uppercase();
             let action = msg.get("action").cloned().unwrap_or_else(|| json!({}));
             let if_version = msg.get("ifVersion").and_then(|v| v.as_i64());
-            match apply_room_action(state, player, profile, &code, action, if_version).await {
+            let profile = profiles::resolve(state, player, identity).await;
+            match apply_room_action(state, player, &profile, &code, action, if_version).await {
                 Ok(res) => send_ws_ack(tx, id, res),
                 Err(err) => send_ws_err(tx, id, err.code, &err.message, err.data),
             }
@@ -381,7 +385,8 @@ async fn dispatch_ws_frame(
         "chat.send" => {
             let channel = msg["channel"].as_str().unwrap_or("");
             let text = msg["text"].as_str().unwrap_or("");
-            match insert_chat_message(state, player, profile, channel, text).await {
+            let profile = profiles::resolve(state, player, identity).await;
+            match insert_chat_message(state, player, &profile, channel, text).await {
                 Ok(saved) => send_ws_ack(tx, id, json!({ "message": saved })),
                 Err(err) => send_ws_err(tx, id, err.code, &err.message, err.data),
             }
@@ -456,7 +461,8 @@ async fn dispatch_ws_frame(
             let status = msg["status"].as_str().unwrap_or("online");
             let room_code = msg["roomCode"].as_str();
             let meta = msg.get("meta").cloned();
-            match upsert_presence(state, player, profile, status, room_code, meta).await {
+            let profile = profiles::resolve(state, player, identity).await;
+            match upsert_presence(state, player, &profile, status, room_code, meta).await {
                 Ok(p) => send_ws_ack(tx, id, p),
                 Err(err) => send_ws_err(tx, id, err.code, &err.message, err.data),
             }

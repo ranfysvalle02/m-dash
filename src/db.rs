@@ -78,6 +78,14 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
                 .build(),
         )
         .await?;
+    // A player's rows across boards, for profile changes (see profiles.rs).
+    scores
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "appId": 1, "userId": 1 })
+                .build(),
+        )
+        .await?;
     scores
         .create_index(
             IndexModel::builder()
@@ -198,8 +206,9 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
         )
         .await?;
 
-    // signals & ephemeral TTL buses
-    for coll_name in ["signals", "ephemeral"] {
+    // TTL-only collections: signal and broadcast buses, and vibe-coding jobs
+    // (24 h, they hold prompts and generated HTML) and daily quota counters.
+    for coll_name in ["signals", "ephemeral", "vibe_jobs", "vibe_usage"] {
         db.collection::<Document>(coll_name)
             .create_index(
                 IndexModel::builder()

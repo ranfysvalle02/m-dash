@@ -2628,7 +2628,8 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
             const deployBtn = document.getElementById("btnDeploySite");
             deployBtn.disabled = true;
             try {
-              const site = await deploySite(app, nameInput.value.trim(), await fileInput.files[0].text());
+              // Files straight from the starters folder still carry placeholders; fill them in.
+              const site = await deploySite(app, nameInput.value.trim(), fillEmbed(await fileInput.files[0].text(), app));
               toast(`Live for ${hostingDays()} days: ${site.url}`);
             } catch (err) {
               deployBtn.disabled = false;

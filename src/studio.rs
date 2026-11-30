@@ -590,8 +590,8 @@ pub fn render_integration_markdown(
 
 Paste this file into your AI coding assistant (Cursor, GitHub Copilot, Claude Code) or drop it in your repo root and ask it to build your game.
 
-- **m-stash** (`{mstash_url}`) handles player sign-up, login, and durable ownership-scoped saves/profiles.
-- **m-dash** (`{mdash_url}`) handles live multiplayer rooms, quick-match, leaderboards, chat, presence, and WebRTC signaling.
+- **m-stash** (`{mstash_url}`) handles player sign-up, login, and durable ownership-scoped saves.
+- **m-dash** (`{mdash_url}`) handles live multiplayer rooms, quick-match, leaderboards, chat, presence, player profiles (display name + generated avatar), and WebRTC signaling.
 - **Publishable Game Key (safe in browser code):** `{app_pk}`
 
 ## 1. One-Tag Browser Setup (No Build Step Required)
@@ -669,12 +669,19 @@ await room.leave();
 - Presence: `await mDash.presence.set("in_game", room.code, {{ map: "vice-bay" }})`.
 - SSE fallback (when WebSockets are blocked): `const feed = await mDash.live(["board:weekly", "global"])`.
 
+### Player Profiles & Generated Avatars
+Every player has a card in this game: an unchangeable `username` (their m-stash handle), a `displayName` they choose, a generated `avatar`, and an optional `bio`. Room members, leaderboard entries, and presence carry `displayName` + `avatar`; chat messages carry `senderDisplayName` + `senderAvatar` as they were when sent.
+- `await mDash.profile.me()`, `await mDash.profile.update({{ displayName: "Ace", avatar: mDash.avatars.random() }})` (1–24 characters; `null` resets a field). Rooms, presence, and leaderboard rows update live for everyone.
+- `await mDash.profile.get({{ usernames: ["ace"] }})` (or `{{ ids: [...] }}`), and `await mDash.profile.watch((card) => …)` for every change in this game.
+- Avatars are codes like `"orbit:3f9a1c2b"`, drawn locally: `img.src = mDash.avatars.url(mDash.avatars.of(member), 64)`. `mDash.avatars.random(style?)` makes a new one for a "shuffle" button; styles are `pixels`, `rings`, `orbit`, `bauhaus`. Never use image URLs for avatars.
+
 ## 4. Rules (Do Not Break)
 
 1. **Never put a secret key (`sk_…`) in browser code.** Only `{app_pk}` belongs in the client.
 2. **Never pass client-invented `userId`s.** Both `m-stash` and `m-dash` derive `uid` and `appId` strictly from the verified bearer token.
 3. **Always add your game's exact browser origin** (e.g. `http://localhost:5173` and your production URL) under **Origins & Access** in m-dash Studio so browser logins succeed.
-4. **Keep >2 Hz physics/positions off the database:** use `room.signal(peerUid, payload)` to negotiate a WebRTC DataChannel for 30–60 Hz action frames, and use `room.setState` + `mDash.boards.submit` for authoritative checkpoints and match results.
+4. **Show players by `displayName` + avatar, but key game state by `userId` or `username`.** Display names change; handles and ids don't. Insert names with `textContent`, never `innerHTML`.
+5. **Keep >2 Hz physics/positions off the database:** use `room.signal(peerUid, payload)` to negotiate a WebRTC DataChannel for 30–60 Hz action frames, and use `room.setState` + `mDash.boards.submit` for authoritative checkpoints and match results.
 "#
     )
 }
@@ -709,5 +716,6 @@ mod tests {
         );
         assert!(md.contains("window.mStash"));
         assert!(md.contains("window.mDash"));
+        assert!(md.contains("mDash.profile.update({ displayName"));
     }
 }

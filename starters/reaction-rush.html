@@ -57,11 +57,12 @@
     ol { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
     ol li { display: flex; justify-content: space-between; padding: 8px 12px; border-radius: 10px; background: rgba(255, 255, 255, 0.03); }
     ol li.me { outline: 1px solid rgba(0, 237, 100, 0.4); }
-    ol li span:first-child { color: var(--muted); }
+    ol li span:first-child { color: var(--muted); display: inline-flex; align-items: center; gap: 6px; }
     .feed { min-height: 22px; font-size: 13px; color: var(--sun); margin-top: 10px; }
     .chat { display: grid; gap: 10px; }
     .messages { height: 180px; overflow-y: auto; display: grid; align-content: start; gap: 4px; font-size: 14px; }
     .messages b { color: var(--cyan); font-weight: 600; }
+    .messages .tag { gap: 5px; vertical-align: middle; }
     .chat form { display: flex; gap: 8px; }
     .side { display: grid; gap: 16px; align-content: start; }
     .muted { color: var(--muted); font-size: 13px; }
@@ -72,13 +73,32 @@
     .row input { flex: 1; }
     .join { display: flex; gap: 8px; flex: 1; }
     .join input { text-transform: uppercase; letter-spacing: 0.2em; }
+    .me-chip { display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px 4px 4px; border-radius: 999px; font-size: 13px; background: var(--panel); }
+    .avatar { border-radius: 50%; vertical-align: middle; flex: none; }
+    .tag { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
+    .profile { display: grid; gap: 12px; }
+    .avatars { display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; }
+    @media (max-width: 420px) { .avatars { grid-template-columns: repeat(4, 1fr); } }
+    .avatars button { padding: 3px; border-radius: 50%; line-height: 0; }
+    .avatars button[aria-pressed="true"] { border-color: var(--cyan); box-shadow: 0 0 0 2px var(--cyan); }
+    .avatars img { width: 100%; height: auto; }
     [hidden] { display: none !important; }
   </style>
 </head>
 <body>
   <main class="app">
-    <div class="brand"><span><b>m-dash</b> starter</span><span id="who"></span></div>
+    <div class="brand"><span><b>m-dash</b> starter</span><button class="me-chip" id="who" type="button" hidden aria-label="Edit your profile"></button></div>
     <h1>Reaction Rush</h1>
+
+    <section class="card" id="profile" hidden>
+      <form class="profile" id="profileForm">
+        <strong>Your profile</strong>
+        <input id="displayName" maxlength="24" required placeholder="Display name" autocomplete="nickname" aria-label="Display name" />
+        <div class="avatars" id="avatarGrid" role="group" aria-label="Avatar"></div>
+        <p class="muted">Your name and avatar update live for everyone: in rooms, on leaderboards, and in chat.</p>
+        <div class="row"><button class="primary">Save</button><button type="button" id="shuffle">🎲 Shuffle</button><button type="button" id="profileClose">Cancel</button></div>
+      </form>
+    </section>
 
     <section class="card" data-view="setup" hidden>
       <p>This starter needs your game key. Open it from <strong>m-dash Studio → Starter Games</strong>,
@@ -168,6 +188,9 @@
       leaveParty();
       mStash.logout();
       sessionStorage.removeItem(ID_KEY);
+      profile = null;
+      $("#who").hidden = true;
+      $("#profile").hidden = true;
       view("auth");
       say(message);
     }
@@ -176,12 +199,86 @@
       say(err.message, "warn");
     }
 
+    // ---- Profile: display name + generated avatar ------------------------
+    // An avatar is a short code ("orbit:3f9a1c2b") that the embed draws as an
+    // inline SVG, so it never loads anything remote. Names go in as text, never HTML.
+    let profile = null;
+    function avatarImg(who, size = 24) {
+      const img = document.createElement("img");
+      img.className = "avatar";
+      img.alt = "";
+      img.width = img.height = size;
+      img.src = mDash.avatars.url(mDash.avatars.of(who), size * 2);
+      return img;
+    }
+    const nameOf = (who) => who?.displayName || who?.username || "…";
+    function tag(who, suffix = "") {
+      const span = document.createElement("span");
+      span.className = "tag";
+      span.append(avatarImg(who), `${nameOf(who)}${suffix}`);
+      return span;
+    }
+    function renderChip() {
+      $("#who").replaceChildren(avatarImg(profile, 22), profile.displayName);
+      $("#who").hidden = false;
+    }
+    // A profile is decoration: if it can't load, play on under the m-stash name.
+    async function loadProfile() {
+      try {
+        profile = await mDash.profile.me();
+      } catch (err) {
+        if (err.status === 401) throw err;
+        profile = { userId: player.uid, username: player.name, displayName: player.name };
+      }
+      renderChip();
+    }
+    let picked = null;
+    // The current pick plus fresh candidates in every style; Shuffle re-rolls them.
+    function renderPicks() {
+      const styles = mDash.avatars.styles;
+      const options = [picked, ...Array.from({ length: 7 }, (_, i) => mDash.avatars.random(styles[i % styles.length]))];
+      $("#avatarGrid").replaceChildren(...options.map((code, i) => {
+        const pick = document.createElement("button");
+        pick.type = "button";
+        pick.setAttribute("aria-label", i ? `Avatar option ${i}` : "Current avatar");
+        pick.setAttribute("aria-pressed", String(code === picked));
+        pick.append(avatarImg({ avatar: code }, 40));
+        pick.onclick = () => {
+          picked = code;
+          $("#avatarGrid").querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(b === pick)));
+        };
+        return pick;
+      }));
+    }
+    function openProfile() {
+      picked = profile.avatar;
+      $("#displayName").value = profile.displayName;
+      renderPicks();
+      $("#profile").hidden = false;
+      $("#displayName").focus();
+    }
+    async function saveProfile(event) {
+      event.preventDefault();
+      try {
+        profile = await mDash.profile.update({ displayName: $("#displayName").value, avatar: picked });
+        $("#profile").hidden = true;
+        renderChip();
+        say("Saved. Everyone sees your new look live.", "good");
+      } catch (err) {
+        fail(err);
+      }
+    }
+
     // ---- Live leaderboard + chat -----------------------------------------
     let player = null;
 
     async function start() {
       player = me();
-      $("#who").textContent = player.name;
+      try {
+        await loadProfile();
+      } catch (err) {
+        return fail(err);
+      }
       view("game");
       say("");
       try {
@@ -256,14 +353,9 @@
       $("#partyInfo").textContent = `code ${party.code} · ${members.length} in`;
       $("#shareLink").value = location.href;
       const rows = members
-        .map((m) => ({ name: m.username, ms: bests[m.username] }))
+        .map((member) => ({ member, ms: bests[member.username] }))
         .sort((a, b) => (a.ms ?? Infinity) - (b.ms ?? Infinity));
-      $("#standings").replaceChildren(...rows.map((row, i) => {
-        const li = document.createElement("li");
-        li.className = row.name === player.name ? "me" : "";
-        li.innerHTML = `<span>#${i + 1} ${escapeHtml(row.name)}</span><strong>${row.ms ? `${row.ms} ms` : "no time yet"}</strong>`;
-        return li;
-      }));
+      $("#standings").replaceChildren(...rows.map((row, i) => standing(i + 1, row.member, row.ms ? `${row.ms} ms` : "no time yet")));
     }
 
     // Mirrors the party into the address bar, so the current URL is the invite link.
@@ -271,6 +363,18 @@
       const url = new URL(location.href);
       code ? url.searchParams.set("room", code) : url.searchParams.delete("room");
       history.replaceState(null, "", url);
+    }
+
+    // One ranked row: "#rank [avatar] name ……… value", built as DOM, never HTML.
+    function standing(rank, who, value) {
+      const li = document.createElement("li");
+      li.className = who.username === player.name ? "me" : "";
+      const left = document.createElement("span");
+      left.append(`#${rank} `, tag(who));
+      const right = document.createElement("strong");
+      right.textContent = value;
+      li.append(left, right);
+      return li;
     }
 
     async function refreshTop() {
@@ -281,9 +385,7 @@
           li.textContent = "No times yet. Be the first.";
           return li;
         }
-        li.className = entry.username === player.name ? "me" : "";
-        li.innerHTML = `<span>#${entry.rank} ${escapeHtml(entry.username)}</span><strong>${toMs(entry.score)} ms</strong>`;
-        return li;
+        return standing(entry.rank, entry, `${toMs(entry.score)} ms`);
       }));
     }
 
@@ -298,15 +400,14 @@
       messages.forEach(addMessage);
     }
 
+    // Messages keep the name and avatar they were sent with.
     function addMessage(msg) {
       const line = document.createElement("div");
-      line.innerHTML = `<b>${escapeHtml(msg.senderName)}</b> ${escapeHtml(msg.text)}`;
+      const sender = document.createElement("b");
+      sender.append(tag({ displayName: msg.senderDisplayName || msg.senderName, avatar: msg.senderAvatar, userId: msg.senderId }));
+      line.append(sender, " ", msg.text);
       $("#messages").append(line);
       $("#messages").scrollTop = $("#messages").scrollHeight;
-    }
-
-    function escapeHtml(text) {
-      return String(text ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
     }
 
     // ---- The game: wait for green, then tap ------------------------------
@@ -353,6 +454,10 @@
     }
 
     // ---- Wiring -----------------------------------------------------------
+    $("#who").onclick = openProfile;
+    $("#profileForm").onsubmit = saveProfile;
+    $("#profileClose").onclick = () => ($("#profile").hidden = true);
+    $("#shuffle").onclick = renderPicks;
     $("#pad").addEventListener("pointerdown", tap);
     document.addEventListener("keydown", (event) => {
       if (event.code === "Space" && document.activeElement?.tagName !== "INPUT" && !$("#pad").closest("[hidden]")) {
@@ -397,7 +502,7 @@
     else {
       // Every player's new best fans out to everyone watching the board, in real time.
       mDash.on(`board:${BOARD}:board.score`, (entry) => {
-        $("#feed").textContent = `⚡ ${entry.username} is at ${toMs(entry.score)} ms`;
+        $("#feed").textContent = `⚡ ${nameOf(entry)} is at ${toMs(entry.score)} ms`;
         refreshTop().catch(() => {});
       });
       mDash.on(`${CHAT}:chat.message`, addMessage);

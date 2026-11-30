@@ -15,10 +15,11 @@ use serde_json::{Value, json};
 
 use crate::{
     auth::AuthedUser,
+    avatars,
     config::{AppState, MAX_BOARD_META_BYTES, bson_after, bson_now, now_unix_secs},
     db::sanitize_doc_for_wire,
     error::ApiError,
-    routing,
+    profiles, routing,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -284,7 +285,7 @@ pub async fn post_board_score(
         )));
     }
 
-    let (target_uid, target_username, target_display) = if cfg.writer == "server" {
+    let (target_uid, target_username, target_display, target_avatar) = if cfg.writer == "server" {
         if !player.is_privileged() {
             return Err(ApiError::forbidden(
                 "This leaderboard requires server/admin writes",
@@ -294,17 +295,27 @@ pub async fn post_board_score(
             .user_id
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| ApiError::bad_request("userId required for server-written board"))?;
-        let uname = req
-            .username
+        // The player's own profile wins over names the server passes along.
+        let card = profiles::lookup(&state, &player.app_id, &uid).await;
+        let uname = card
+            .as_ref()
+            .map(|c| c.username.clone())
+            .or(req.username)
             .unwrap_or_else(|| format!("player-{}", &uid[..4.min(uid.len())]));
-        let dname = req.display_name.unwrap_or_else(|| uname.clone());
-        (uid, uname, dname)
+        let dname = card
+            .as_ref()
+            .map(|c| c.display_name.clone())
+            .or(req.display_name)
+            .unwrap_or_else(|| uname.clone());
+        let avatar = card.map_or_else(|| avatars::default_for(&uid), |c| c.avatar);
+        (uid, uname, dname, avatar)
     } else {
         // Strictly ignore client-supplied userId
         (
             player.uid.clone(),
             profile.username.clone(),
             profile.display_name.clone(),
+            profile.avatar.clone(),
         )
     };
 
@@ -316,6 +327,7 @@ pub async fn post_board_score(
     let mut set_doc = doc! {
         "username": &target_username,
         "displayName": &target_display,
+        "avatar": &target_avatar,
         "updatedAt": now,
     };
     if let Some(m) = req.meta {

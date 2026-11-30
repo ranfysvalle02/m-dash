@@ -108,7 +108,8 @@ Then in a browser:
 1. `https://m-dash.dev/studio`: sign in with an m-stash builder account and create a game.
 2. **Starter Games → 🚀 Host** on Tic-Tac-Toe. It opens `https://<id>.play.m-dash.dev/` with a valid certificate.
 3. **Play as guest**, create a room, and open the invite link in a second browser. Moves show up live on both.
-4. Optional: **✨ Vibe Code** a small game (needs `GEMINI_API_KEY`).
+4. Tap your profile chip, pick a new avatar and name, and save. The other browser shows the change live, which exercises profiles, propagation, and the change streams.
+5. Optional: **✨ Vibe Code** a small game (needs `GEMINI_API_KEY`).
 
 Startup log lines worth knowing:
 

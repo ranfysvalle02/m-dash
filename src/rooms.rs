@@ -93,6 +93,7 @@ fn member_bson(player: &VerifiedPlayer, profile: &PlayerProfile, now: BsonDateTi
         "userId": &player.uid,
         "username": &profile.username,
         "displayName": &profile.display_name,
+        "avatar": &profile.avatar,
         "joinedAt": now,
     }
 }

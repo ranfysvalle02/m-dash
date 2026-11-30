@@ -1,5 +1,6 @@
 pub mod app;
 pub mod auth;
+pub mod avatars;
 pub mod boards;
 pub mod chat;
 pub mod client;
@@ -10,6 +11,7 @@ pub mod hub;
 pub mod limits;
 pub mod metrics;
 pub mod presence;
+pub mod profiles;
 pub mod projection;
 pub mod rooms;
 pub mod routing;
