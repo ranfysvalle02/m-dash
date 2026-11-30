@@ -1,0 +1,121 @@
+# The Live Layer
+
+### How m-dash runs leaderboards, rooms, and real-time multiplayer on one MongoDB change stream — and zero Redis
+
+*~8 min read*
+
+---
+
+Every game that grows up needs a second backend.
+
+The first one is easy to name: accounts, profiles, saves, inventory — the durable, owned, "this is mine" data. That's **m-stash**, an ownership layer that enforces who-owns-what on the server so you never write another security rule. It's the right tool for state that must survive a refresh.
+
+But the moment two players share a screen, a whole second category of state appears, and it behaves nothing like a save file. A leaderboard rank changes thousands of times a minute. A room fills, migrates its host, and empties in ninety seconds. A chat message is interesting for an hour and worthless after a day. A cursor position matters for 16 milliseconds. This is **live state** — ephemeral, contested, high-frequency, and ordered — and if you try to cram it into an ownership store, you'll feel the mismatch immediately.
+
+**m-dash is that second backend.** It owns *what you're doing right now*. This is the story of how it does that on a single MongoDB change stream, a pile of atomic document operations, and deliberately nothing else.
+
+## The layer nobody wants to own
+
+Live multiplayer state is where backends go to die, and it usually dies one of two deaths.
+
+The first is **feature creep into the wrong layer**. You bolt leaderboards and rooms onto your ownership store, and now your identity service is doing optimistic concurrency on a shared JSON blob under heavy write contention. The abstractions fight each other. The thing built for decades-stable durable records is suddenly a tick server.
+
+The second is **infrastructure sprawl**. You reach for Redis for pub/sub, then a second Redis for presence TTLs, then a message bus to fan out across instances, then a sync job to reconcile the cache with the database of record. Four moving parts, four failure modes, four on-call pages, and a demo that works on Friday and stalls the first time real traffic and a network partition arrive together.
+
+m-dash refuses both. It is a single Rust binary — `axum` + `tokio` + the MongoDB driver — that treats the database you already run as the coordination fabric. **No Redis. No message broker. No sidecar.** The bet is that MongoDB, used precisely, is enough.
+
+## One stream, many clients
+
+Here is the load-bearing idea.
+
+A naive real-time server opens a database listener per connected client. Ten thousand players, ten thousand change streams — a stampede that melts the primary. m-dash opens **exactly one change stream per process**, watching its whole database, and fans every event out in memory.
+
+That fan-out is a `Hub`: a couple of concurrent maps from `(appId, channel)` to the set of connected senders. When a score is written, a room mutates, a message lands, the single change-stream reader classifies the event and pushes it to the handful of sockets that care — a WebSocket player in `room:ABCD`, an SSE dashboard on `board:weekly`, the exact user who is the target of a WebRTC offer. One database read becomes thousands of client deliveries without thousands of database connections.
+
+**The reader never blocks on a slow client.** Each connection drains a bounded channel; a backed-up consumer gets frames dropped or disconnected, but it can never stall the stream that feeds everyone else. Backpressure is contained at the edge, where it belongs, instead of propagating back into the one component that must stay live.
+
+And because the backplane *is* the database, horizontal scaling is free of extra infrastructure: run three m-dash processes against the same cluster, and all three see every event through their own single stream. Presence leases, WebRTC handshakes, and ephemeral room broadcasts all ride short-TTL collections, so instances coordinate through MongoDB rather than through a service you had to stand up and babysit.
+
+## Primitives that can't be raced
+
+Real-time is where correctness quietly dies, because everything happens at once. m-dash leans on MongoDB's atomic document operations so the dangerous moments are decided by the database, not by a read-modify-write race in application code.
+
+**Joining a room is a single atomic act.** A capacity-safe join is one `findOneAndUpdate`:
+
+```js
+findOneAndUpdate(
+  { appId, code, status: { $ne: "closed" },
+    "members.userId": { $ne: uid },
+    $expr: { $lt: ["$memberCount", "$maxPlayers"] } },
+  { $push: { members }, $inc: { memberCount: 1 } }
+)
+```
+
+Twenty players racing into a two-seat duel room produce exactly one pair and eighteen clean misses — no overfill, no torn membership, because the capacity check and the insert are the same operation. Quick-match is the same move with a sort, so matchmaking is literally "atomically join the oldest open room, or create one."
+
+**Shared room state uses optimistic concurrency.** Writes carry an `ifVersion`; the update only lands if `stateVersion` still matches, incrementing it in the same breath. A stale writer gets a `409` with the current state attached, so a turn-based game can never commit on top of a move it didn't see.
+
+**Leaderboards never read before they write.** A score submission is a `$max`, `$min`, or `$inc` upsert — the ranking rule enforced by the operator itself. Period resets (daily, weekly by true ISO week, monthly) fall out of a computed period key plus a TTL index, so "this week's board" expires itself. Host migration when a player leaves — promote `members[0]`, or close the room if it's now empty — is one aggregation-pipeline update, so a room can't get wedged with a departed host or a stale count even if two players quit simultaneously.
+
+**These aren't claims; they're tests.** Concurrent quick-match pairing, CAS `409` conflicts, cross-tenant isolation, and privileged-write enforcement each run as integration tests against a real replica set on every push.
+
+## Real-time, honestly
+
+The transport layer is where "real-time" usually hides its asterisks. m-dash tries to earn the word.
+
+**Two front doors, one hub.** Browsers that can speak WebSocket get a bidirectional frame protocol — subscribe, push room state, broadcast cursors, send chat, relay WebRTC signals, set presence — with a mandatory first-frame auth handshake so tokens never ride in URLs. Everything else gets Server-Sent Events via a single-use ticket, so an `EventSource` works with the same security posture.
+
+**Kicks are enforced server-side, not requested politely.** When a host removes a player, the change stream carries the room's *before* image (MongoDB pre-images), m-dash diffs the membership, and the departed player's connection is unsubscribed from the room channel and told it's out. A kicked client can't keep broadcasting by ignoring a message — the server simply stops routing to it.
+
+**Reconnects don't lose the thread.** SSE events carry IDs; a client that drops and reconnects with `Last-Event-ID` gets the events it missed replayed from a bounded per-channel buffer, or a clean `resync` signal if it was gone too long. The change-stream reader itself resumes from its last token across transient blips and tells subscribers to resync when it can't.
+
+**High-frequency action stays off the database.** The 20–60 Hz stuff — positions, physics, voice — belongs on a WebRTC DataChannel. m-dash doesn't try to be a tick server; it just authenticates and relays the offer/answer/ICE handshake between room peers, then gets out of the way.
+
+## Identity it borrows, never stores
+
+m-dash holds no auth secret of its own. Every request carries the caller's own m-stash credentials, which m-dash forwards to m-stash for a live verdict, then scopes every row and channel to the *verified* `uid` and `appId` — never to anything the client typed. The whole rationale, including why that "missing" secret is a feature and what trade-off it buys, is its own essay: **[The Secret We Never Keep](blog-mstash-auth.md).**
+
+## The taxes we chose to pay
+
+Every design has a bill, and the honest ones read it aloud.
+
+**Rank is a count, and counts scale linearly.** A player's exact rank comes from counting the entries ahead of them — index-only and fast into the tens of thousands per period, but `O(rank)` past roughly 100k active entries on a single board period. For most games that ceiling never arrives; for the ones that do, the fix is bucketed or approximate ranking, and the time to add it is when the numbers demand it, not before.
+
+**Live trust is coupled to MongoDB's change stream.** If the stream drops, fan-out pauses until it resumes — which is why a reset broadcasts a `resync` and `/readyz` turns red the instant the watcher isn't healthy. We'd rather make the dependency loud and observable than paper over it with a cache that drifts from reality.
+
+**Cross-node broadcasts cost a write.** Ephemeral in-room relays (cursors, typing, emotes) fan out across instances by riding a 5-second TTL collection through the same change stream — correct across nodes without sticky sessions, at the cost of one tiny insert per broadcast, which is exactly why they're rate-limited. We chose correctness-by-default over a free-but-single-node shortcut.
+
+## Built like it's going on-call
+
+A real-time backend is only as good as the night it misbehaves, so m-dash is built to be operated.
+
+It's split into a library and a thin binary, which is why the full server — router, state, change stream — can be stood up inside a test. The suite pairs fast unit tests for the pure logic (ISO-week math, channel authorization, rate limiting, replay buffers) with integration tests that boot the whole app plus a mock m-stash against a live replica set and exercise the scary paths: concurrent matchmaking, CAS conflicts, tenant isolation, kick eviction over real change streams, and SSE replay over real HTTP. CI runs `cargo fmt --check`, `clippy -D warnings`, that whole suite against a MongoDB service, and a Docker build — on every push.
+
+Operationally it ships what you'd want at 3 a.m.: `/healthz` and `/readyz` that actually check Mongo, the change stream, and m-stash reachability; Prometheus metrics for active connections, verify-cache hit rate, change-stream lag, and rate-limiting; graceful shutdown; a non-root multi-stage container; and a Compose stack that stands up a MongoDB replica set and the service together. The browser SDK (`mdash.js`, with full TypeScript types) handles auto-reconnect, re-subscription, and the SSE fallback, so the client never hand-rolls the protocol.
+
+## What m-dash is
+
+Strip it down and m-dash is a single idea executed without flinching: **the live layer of a game is a distinct kind of state, and it deserves primitives built for it — not a durable store bent sideways, and not a rack of caches and brokers bolted together.**
+
+One stream to move the events. Atomic documents to settle the races. A borrowed identity so there's no secret to leak. And a short, honest list of the taxes we chose to pay. That's the whole backend — the second one your game was always going to need, built so the interesting failures happen in tests instead of in production.
+
+---
+
+### Appendix: the life of one event
+
+A player submits a score. Here's the full path, with nothing hidden:
+
+1. `POST /v1/boards/weekly/scores` arrives with the player's m-stash token. m-dash verifies it live (cached ~60s, bounded by token expiry) and resolves the display name from the player's namespace.
+2. The score is written with an atomic `$max` upsert, tenant-scoped to the **verified** `appId` and `uid`. A client-supplied `userId` is ignored on client-written boards.
+3. MongoDB emits a change event. The *single* per-process change stream reads it, tags it with its resume token as an `eventId`, and classifies it as a `scores` insert/update on `board:weekly`.
+4. The `Hub` looks up subscribers for `(appId, "board:weekly")` and pushes the serialized event into each one's bounded channel — WebSocket and SSE alike. Slow consumers are dropped, never allowed to stall the reader.
+5. SSE subscribers also get the event buffered for `Last-Event-ID` replay; a reconnecting client resumes exactly where it left off, or receives a `resync`.
+
+One write. One stream. Many clients. No Redis.
+
+### Further reading
+
+- **[The Secret We Never Keep](blog-mstash-auth.md)** — m-dash's secret-less authentication bridge and why the "missing" credential is a security feature.
+- **MongoDB Change Streams** — the single primitive the whole fan-out is built on: <https://www.mongodb.com/docs/manual/changeStreams/>
+- **Change stream pre- and post-images** — how kick eviction sees a room's *before* state: <https://www.mongodb.com/docs/manual/changeStreams/#change-streams-with-document-pre--and-post-images>
+- **WHATWG Server-Sent Events (`Last-Event-ID`)** — the reconnect-and-replay contract m-dash implements: <https://html.spec.whatwg.org/multipage/server-sent-events.html>
