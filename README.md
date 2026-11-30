@@ -1,6 +1,6 @@
 # m-dash
 
-**Ship real-time rooms, matchmaking, leaderboards, chat, and presence in one `<script>` tag—powered by Rust, MongoDB Change Streams, and m-stash.**
+**Player two has entered the game.** *Live rooms, WebAssembly referees, leaderboards, chat, and presence on the MongoDB you already run—no Redis, no sidecar broker, one `<script>` tag.*
 
 `m-dash` is the live multiplayer companion to [`m-stash`](https://github.com/ranfysvalle02/m-stash). Where `m-stash` owns *who you are and what you keep* (accounts, personal saves, app-wide records), `m-dash` owns *what happens between players right now*: atomic rooms, compare-and-swap (CAS) match state, ranked leaderboards, chat, presence leases, WebRTC signaling, and real-time WebSocket/SSE fan-out over MongoDB change streams that each node filters down to its own players—with **zero Redis** and **zero stored `m-stash` secrets**.
 

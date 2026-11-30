@@ -3,8 +3,9 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>m-dash Studio — Live Multiplayer Game Platform</title>
-  <meta name="description" content="Create games, grab a single script tag, and ship real-time rooms, leaderboards, and chat powered by MongoDB and m-stash." />
+  <title>m-dash Studio — Player two has entered the game</title>
+  <meta name="description" content="Player two has entered the game. Rooms, WebAssembly referees, leaderboards, and live fan-out on the MongoDB you already run—no Redis, one script tag." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Crect width='24' height='24' rx='6' fill='%23090F13'/%3E%3Ccircle cx='6.5' cy='15.5' r='3' fill='%2300ED64'/%3E%3Ccircle cx='17.5' cy='8.5' r='3' fill='%232AD4E8'/%3E%3Cpath d='M9 13.8L12.2 11.8L11.4 9.8L15 10.2' stroke='%23EDF4F7' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   <style>
     :root {
       --bg-canvas: #090f13;
@@ -259,18 +260,34 @@
 
     /* Auth Gate */
     .auth-wrap {
-      max-width: 440px;
-      margin: 56px auto 0;
+      max-width: 480px;
+      margin: 48px auto 0;
     }
     .hero-head {
       text-align: center;
       margin-bottom: 26px;
     }
+    .hero-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      margin-bottom: 14px;
+      font-size: 11.5px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--text-secondary);
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--border-subtle);
+    }
     .hero-head h1 {
-      font-size: 30px;
-      font-weight: 680;
-      letter-spacing: -0.03em;
-      margin: 0 0 10px;
+      font-size: 34px;
+      line-height: 1.12;
+      font-weight: 700;
+      letter-spacing: -0.035em;
+      margin: 0 0 12px;
       background: linear-gradient(120deg, #ffffff 20%, #a5f3cf 65%, #7de8f5 100%);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
@@ -718,8 +735,9 @@
       <div class="brand">
         <div class="brand-mark" aria-hidden="true">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
-            <path d="M12 2.5C7.8 6.4 6 10.2 6 13.8C6 17.6 8.7 20.5 12 20.5C15.3 20.5 18 17.6 18 13.8C18 10.2 16.2 6.4 12 2.5Z" stroke="#00ED64" stroke-width="2" stroke-linejoin="round"/>
-            <path d="M4 15.5L9.5 12.5L13.5 15L20 10.5" stroke="#2AD4E8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="6" cy="16" r="3.2" fill="#00ED64"/>
+            <circle cx="18" cy="8" r="3.2" fill="#2AD4E8"/>
+            <path d="M8.8 14.2L12.6 11.9L11.4 9.9L15.2 9.8" stroke="#EDF4F7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </div>
         <div class="brand-title">
@@ -1205,8 +1223,9 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
         return `
           <div class="auth-wrap">
             <div class="hero-head">
-              <h1>Ship multiplayer in one tag.</h1>
-              <p>Sign in with your m-stash builder account, create a game, and get an isolated <code style="font-family:var(--font-mono);color:var(--mint)">pk_</code> + live runtime.</p>
+              <div class="hero-eyebrow"><span class="dot"></span> Live multiplayer · Zero Redis · One binary</div>
+              <h1>Player two has entered the game.</h1>
+              <p>Rooms, WebAssembly referees, leaderboards, and live fan-out on the MongoDB you already run. Sign in to mint a <code style="font-family:var(--font-mono);color:var(--mint)">pk_</code> and ship.</p>
             </div>
             <div class="card">
               ${canSignup ? `
@@ -2149,8 +2168,8 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
         if (!state.apps.length) {
           return `
             <div class="card empty-box">
-              <h3>Create your first multiplayer game</h3>
-              <p>Each game gets its own isolated m-stash tenant, publishable <code style="font-family:var(--font-mono);color:var(--mint)">pk_</code> key, and one-line <code style="font-family:var(--font-mono);color:var(--cyan)">&lt;script&gt;</code> embed.</p>
+              <h3>Your lobby is empty</h3>
+              <p>Create a game to mint its isolated <code style="font-family:var(--font-mono);color:var(--mint)">pk_</code>, drop in one <code style="font-family:var(--font-mono);color:var(--cyan)">&lt;script&gt;</code> tag, or launch a live playable starter in seconds.</p>
               <div style="display:flex;justify-content:center;gap:10px">
                 <button class="btn btn-primary" id="btnEmptyCreate">+ Create First Game</button>
                 <button class="btn" id="btnEmptyClaim">Claim Existing Sandbox</button>
