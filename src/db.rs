@@ -10,6 +10,7 @@ pub fn sanitize_doc_for_wire(doc: &Document) -> Value {
         obj.remove("expiresAt");
         obj.remove("instanceId");
         obj.remove("appPk");
+        obj.remove("vault");
         if let Some(Bson::ObjectId(oid)) = doc.get("_id") {
             obj.insert("_id".into(), Value::String(oid.to_hex()));
         }

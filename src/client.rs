@@ -114,6 +114,7 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
   let wsReady = null;
   let manualClose = false;
   let reqId = 0;
+  let selfUid = null;
   const pending = new Map();
   const listeners = new Map();
   const activeSubs = new Set();
@@ -172,6 +173,7 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
         const id = String(++reqId);
         pending.set(id, {
           resolve: (info) => {
+            if (info && info.uid) selfUid = info.uid;
             if (activeSubs.size > 0) {
               send({ op: "sub", channels: [...activeSubs] }).catch(() => {});
             }
@@ -230,7 +232,10 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
 
   function disconnect({ clearSubscriptions = false } = {}) {
     manualClose = true;
-    if (clearSubscriptions) activeSubs.clear();
+    if (clearSubscriptions) {
+      activeSubs.clear();
+      selfUid = null;
+    }
     const current = ws;
     ws = null;
     wsReady = null;
@@ -299,23 +304,344 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
     };
   }
 
+  async function ensureSelfUid() {
+    if (selfUid) return selfUid;
+    try {
+      const info = await connect();
+      if (info && info.uid) {
+        selfUid = info.uid;
+        return selfUid;
+      }
+    } catch {
+      // Fallback to HTTP profile lookup if WS handshake isn't available yet.
+    }
+    await myProfile();
+    return selfUid;
+  }
+
+  // ---- Invite links: ?room=CODE in the page URL ---------------------------
+  const ROOM_CODE = /^[A-Za-z0-9]{4,8}$/;
+  function inviteUrlFor(code, { keepPlayer }) {
+    if (!globalThis.location) return "";
+    const url = new URL(globalThis.location.href);
+    url.searchParams.set("room", code);
+    if (!keepPlayer) url.searchParams.delete("mdash_player");
+    return url.toString();
+  }
+  function invitedCode() {
+    if (!globalThis.location) return null;
+    const code = new URLSearchParams(globalThis.location.search).get("room");
+    return code && ROOM_CODE.test(code) ? code.toUpperCase() : null;
+  }
+  function clearInvite() {
+    if (!globalThis.location || !globalThis.history) return;
+    const url = new URL(globalThis.location.href);
+    if (!url.searchParams.has("room")) return;
+    url.searchParams.delete("room");
+    globalThis.history.replaceState(null, "", url);
+  }
+
+  // ---- Players: one-line guest accounts ------------------------------------
+  function randomTag() {
+    const bytes = globalThis.crypto.getRandomValues(new Uint8Array(8));
+    return Array.from(bytes, (b) => "abcdefghijklmnopqrstuvwxyz0123456789"[b % 36]).join("");
+  }
+  async function myProfile() {
+    const card = (await request("GET", "/v1/profiles/me")).profile;
+    if (card && card.userId) selfUid = card.userId;
+    return card;
+  }
+  const auth = {
+    get signedIn() {
+      return Boolean(stash?.token);
+    },
+    /** The signed-in player's card. Rejects with status 401 when signed out or expired. */
+    me: myProfile,
+    /** Resumes this tab's player, or signs up a fresh guest. Returns their profile card. */
+    async guest({ displayName } = {}) {
+      if (!stash || typeof stash.signup !== "function") {
+        throw new Error("mDash.auth.guest() needs the m-stash client (use the one-tag embed)");
+      }
+      if (stash.token) {
+        try {
+          return await myProfile();
+        } catch (err) {
+          if (err.status !== 401) throw err;
+          stash.logout?.();
+        }
+      }
+      for (let attempt = 0; ; attempt++) {
+        const tag = randomTag();
+        try {
+          await stash.signup({
+            email: `guest-${tag}@guest.m-dash.dev`,
+            password: `${globalThis.crypto.randomUUID()}-${tag}`,
+            username: `guest-${tag}`,
+          });
+          break;
+        } catch (err) {
+          if (err.status !== 409 || attempt >= 2) throw err;
+        }
+      }
+      const card = await myProfile();
+      if (!displayName) return card;
+      return (await request("PATCH", "/v1/profiles/me", { displayName })).profile;
+    },
+    signOut() {
+      selfUid = null;
+      stash?.logout?.();
+    },
+  };
+
+  // ---- UI helpers: safe, zero-CSS DOM nodes --------------------------------
+  function avatarNode(player, size = 24) {
+    const img = globalThis.document.createElement("img");
+    img.alt = "";
+    img.width = img.height = size;
+    img.src = avatarUrl(isAvatar(player?.avatar) ? player.avatar : avatarFor(player?.userId ?? player?.uid), size * 2);
+    img.style.borderRadius = "50%";
+    img.style.verticalAlign = "middle";
+    img.style.flex = "none";
+    return img;
+  }
+  function playerTag(player, { size = 24, suffix = "" } = {}) {
+    const span = globalThis.document.createElement("span");
+    span.style.display = "inline-flex";
+    span.style.alignItems = "center";
+    span.style.gap = "7px";
+    span.style.minWidth = "0";
+    const name = player?.displayName || player?.username || "…";
+    span.append(avatarNode(player, size), `${name}${suffix}`);
+    return span;
+  }
+
   function wrapRoom(roomData) {
     const code = roomData.code;
     const ch = `room:${code}`;
-    subscribe(ch).catch(() => {});
-    return {
+    const subReady = subscribe(ch).catch(() => {});
+    let hostHandler = null;
+    let hostQueue = Promise.resolve();
+
+    function applyDoc(doc) {
+      if (!doc || (doc.code && doc.code !== code)) return false;
+      if (typeof doc.stateVersion === "number" && doc.stateVersion < (room.stateVersion || 0)) {
+        return false;
+      }
+      Object.assign(room, doc);
+      return true;
+    }
+
+    const room = {
       ...roomData,
+      get myUid() {
+        return selfUid;
+      },
+      isHost() {
+        return Boolean(selfUid && this.hostId === selfUid);
+      },
       on(ev, fn) {
         if (ev === "state") return on(`${ch}:room.updated`, fn);
         if (ev === "chat") return on(`${ch}:chat.message`, fn);
         if (ev === "signal") return on("rtc.signal", fn);
         return on(`${ch}:${ev}`, fn);
       },
+      /** Subscribes, fetches a fresh snapshot, ignores stale versions, and refetches on resync. */
+      sync(onChange) {
+        let stopped = false;
+        const notify = (doc) => {
+          if (stopped) return;
+          if (applyDoc(doc) && typeof onChange === "function") onChange(room);
+        };
+        const offState = room.on("state", notify);
+        const offClosed = room.on("room.closed", notify);
+        const refresh = () => {
+          if (stopped) return Promise.resolve(room);
+          return request("GET", `/v1/rooms/${encodeURIComponent(code)}`).then(notify).then(() => room).catch(() => room);
+        };
+        const offResync = on("resync", refresh);
+        // Background tabs miss frames; catch up whenever the page is shown again.
+        const onVisible = () => {
+          if (globalThis.document && globalThis.document.visibilityState === "visible") refresh();
+        };
+        globalThis.document?.addEventListener?.("visibilitychange", onVisible);
+        const ready = (async () => {
+          await subReady;
+          await ensureSelfUid().catch(() => null);
+          const snap = await request("GET", `/v1/rooms/${encodeURIComponent(code)}`);
+          notify(snap);
+          return room;
+        })();
+        const stop = () => {
+          stopped = true;
+          offState();
+          offClosed();
+          offResync();
+          globalThis.document?.removeEventListener?.("visibilitychange", onVisible);
+        };
+        stop.ready = ready;
+        stop.refresh = refresh;
+        return stop;
+      },
       async setState(state, { ifVersion } = {}) {
         const res = await request("PUT", `/v1/rooms/${code}/state`, { state, ifVersion });
         this.state = res.state;
         this.stateVersion = res.stateVersion;
         return res;
+      },
+      /** Optimistic CAS update with automatic merge-and-retry on version_conflict. */
+      async update(change, { maxAttempts = 5 } = {}) {
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          const baseState = typeof structuredClone === "function"
+            ? structuredClone(this.state || {})
+            : JSON.parse(JSON.stringify(this.state || {}));
+          const next = await change(baseState);
+          try {
+            const res = await this.setState(next, { ifVersion: this.stateVersion });
+            return { ...res, state: this.state, stateVersion: this.stateVersion };
+          } catch (err) {
+            if (err.code !== "version_conflict" || attempt + 1 >= maxAttempts) throw err;
+            if (err.data) {
+              this.state = err.data.state;
+              this.stateVersion = err.data.stateVersion;
+            }
+          }
+        }
+      },
+      /** Runs one or more atomic server-blind vault operations (deck, reveal, seal, roll, patch). */
+      vault: {
+        async run(steps, { ifVersion } = {}) {
+          const body = Array.isArray(steps) ? { steps, ifVersion } : { ...steps, ifVersion: steps.ifVersion ?? ifVersion };
+          const res = await request("POST", `/v1/rooms/${code}/vault`, body);
+          room.state = res.state;
+          if (res.myVault !== undefined) room.myVault = res.myVault;
+          room.stateVersion = res.stateVersion;
+          if (res.status) room.status = res.status;
+          return res;
+        },
+      },
+      deck: {
+        shuffle: (deck, cards, opts) => room.vault.run([{ op: "shuffle", deck, cards }], opts),
+        deal: (deck, { to = "*", count = 1, key = "cards", append = false, ifVersion } = {}) =>
+          room.vault.run([{ op: "deal", deck, to, count, key, append }], { ifVersion }),
+        draw: (deck, { count = 1, to = "drawn", append = false, ifVersion } = {}) =>
+          room.vault.run([{ op: "draw", deck, count, to, append }], { ifVersion }),
+        drawHidden: (deck, { key = "hidden", count = 1, ifVersion } = {}) =>
+          room.vault.run([{ op: "drawHidden", deck, key, count }], { ifVersion }),
+        reveal: (key, { to = key, append = false, ifVersion } = {}) =>
+          room.vault.run([{ op: "reveal", key, to, append }], { ifVersion }),
+      },
+      seal: (key, value, opts) => room.vault.run([{ op: "seal", key, value }], opts),
+      revealSealed: (key, { to = `revealed.${key}`, ifVersion } = {}) =>
+        room.vault.run([{ op: "revealSealed", key, to }], { ifVersion }),
+      roll: ({ sides = 6, count = 1, to = "lastRoll", ifVersion } = {}) =>
+        room.vault.run([{ op: "roll", sides, count, to }], { ifVersion }),
+      patch: (set, { status, ifVersion } = {}) =>
+        room.vault.run([{ op: "patch", set, status }], { ifVersion }),
+      /** Registers a host-authority handler for room.dispatch(action) intents from any player. */
+      host(handler) {
+        hostHandler = handler;
+        ensureSelfUid().catch(() => null);
+        const off = room.on("mdash.intent", (ev) => {
+          const payload = ev && ev.data;
+          if (!payload || !payload.reqId) return;
+          if (!selfUid || room.hostId !== selfUid) return;
+          const callerId = ev.from;
+          hostQueue = hostQueue.then(async () => {
+            if (!selfUid || room.hostId !== selfUid) return;
+            const callerSeat = Array.isArray(room.members)
+              ? room.members.findIndex((m) => m.userId === callerId)
+              : -1;
+            const caller = callerSeat >= 0 ? room.members[callerSeat] : null;
+            const reject = (msg) => {
+              const e = new Error(msg || "Rejected");
+              e.code = "rule_rejected";
+              throw e;
+            };
+            try {
+              const result = await handler(payload.action, {
+                room,
+                state: room.state,
+                callerId,
+                caller,
+                callerSeat,
+                members: room.members || [],
+                reject,
+              });
+              await room.broadcast("mdash.intent_reply", { reqId: payload.reqId, ok: true, result: result ?? null });
+            } catch (err) {
+              await room.broadcast("mdash.intent_reply", {
+                reqId: payload.reqId,
+                ok: false,
+                code: err?.code || "rule_rejected",
+                error: err?.message || "Action rejected",
+              }).catch(() => {});
+            }
+          });
+        });
+        return () => {
+          if (hostHandler === handler) hostHandler = null;
+          off();
+        };
+      },
+      /** Sends an intent to the room host (runs locally if you are the host). */
+      async dispatch(action, { timeoutMs = 8000 } = {}) {
+        await subReady;
+        const uid = await ensureSelfUid();
+        if (uid && room.hostId === uid && hostHandler) {
+          const callerSeat = Array.isArray(room.members)
+            ? room.members.findIndex((m) => m.userId === uid)
+            : 0;
+          const caller = callerSeat >= 0 ? room.members[callerSeat] : null;
+          const reject = (msg) => {
+            const e = new Error(msg || "Rejected");
+            e.code = "rule_rejected";
+            throw e;
+          };
+          return await hostHandler(action, {
+            room,
+            state: room.state,
+            callerId: uid,
+            caller,
+            callerSeat,
+            members: room.members || [],
+            reject,
+          });
+        }
+        const reqId = (globalThis.crypto && crypto.randomUUID)
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        return new Promise((resolve, reject) => {
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            off();
+            const e = new Error("Host did not respond in time");
+            e.code = "host_timeout";
+            reject(e);
+          }, timeoutMs);
+          const off = room.on("mdash.intent_reply", (ev) => {
+            const p = ev && ev.data;
+            if (!p || p.reqId !== reqId || ev.from !== room.hostId) return;
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            off();
+            if (p.ok) resolve(p.result);
+            else {
+              const e = new Error(p.error || "Action rejected");
+              e.code = p.code || "rule_rejected";
+              reject(e);
+            }
+          });
+          room.broadcast("mdash.intent", { reqId, action }).catch((err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            off();
+            reject(err);
+          });
+        });
       },
       async act(action, { ifVersion } = {}) {
         const res = await request("POST", `/v1/rooms/${code}/action`, { action, ifVersion });
@@ -334,11 +660,23 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
       broadcast(event, data) {
         return send({ op: "room.broadcast", code, event, data });
       },
+      /** This room's invite link: the current page with ?room=CODE. */
+      inviteUrl() {
+        return inviteUrlFor(code, { keepPlayer: false });
+      },
+      /** Puts ?room=CODE in the address bar, so the page URL is the invite link. */
+      pinInvite() {
+        const url = inviteUrlFor(code, { keepPlayer: true });
+        if (url) globalThis.history?.replaceState(null, "", url);
+        return room.inviteUrl();
+      },
       leave() {
         activeSubs.delete(ch);
+        if (invitedCode() === code) clearInvite();
         return request("POST", `/v1/rooms/${code}/leave`);
       },
     };
+    return room;
   }
 
   return {
@@ -350,6 +688,15 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
     subscribe,
     live,
     on,
+    auth,
+    /** Server-proxied generative AI (no key in the page). Bots and dealers belong in room.host. */
+    ai: {
+      ask: (prompt, opts = {}) => request("POST", "/v1/ai/ask", { ...opts, prompt }),
+    },
+    ui: {
+      avatar: avatarNode,
+      playerTag,
+    },
     boards: {
       configure: (board, cfg) => request("PUT", `/v1/boards/${encodeURIComponent(board)}/config`, cfg),
       submit: (board, score, meta) => request("POST", `/v1/boards/${encodeURIComponent(board)}/scores`, { score, meta }),
@@ -381,6 +728,14 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
         return wrapRoom(res.room);
       },
       get: (code) => request("GET", `/v1/rooms/${encodeURIComponent(code)}`),
+      /** The ?room=CODE invite in this page's URL, or null. */
+      invitedCode,
+      /** Joins the room in this page's ?room=CODE invite, or resolves null when there is none. */
+      joinInvite: async () => {
+        const code = invitedCode();
+        return code ? wrapRoom(await request("POST", `/v1/rooms/${encodeURIComponent(code)}/join`)) : null;
+      },
+      clearInvite,
       list: (mode) => request("GET", `/v1/rooms${mode ? `?mode=${encodeURIComponent(mode)}` : ""}`),
       act: (code, action, { ifVersion } = {}) =>
         request("POST", `/v1/rooms/${encodeURIComponent(code)}/action`, { action, ifVersion }),
@@ -554,7 +909,7 @@ const EMBED_WRAPPER_TEMPLATE: &str = r#"// m-dash one-tag browser embed: wires B
     return null;
   }
 
-  function MStashClient({ apiUrl = DEFAULT_STASH_URL, appKey, token = null, persist = null, onTokenChange = null } = {}) {
+  function MStashClient({ apiUrl = DEFAULT_STASH_URL, appKey, token = null, persist = null, scope = null, onTokenChange = null } = {}) {
     if (typeof appKey !== "string" || !appKey.startsWith("pk_")) {
       throw new Error("MStashClient needs a publishable app key (pk_...)");
     }
@@ -562,7 +917,8 @@ const EMBED_WRAPPER_TEMPLATE: &str = r#"// m-dash one-tag browser embed: wires B
       throw new Error("Secret keys (sk_...) must never be used in browser code");
     }
     const store = tokenStore(persist);
-    const storageKey = `m-stash:token:${appKey}`;
+    // A scope (?mdash_player=2) gives side-by-side test panes their own player.
+    const storageKey = scope ? `m-stash:token:${appKey}:${scope}` : `m-stash:token:${appKey}`;
     let saved = null;
     try {
       saved = store ? store.getItem(storageKey) : null;
@@ -618,6 +974,7 @@ const EMBED_WRAPPER_TEMPLATE: &str = r#"// m-dash one-tag browser embed: wires B
     dashUrl = defaultDashUrl,
     stashUrl = DEFAULT_STASH_URL,
     persist = null,
+    scope = null,
     token = null,
   } = {}) {
     let dashRef = null;
@@ -626,6 +983,7 @@ const EMBED_WRAPPER_TEMPLATE: &str = r#"// m-dash one-tag browser embed: wires B
       appKey,
       token,
       persist,
+      scope,
       onTokenChange(nextToken) {
         if (dashRef) {
           dashRef.disconnect({ clearSubscriptions: !nextToken });
@@ -659,9 +1017,17 @@ const EMBED_WRAPPER_TEMPLATE: &str = r#"// m-dash one-tag browser embed: wires B
   const dashUrl = (script && script.dataset.dashUrl) || defaultDashUrl;
   const stashUrl = (script && script.dataset.stashUrl) || DEFAULT_STASH_URL;
   const persist = (script && script.dataset.persist) || null;
+  let scope = null;
+  try {
+    const requested = new URLSearchParams(global.location ? global.location.search : "").get("mdash_player");
+    scope = requested && /^[a-z0-9-]{1,16}$/i.test(requested) ? `p-${requested.toLowerCase()}` : null;
+  } catch {
+    scope = null;
+  }
 
   try {
-    const bundle = createGameBundle({ appKey, dashUrl, stashUrl, persist });
+    const bundle = createGameBundle({ appKey, dashUrl, stashUrl, persist, scope });
+    bundle.dash.player = scope;
     global.mStash = bundle.stash;
     global.mDash = bundle.dash;
   } catch (error) {
@@ -887,6 +1253,8 @@ export interface RoomData<TState = Record<string, unknown>> {
   members: RoomMember[];
   writePolicy: RoomWritePolicy;
   state: TState;
+  /** Caller's own dealt cards / sealed picks from Blind Vault (never visible to other players or host). */
+  myVault?: Record<string, unknown>;
   stateVersion: number;
   lastUpdatedBy?: string;
   createdAt: string;
@@ -906,6 +1274,7 @@ export interface CreateRoomOptions<TState = Record<string, unknown>> {
 export interface QuickMatchOptions<TState = Record<string, unknown>> {
   mode?: string;
   maxPlayers?: number;
+  writePolicy?: "any" | "host";
   initialState?: TState;
 }
 
@@ -985,15 +1354,141 @@ export interface WasmHookInfo<TState = Record<string, unknown>> {
   updatedAt?: string | null;
 }
 
+export interface VaultRollResult {
+  dice: number[];
+  total: number;
+  sides: number;
+  by: string;
+}
+
+export type VaultStep =
+  | { op: "shuffle"; deck: string; cards?: unknown[] }
+  | { op: "deal"; deck: string; to: string; count?: number; key?: string; append?: boolean }
+  | { op: "draw"; deck: string; to: string; count?: number; append?: boolean }
+  | { op: "drawHidden"; deck: string; key: string; count?: number }
+  | { op: "reveal"; key: string; to: string; append?: boolean }
+  | { op: "seal"; key: string; value: unknown }
+  | { op: "revealSealed"; key: string; to: string }
+  | { op: "roll"; sides?: number; count?: number; to?: string }
+  | { op: "patch"; set?: Record<string, unknown>; status?: RoomStatus };
+
+export interface VaultResult<TState = Record<string, unknown>> {
+  state: TState;
+  myVault?: Record<string, unknown>;
+  stateVersion: number;
+  status: RoomStatus;
+  drawn?: Record<string, unknown[]>;
+  rolls?: Record<string, VaultRollResult>;
+}
+
+export interface HostIntentContext<TState = Record<string, unknown>> {
+  room: DashRoom<TState>;
+  state: TState;
+  callerId: string;
+  caller: RoomMember | null;
+  callerSeat: number;
+  members: RoomMember[];
+  reject(message?: string): never;
+}
+
+export interface RoomSyncHandle<TState = Record<string, unknown>> {
+  (): void;
+  ready: Promise<DashRoom<TState>>;
+  /** Refetches the room now (also runs automatically on resync and when the tab is shown again). */
+  refresh(): Promise<DashRoom<TState>>;
+}
+
+export interface AiAskOptions {
+  /** The game's own instructions, appended after m-dash's platform rules. */
+  system?: string;
+  /** Ask for JSON back (implied by `schema`); the parsed value arrives as `json`. */
+  json?: boolean;
+  /** Response schema, e.g. { type: "object", properties: { question: { type: "string" } } }. */
+  schema?: Record<string, unknown>;
+  /** 0–1.5, default 0.9. */
+  temperature?: number;
+  /** 16–2048 output tokens, default 512. */
+  maxTokens?: number;
+}
+
+export interface AiAskResult<TJson = unknown> {
+  text: string;
+  json?: TJson;
+  usage: { today: number; cap: number };
+}
+
 export interface DashRoom<TState = Record<string, unknown>> extends RoomData<TState> {
+  readonly myUid: string | null;
+  isHost(): boolean;
   on(event: "state", fn: (room: RoomData<TState>) => void): () => void;
   on(event: "chat", fn: (message: ChatMessage) => void): () => void;
   on<TPayload = unknown>(event: "signal", fn: (signal: RtcSignalEvent<TPayload>) => void): () => void;
   on<T = unknown>(event: string, fn: (data: T) => void): () => void;
+  /** Subscribes, snapshots, ignores stale versions, and handles `resync` automatically. */
+  sync(onChange?: (room: DashRoom<TState>) => void): RoomSyncHandle<TState>;
   setState(
     state: TState,
     opts?: { ifVersion?: number }
   ): Promise<{ state: TState; stateVersion: number }>;
+  /** Optimistic CAS state update with automatic merge-and-retry on `version_conflict`. */
+  update(
+    change: (state: TState) => TState | Promise<TState>,
+    opts?: { maxAttempts?: number }
+  ): Promise<{ state: TState; stateVersion: number }>;
+  /** Server-blind vault operations (decks, hidden cards, sealed picks, fair dice, patches). */
+  vault: {
+    run(
+      steps: VaultStep[] | { steps: VaultStep[]; ifVersion?: number },
+      opts?: { ifVersion?: number }
+    ): Promise<VaultResult<TState>>;
+  };
+  deck: {
+    shuffle(deck: string, cards?: unknown[], opts?: { ifVersion?: number }): Promise<VaultResult<TState>>;
+    deal(
+      deck: string,
+      opts?: { to?: string; count?: number; key?: string; append?: boolean; ifVersion?: number }
+    ): Promise<VaultResult<TState>>;
+    draw(
+      deck: string,
+      opts?: { count?: number; to?: string; append?: boolean; ifVersion?: number }
+    ): Promise<VaultResult<TState>>;
+    drawHidden(
+      deck: string,
+      opts?: { key?: string; count?: number; ifVersion?: number }
+    ): Promise<VaultResult<TState>>;
+    reveal(
+      key: string,
+      opts?: { to?: string; append?: boolean; ifVersion?: number }
+    ): Promise<VaultResult<TState>>;
+  };
+  seal(key: string, value: unknown, opts?: { ifVersion?: number }): Promise<VaultResult<TState>>;
+  revealSealed(
+    key: string,
+    opts?: { to?: string; ifVersion?: number }
+  ): Promise<VaultResult<TState>>;
+  roll(opts?: {
+    sides?: number;
+    count?: number;
+    to?: string;
+    ifVersion?: number;
+  }): Promise<VaultResult<TState>>;
+  patch(
+    set: Record<string, unknown>,
+    opts?: { status?: RoomStatus; ifVersion?: number }
+  ): Promise<VaultResult<TState>>;
+  /** Listen-server authority: handles `room.dispatch(action)` intents when you are the host. */
+  host<TAction = Record<string, unknown>, TResult = unknown>(
+    handler: (action: TAction, ctx: HostIntentContext<TState>) => TResult | Promise<TResult>
+  ): () => void;
+  /** This room's invite link (the current page with ?room=CODE). */
+  inviteUrl(): string;
+  /** Puts ?room=CODE in the address bar and returns the invite link. */
+  pinInvite(): string;
+  /** Sends an intent to the room host (runs locally if you are the host). */
+  dispatch<TAction = Record<string, unknown>, TResult = unknown>(
+    action: TAction,
+    opts?: { timeoutMs?: number }
+  ): Promise<TResult>;
   act<TAction = Record<string, unknown>>(
     action: TAction,
     opts?: { ifVersion?: number }
@@ -1032,6 +1527,28 @@ export interface DashClient {
   subscribe(channel: string): Promise<void>;
   live(channels?: string[]): Promise<LiveHandle>;
   on<T = unknown>(eventOrChannelKey: string, fn: (data: T) => void): () => void;
+  /** The ?mdash_player=N scope of this page (side-by-side test panes), or null. */
+  player?: string | null;
+  auth: {
+    readonly signedIn: boolean;
+    /** The signed-in player's card; rejects with status 401 when signed out. */
+    me(): Promise<PlayerProfile>;
+    /** Resumes this tab's player or signs up a fresh guest. One line, no forms. */
+    guest(opts?: { displayName?: string }): Promise<PlayerProfile>;
+    signOut(): void;
+  };
+  /** Server-proxied generative AI for language features (trivia, judges, NPCs). Bots and dealers belong in `room.host`. */
+  ai: {
+    ask<TJson = unknown>(prompt: string, opts?: AiAskOptions): Promise<AiAskResult<TJson>>;
+  };
+  /** Safe DOM helpers: names go in as text, avatars are local SVGs. */
+  ui: {
+    avatar(player: { avatar?: string; userId?: string } | null | undefined, size?: number): HTMLImageElement;
+    playerTag(
+      player: { avatar?: string; userId?: string; displayName?: string; username?: string } | null | undefined,
+      opts?: { size?: number; suffix?: string }
+    ): HTMLSpanElement;
+  };
   boards: {
     configure(board: string, cfg: BoardConfigInput): Promise<Record<string, unknown>>;
     submit(
@@ -1054,6 +1571,12 @@ export interface DashClient {
     ): Promise<DashRoom<TState>>;
     /** Fresh snapshot of a room you belong to (or a public room). */
     get<TState = Record<string, unknown>>(code: string): Promise<RoomData<TState>>;
+    /** The ?room=CODE invite in this page's URL, or null. */
+    invitedCode(): string | null;
+    /** Joins this page's ?room=CODE invite, or resolves null when there is none. */
+    joinInvite<TState = Record<string, unknown>>(): Promise<DashRoom<TState> | null>;
+    /** Removes ?room=CODE from the address bar. */
+    clearInvite(): void;
     list(mode?: string): Promise<{ rooms: RoomSummary[] }>;
     act<TState = Record<string, unknown>, TAction = Record<string, unknown>>(
       code: string,

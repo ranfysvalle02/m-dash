@@ -36,6 +36,15 @@ pub struct Starter {
 
 pub const STARTERS: &[Starter] = &[
     Starter {
+        id: "blackjack",
+        name: "Neon Blackjack vs AI Dealer",
+        tagline: "Solo or up to 4 seats at one table. Deck and dealer hole card stay blind on the server via m-dash's Blind Vault—zero WASM required.",
+        features: &["blind vault", "AI dealer", "invite links"],
+        mode: Some("blackjack"),
+        referee: None,
+        html: include_str!("../starters/blackjack.html"),
+    },
+    Starter {
         id: "tic-tac-toe",
         name: "Neon Tic-Tac-Toe",
         tagline: "Send a friend a link or quick-match a stranger. Every move is validated by a server-side WASM referee.",

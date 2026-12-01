@@ -91,6 +91,11 @@ pub async fn get_studio_config(State(state): State<AppState>) -> Result<Json<Val
             "enabled": state.cfg.gemini_api_key.is_some() && state.cfg.hosting_enabled(),
             "model": state.cfg.vibe_model,
         },
+        "ai": {
+            "enabled": state.cfg.gemini_api_key.is_some(),
+            "model": state.cfg.ai_model,
+            "appDailyCap": state.cfg.ai_app_daily_cap,
+        },
         "sdk": {
             "embed": "/mdash-embed.js",
             "module": "/mdash.js",
@@ -622,7 +627,13 @@ const stash = createClient({{ api: "{mstash_url}", app: "{app_pk}" }});
 const dash = createDash({{ url: "{mdash_url}", app: "{app_pk}", stash }});
 ```
 
-## 2. Player Auth & Durable Saves (`window.mStash`)
+## 2. Players, Auth & Durable Saves
+
+- **Guests in one line:** `const me = await mDash.auth.guest()` resumes this tab's player or creates a guest and returns their profile (`userId`, `username`, `displayName`, `avatar`). Key game state by `me.userId`; never store identity yourself. `mDash.auth.me()` re-reads it, `mDash.auth.signOut()` ends it.
+- **Two players in one tab:** pages loaded with `?mdash_player=N` (Studio's 👥 2-Player Preview) get a separate player per N. When `mDash.player` is set, call `mDash.auth.guest()` on load instead of showing a sign-in screen.
+- **Show players safely:** `mDash.ui.playerTag(player)` returns an avatar + name element (text, never HTML); `mDash.ui.avatar(player, size)` returns just the image.
+
+Real accounts and saves go through `window.mStash`:
 
 - `await mStash.signup({{ email, password, username }})` → `{{ token, user, namespace }}` (password 12–72 chars; username 3–32 lowercase letters, digits, `-` or `_`).
 - `await mStash.login({{ email, password }})`, `mStash.logout()`, `mStash.token` (`null` when signed out).
@@ -638,33 +649,54 @@ const dash = createDash({{ url: "{mdash_url}", app: "{app_pk}", stash }});
 - `await mDash.boards.me("weekly")` → `{{ entry, rank, totalEntries }}`
 - `await mDash.boards.around("weekly", {{ radius: 5 }})` → `{{ entries }}`
 
-### Rooms, Matchmaking & Optimistic CAS State
+### Rooms, Matchmaking, Blind Vault & Host Authority
 ```js
+// 1. Join/create a room and let `room.sync()` handle subscribe -> snapshot -> resync:
 const room = await mDash.rooms.quickMatch({{
   mode: "duel",
   maxPlayers: 2,
-  initialState: {{ turn: 0, board: Array(9).fill(null) }},
+  writePolicy: "host", // or "any" for co-op/party
+  initialState: {{ turn: 0, phase: "ready" }},
 }});
 
-room.on("state", (updated) => renderGame(updated.state, updated.stateVersion));
+const stopSync = room.sync((r) => renderGame(r.state, r.stateVersion));
+await stopSync.ready;
 room.on("chat", (msg) => renderChat(msg));
-room.on("signal", ({{ from, payload }}) => handleWebRtcSignal(from, payload));
 
-// Compare-and-swap state update (when writePolicy is "any" or "host"):
-await room.setState({{ ...room.state, turn: room.state.turn + 1 }}, {{ ifVersion: room.stateVersion }});
+// 2. Co-op / party (`writePolicy: "any"`): automatic CAS merge-and-retry:
+await room.update((draft) => ({{ ...draft, score: (draft.score || 0) + 1 }}));
 
-// Server-authoritative move via sandboxed WASM referee (when writePolicy is "wasm"):
-// Direct setState() is blocked with 403; the referee validates & mutates state in <1ms:
-const verdict = await room.act({{ cell: 4 }}); // -> {{ state, stateVersion, status, fuelUsed }}
-await room.chat("gg!");
-await room.leave();
+// 3. Listen-server (`writePolicy: "host"`): run game rules + AI dealer in host JS,
+//    while non-hosts send intents via `room.dispatch(action)`:
+const stopHost = room.host(async (action, {{ state, callerId, callerSeat, reject }}) => {{
+  if (action.type === "deal") {{
+    // Shuffled deck + hidden hole card live in MongoDB Vault—blind even to the host's DevTools!
+    await room.vault.run([
+      {{ op: "shuffle", deck: "shoe" }},
+      {{ op: "deal", deck: "shoe", to: "*", count: 2, key: "hand" }},
+      {{ op: "drawHidden", deck: "shoe", key: "dealerHole", count: 1 }},
+      {{ op: "patch", set: {{ phase: "playing" }} }},
+    ]);
+  }}
+  if (action.type === "reveal") {{
+    await room.deck.reveal("dealerHole", {{ to: "dealer.cards", append: true }});
+  }}
+}});
+
+// Any player (or solo host) triggers host logic with:
+await room.dispatch({{ type: "deal" }});
+await room.seal("secretPick", "rock");                  // any member seals a pick in Blind Vault
+await room.revealSealed("secretPick", {{ to: "picks" }}); // host reveals everyone's sealed picks
+await room.roll({{ sides: 6, count: 2, to: "dice" }});   // server-side fair dice
 ```
 
-- **Authoritative WASM Room Referees:** Configure per-mode WebAssembly hooks (`.wat` or compiled `.wasm`) in **m-dash Studio → WASM Referees** (or `PUT /v1/rooms/modes/{{mode}}/hook` with an admin token). When `enforcePolicy: true`, every room in that mode runs `writePolicy: "wasm"`, starts from the referee's own `initialState`, and rejects direct state writes.
-- **Hidden information:** `state.secret` is never sent to players (only the referee in `wasm` rooms, or the host in `host` rooms, sees it), and `state.private[uid]` is delivered only to that player. Render a player's hand from `room.state.private[myUid]`; never expect to read other players' private data or `secret` on the client. In `any` rooms, a player's state write can only change public keys and their own `private[myUid]`.
-- Also available: `mDash.rooms.create({{ mode, visibility, maxPlayers, writePolicy, state }})`, `mDash.rooms.join(code)`, `mDash.rooms.list(mode)`, `mDash.rooms.get(code)`.
-- After joining, `await mDash.subscribe("room:" + code)` and then `mDash.rooms.get(code)` once, so nothing that changed between the join and the subscription is missed. Listen to both `room.on("state", …)` and `room.on("room.closed", …)`: referees close a room when its match is decided.
-- Complete single-file examples: m-dash Studio → Starter Games (Tic-Tac-Toe, Sealed RPS, Reaction Rush).
+- **Server-Blind Vault (`room.vault`, `room.deck`, `room.seal`, `room.roll`):** Decks, face-down hole cards, and sealed picks live in `rooms.vault` on MongoDB and are **never sent to any browser (not even the host)**. Use them for Blackjack, Poker, Sealed RPS, dice, or hidden roles without writing a single line of WASM.
+- **Hidden information:** `state.private[uid]` is delivered only to that player (`room.deck.deal` and `room.seal` write there automatically). In `any` rooms, a player's state write can only change public keys and their own `private[uid]`.
+- **Advanced — Authoritative WASM Room Referees (`writePolicy: "wasm"`):** Only needed when *not even the host player* can be trusted to run turn validation (e.g., public ranked PvP). Configure per-mode hooks in **m-dash Studio → Server Referees (WASM)** and submit moves with `await room.act({{ cell: 4 }})`.
+- **Invite links:** `room.pinInvite()` puts `?room=CODE` in the address bar, `room.inviteUrl()` returns the link to share, and on load `await mDash.rooms.joinInvite()` follows an invite (or returns `null`). `room.leave()` clears it.
+- **Bots vs. language AI:** computer opponents and dealers are plain JS in `room.host(...)` and need no AI service. For words (trivia, judging, NPC lines) use `const {{ text, json }} = await mDash.ai.ask(prompt, {{ system, schema }})`; the model key stays on the server, calls are capped per player and per game, and it can fail with `err.code` `ai_disabled` / `ai_quota`, so always keep a local fallback.
+- Also available: `mDash.rooms.create({{ mode, visibility, maxPlayers, writePolicy, state }})`, `mDash.rooms.join(code)`, `mDash.rooms.list(mode)`, `mDash.rooms.get(code)`, `room.chat("gg!")`, `room.leave()`.
+- Complete single-file examples: m-dash Studio → Starter Games (Blackjack vs AI Dealer, Tic-Tac-Toe, Sealed RPS, Reaction Rush).
 - Global/lobby chat: `await mDash.chat.send("global", "anyone up for a match?")`, `await mDash.chat.history("global", 50)`.
 - Presence: `await mDash.presence.set("in_game", room.code, {{ map: "vice-bay" }})`.
 - SSE fallback (when WebSockets are blocked): `const feed = await mDash.live(["board:weekly", "global"])`.
@@ -717,5 +749,9 @@ mod tests {
         assert!(md.contains("window.mStash"));
         assert!(md.contains("window.mDash"));
         assert!(md.contains("mDash.profile.update({ displayName"));
+        assert!(
+            md.contains("await mDash.auth.guest()")
+                && md.contains("mDash.ai.ask(prompt, { system, schema })")
+        );
     }
 }

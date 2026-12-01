@@ -1,12 +1,45 @@
 # m-dash
 
-**Player two has entered the game.** *Live rooms, WebAssembly referees, leaderboards, chat, and presence on the MongoDB you already run—no Redis, no sidecar broker, one `<script>` tag.*
+**Player two has entered the game.** *Paste one `<script>` tag and your browser game gets players, rooms with invite links, hidden card decks and fair dice, leaderboards, chat, and optional AI. No backend to write, no Redis, no game server to babysit.*
 
-`m-dash` is the live multiplayer companion to [`m-stash`](https://github.com/ranfysvalle02/m-stash). Where `m-stash` owns *who you are and what you keep* (accounts, personal saves, app-wide records), `m-dash` owns *what happens between players right now*: atomic rooms, compare-and-swap (CAS) match state, server-side WebAssembly referees, ranked leaderboards, chat, presence leases, player profiles with generated avatars, WebRTC signaling, and real-time WebSocket/SSE fan-out over MongoDB change streams that each node filters down to its own players—with **zero Redis** and **zero stored `m-stash` secrets**.
+```html
+<script src="https://your-m-dash.example/mdash-embed.js" data-app-key="pk_…" data-persist="session"></script>
+<script type="module">
+  await mDash.auth.guest();                                          // a player, no sign-up form
+  const room = (await mDash.rooms.joinInvite())                      // arrived via an invite link?
+    ?? await mDash.rooms.create({ mode: "high-card", visibility: "private", writePolicy: "host" });
+  room.pinInvite();                                                  // the page URL is now the invite link
+  room.sync(() => render(room.state));                               // live, ordered, reconnect-safe
 
-The same single binary also serves **m-dash Studio** (`/studio`), a framework-neutral **one-tag browser embed** (`/mdash-embed.js`) that works across plain HTML, TypeScript, React, and Vue without separate SDK packages, 5-day **game hosting** with per-game origins, and **vibe coding** that turns a description into a reviewed, hosted multiplayer game.
+  room.host(async ({ type }, { callerId }) => {                      // your rules: plain JS in the host's tab
+    if (type === "draw") await room.vault.run([
+      { op: "shuffle", deck: "shoe" },                               // the deck lives on the server, hidden from everyone
+      { op: "draw", deck: "shoe", count: 1, to: `cards.${callerId}` },
+    ]);
+  });
+  document.querySelector("#draw").onclick = () => room.dispatch({ type: "draw" });
+</script>
+```
 
-**Guides:** [Best practices](./BEST-PRACTICES.md) · [WASM referees](./REFEREE.md) · [Hosting](./HOSTING.md) · [Vibe coding](./VIBES.md) · [Deploying](./DEPLOY.md)
+That is a complete multiplayer card game minus your `render()`. Open the link in two windows (or press **👥 2-Player Preview** in Studio) and both seats update live.
+
+### What you get
+
+| You want | You write | m-dash does |
+| --- | --- | --- |
+| Players | `await mDash.auth.guest()` | Guest accounts, sign-in, display names, generated avatars |
+| Play with friends | `rooms.create` / `quickMatch` / `joinInvite`, `room.pinInvite()` | Atomic seats, invite links, quick-match, host migration |
+| Live state | `room.sync(render)`, `room.update(fn)` | Ordered fan-out, conflict-free retries, catch-up after reconnects |
+| Cards, dice, secret picks | `room.deck.*`, `room.seal()`, `room.roll()` | A **Blind Vault** on the server: not even the host's devtools can peek |
+| A bot or dealer to play against | Plain JS in `room.host(...)` | Nothing extra. Bots are free and instant ([Blackjack](./starters/blackjack.html) has one) |
+| Language AI (trivia host, judge, NPCs) | `await mDash.ai.ask(prompt, { schema })` | Holds the model key, caps usage per player and per game |
+| Leaderboards, chat, presence | `mDash.boards.*`, `room.chat()`, `mDash.presence.*` | Ranked, periodic boards; channels; 45 s presence leases |
+| Somewhere to put it | Studio → **🚀 Host** or **✨ Vibe Code** | A public link on its own sandboxed origin, or a game written for you |
+| Bulletproof referee for ranked play | Optional [WASM referee](./REFEREE.md) | Runs every move server-side, even the host can't cheat |
+
+Under the hood it is one Rust binary on the MongoDB replica set you already run. `m-dash` is the live companion to [`m-stash`](https://github.com/ranfysvalle02/m-stash): `m-stash` owns *who you are and what you keep* (accounts, saves), `m-dash` owns *what happens between players right now*. Rooms use compare-and-swap state, fan-out rides MongoDB change streams that each node filters to its own players, and `m-dash` stores **zero `m-stash` secrets**. The same binary serves **m-dash Studio** (`/studio`), the one-tag embed (`/mdash-embed.js`, typed via `/mdash.d.ts` for TypeScript, React, and Vue), 5-day **game hosting** on per-game origins, and **vibe coding** that turns a description into a reviewed, hosted multiplayer game.
+
+**Guides:** [Best practices](./BEST-PRACTICES.md) · [Custom game logic & referees](./REFEREE.md) · [Hosting](./HOSTING.md) · [Vibe coding](./VIBES.md) · [Deploying](./DEPLOY.md)
 
 ---
 
@@ -20,7 +53,7 @@ Boot MongoDB 8 (single-node replica set), a local mock `m-stash`, and `m-dash` i
 docker compose -f docker-compose.yml -f docker-compose.mock.yml up --build
 ```
 
-Open **`http://localhost:8090/studio`**, create a builder account, click **+ New Game**, then open **Starter Games** and press **▶ Play**. Open the same link in a second tab and you are playing yourself in a live, server-refereed match.
+Open **`http://localhost:8090/studio`**, create a builder account, click **+ New Game**, then open **Starter Games** and press **👥 2-Player Preview**. Two players appear side by side in one window; open a private room on one side and the other joins automatically.
 
 ### 2. Against a Live `m-stash` Deployment
 
@@ -47,22 +80,24 @@ docker compose up --build
 
 Three complete games, each **one HTML file** with no build step and no backend code, built on the one-tag embed. Fork one and you have a working multiplayer game in minutes.
 
-| Starter | What it shows | Room mode | Referee |
+| Starter | What it shows | Room mode | Policy / Vault |
 | --- | --- | --- | --- |
-| [**Neon Tic-Tac-Toe**](./starters/tic-tac-toe.html) | Private rooms with invite links, quick-match, and a server-side WASM referee that rejects out-of-turn moves even from devtools | `ttt` | `tic-tac-toe` |
-| [**Sealed Rock-Paper-Scissors**](./starters/sealed-rps.html) | Hidden state: each throw is sealed on the server and only revealed when both players lock in | `rps` | `sealed-rps` |
-| [**Reaction Rush**](./starters/reaction-rush.html) | Party rooms with live standings (optimistic CAS with retry), a global leaderboard that updates for everyone, and chat | `reaction-party` | none |
+| [**Neon Blackjack vs AI Dealer**](./starters/blackjack.html) | Solo or 4-player table with a server-shuffled 52-card shoe, blind dealer hole card, and AI dealer—100% browser JS using `room.host`, `room.dispatch`, and `room.vault` | `blackjack` | `host` + Blind Vault |
+| [**Neon Tic-Tac-Toe**](./starters/tic-tac-toe.html) | Private rooms with invite links, quick-match, and a server-side WASM referee that rejects out-of-turn moves even from devtools | `ttt` | `wasm` (`tic-tac-toe`) |
+| [**Sealed Rock-Paper-Scissors**](./starters/sealed-rps.html) | Hidden state: each throw is sealed on the server and only revealed when both players lock in | `rps` | `wasm` (`sealed-rps`) |
+| [**Reaction Rush**](./starters/reaction-rush.html) | Party rooms with live standings (optimistic CAS with retry), a global leaderboard that updates for everyone, and chat | `reaction-party` | `any` |
 
 Every starter opens on a **lobby**: ⚡ quick match, ＋ create a private room, or join by code. A private room puts `?room=CODE` in the address bar, so the page's own URL is the invite link: send it to a friend and they land straight in your room.
 
-Four ways to run them:
+Five ways to run them:
 
+- **Preview both seats.** In Studio → **Starter Games**, press **👥 2-Player Preview**: two independent guests side by side in one window. Each pane loads with `?mdash_player=N`, which gives it its own player even though both share the tab.
 - **Play hosted.** In Studio → **Starter Games**, press **▶ Play**. Studio allows its own origin for player logins, deploys the starter's referee to its room mode if needed, and opens `/play/{id}?app=pk_…`, served by this m-dash.
 - **Remix in CodePen.** **Open in CodePen** prefills a new pen (HTML, CSS, and JS panels) with your game key and m-dash URL already filled in, and allows CodePen's preview origin (`https://cdpn.io`) for player logins.
 - **Host it for 5 days.** **🚀 Host** deploys the starter to this m-dash's hosting (see below) and opens a public link you can share right away.
 - **Ship the file.** **Download .html** gives you the starter wired to your game. Host it anywhere and add that origin under **Origins & Access**. To use a file straight from this repo, replace `__MDASH_URL__` and `__APP_KEY__` in its `<script>` tag.
 
-Every starter follows the same pattern: `mStash.signup` for a one-click guest player, a profile chip (tap it to pick a display name and a generated avatar), `mDash.rooms.create({ visibility: "private" })` / `rooms.join(code)` / `rooms.quickMatch` + `room.on("state")` for live rooms, `room.act(...)` for refereed moves, and `mDash.rooms.get(code)` after subscribing so a join can never slip between the snapshot and the stream. Matches that the referee decides close their room, so quick-match never seats a newcomer in a finished game. [BEST-PRACTICES.md](./BEST-PRACTICES.md) walks through each pattern.
+Every starter follows the same SDK pattern: `mDash.auth.guest()` for a one-click guest player, a profile chip (tap it to pick a display name and a generated avatar), `room.pinInvite()` / `mDash.rooms.joinInvite()` for invite links, `room.sync()` to subscribe + snapshot + resync cleanly, `room.update(...)` for co-op CAS writes, or `room.host(...)` + `room.dispatch(...)` + **Blind Vault** (`room.deck`, `room.seal`, `room.roll`) for cards, dice, and bot dealers in plain front-end JS—plus optional `room.act(...)` for WASM referees. [BEST-PRACTICES.md](./BEST-PRACTICES.md) walks through each pattern.
 
 ### Hosting: share a game without a server
 
@@ -153,11 +188,11 @@ It synchronously initializes two framework-neutral globals:
 ```html
 <script src="http://localhost:8090/mdash-embed.js" data-app-key="pk_…" data-persist="session"></script>
 <script type="module">
-  await mStash.signup({ email: "ada@example.com", password: "correct-horse-battery", username: "ada" });
+  const me = await mDash.auth.guest();          // or mStash.login({ email, password }) for real accounts
   await mDash.boards.submit("weekly", 1840, { ship: "manta" });
 
   const room = await mDash.rooms.quickMatch({ mode: "duel", maxPlayers: 2 });
-  room.on("state", ({ state }) => render(state));
+  room.sync(() => render(room.state));
   room.on("chat", (msg) => renderChat(msg));
   await room.chat("glhf");
 </script>
@@ -325,7 +360,8 @@ How to read it:
 
 ### Gameplay Runtime (`X-M-Stash-App: pk_…` + `Authorization: Bearer <jwt>`)
 - **Leaderboards:** `PUT|GET /v1/boards/{board}/config`, `POST /v1/boards/{board}/scores`, `GET /v1/boards/{board}/{top,me,around}`, `GET /v1/public/boards/{board}/top?app=pk_…`
-- **Rooms & WASM Referees:** `POST|GET /v1/rooms`, `POST /v1/rooms/quick-match`, `PUT|GET|DELETE /v1/rooms/modes/{mode}/hook`, `GET /v1/rooms/{code}` (`mDash.rooms.get`), `POST /v1/rooms/{code}/{join,leave,kick,action,status}`, `PUT /v1/rooms/{code}/state`
+- **Rooms, Blind Vault & WASM Referees:** `POST|GET /v1/rooms`, `POST /v1/rooms/quick-match`, `PUT|GET|DELETE /v1/rooms/modes/{mode}/hook`, `GET /v1/rooms/{code}` (`mDash.rooms.get`), `POST /v1/rooms/{code}/{join,leave,kick,action,status,vault}`, `PUT /v1/rooms/{code}/state`
+- **In-game AI:** `POST /v1/ai/ask` (`mDash.ai.ask`): `{ prompt, system?, schema?, json?, temperature?, maxTokens? }` → `{ text, json?, usage }`
 - **Chat & Presence:** `GET|POST /v1/chat/{channel}/messages`, `PUT|GET /v1/presence`
 - **Profiles & Avatars:** `GET|PATCH /v1/profiles/me`, `GET /v1/profiles?ids=…&usernames=…`, `GET /v1/avatars` (styles and code format); live `profile.updated` events on the `profiles` channel
 - **Real-Time:** `POST /v1/live/ticket`, `GET /v1/live?app=pk_…&ticket=sse_…`, `GET /v1/ws?app=pk_…`
@@ -368,9 +404,11 @@ How to read it:
 | `MDASH_WASM_CONCURRENCY` | No | CPU count | Max simultaneous referee executions per process (one blocking thread each) |
 | `MDASH_PUBLIC_URL` | No | unset (hosting off) | This m-dash's public address; hosted pages may only load the embed from and connect to it |
 | `MDASH_SITES_URL` | No | unset (hosting off) | Wildcard origin for hosted games, e.g. `https://*.play.example.com`; each site is served at `{id}.play.example.com`. Its zone must not contain the Studio host |
-| `GEMINI_API_KEY` | No | unset (vibe coding off) | Enables Studio vibe coding; never sent to browsers |
+| `GEMINI_API_KEY` | No | unset (vibe coding and in-game AI off) | Enables Studio vibe coding and `mDash.ai.ask`; never sent to browsers |
 | `MDASH_VIBE_MODEL` / `MDASH_VIBE_JUDGE_MODEL` | No | `gemini-flash-latest` | Generator and reviewer models |
 | `MDASH_VIBE_APP_DAILY_CAP` / `MDASH_VIBE_DAILY_CAP` | No | `40` / `500` | Generations per game per day / across all games per day |
+| `MDASH_AI_MODEL` | No | `MDASH_VIBE_MODEL` | Model behind `mDash.ai.ask` |
+| `MDASH_AI_APP_DAILY_CAP` / `MDASH_AI_DAILY_CAP` | No | `300` / `5000` | In-game AI calls per game per day / across all games per day (plus 6-call bursts per player, refilling one every 5 s) |
 | `MDASH_STREAM_FILTER` | No | `interest` | `interest` filters each node's change streams to what its players watch; `all` watches everything |
 | `MDASH_STREAM_REBUILD_MS` | No | `150` | Minimum time between change-stream filter rebuilds |
 | `MDASH_STREAM_FILTER_MAX_KEYS` | No | `5000` | Exact rooms/boards/channels per filter before it widens to whole apps |

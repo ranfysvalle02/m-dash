@@ -22,7 +22,7 @@ use tower_http::{
 use tracing::{info_span, warn};
 
 use crate::{
-    avatars, boards, chat,
+    ai, avatars, boards, chat,
     config::{AppState, Config},
     db,
     error::ApiError,
@@ -31,7 +31,7 @@ use crate::{
     metrics::Metrics,
     presence, profiles,
     rooms::{self, RoomLanes},
-    sites, sse, starters, studio, vibe,
+    sites, sse, starters, studio, vault, vibe,
     wasm::{self, WasmRuntime},
     ws,
 };
@@ -269,6 +269,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/rooms/{code}/leave", post(rooms::post_leave_room))
         .route("/v1/rooms/{code}/kick", post(rooms::post_kick_room))
         .route("/v1/rooms/{code}/state", put(rooms::put_room_state))
+        .route("/v1/rooms/{code}/vault", post(vault::post_room_vault))
         .route("/v1/rooms/{code}/action", post(rooms::post_room_action))
         .route("/v1/rooms/{code}/status", post(rooms::post_room_status))
         // Chat
@@ -288,6 +289,8 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/presence",
             put(presence::put_presence).get(presence::get_presence_batch),
         )
+        // In-game generative AI (server-held model key, per-game quotas)
+        .route("/v1/ai/ask", post(ai::post_ai_ask))
         .route("/v1/live/ticket", post(sse::post_live_ticket))
         .route("/v1/live", get(sse::get_live_sse))
         .route("/v1/ws", get(ws::get_ws))

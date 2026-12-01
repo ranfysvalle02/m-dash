@@ -1,58 +1,113 @@
-# Writing WASM Referees
+# Custom Game Logic & Referees
 
-A **referee** is a small WebAssembly module that decides, on the server, whether a player's move is legal and what the room looks like afterward. Clients send *intentions* (`{ "cell": 4 }`); the referee produces *outcomes*. Nobody can win from devtools, and you never deploy or operate a game server.
+> **Start here: you probably don't need WASM!**
+>
+> For 90% of games—including **Blackjack vs an AI Dealer**, **Poker**, **Sealed Rock-Paper-Scissors**, **Codenames**, and **dice/party games**—you can write **100% of your game logic in plain front-end JavaScript** using `mDash`'s listen-server helpers (`room.host`, `room.dispatch`, `room.update`) and the **Server-Blind Vault** (`room.deck`, `room.seal`, `room.roll`).
+>
+> **Why?** The Blind Vault stores shuffled decks, face-down hole cards, and sealed picks in `rooms.vault` on MongoDB—**never sent to any browser, not even the host's DevTools**—while your front-end JS drives turns, scoring, and AI dealer loops. See [Neon Blackjack vs AI Dealer](./starters/blackjack.html) for a complete, playable single-file example.
 
-This guide covers when to use a referee, the host API, limits, hidden information, testing, and a complete Rust example. The three built-in templates (Studio → **WASM Referees**) are the best reading after this page.
+Only drop down to a **WASM Referee** (`writePolicy: "wasm"`) when *not even the host player* can be trusted to validate turns (for example, public matchmaking for ranked/stakes PvP).
 
-## When you need one
+---
 
-Every room has a `writePolicy`:
+## Option 1 (Recommended): Front-End JS + Server-Blind Vault
 
-| Policy | Who writes state | Use it for |
-| --- | --- | --- |
-| `any` | Any member, with optimistic concurrency (`setState(next, { ifVersion })`) | Co-op, party games, anything where players don't gain by cheating |
-| `host` | Only the host; members read | Listen-server games where the host's browser is the authority |
-| `wasm` | Only the referee, in response to `room.act(action)` | Competitive games: turns, scoring, dice, hidden hands |
+### Tutorial: Build Blackjack vs a bot dealer in 3 steps
 
-If a player could benefit from writing a state you didn't intend, use a referee.
+**1. Open a host-governed room and sync automatically:**
 
-## Deploy one
+```js
+await mDash.auth.guest();                                   // a player, no sign-up form
+const room = (await mDash.rooms.joinInvite())               // followed a friend's invite?
+  ?? await mDash.rooms.create({ mode: "blackjack", visibility: "private", writePolicy: "host", maxPlayers: 4 });
+room.pinInvite();                                           // the page URL is the invite link
+const stopSync = room.sync(() => render(room.state));
+await stopSync.ready;
+```
 
-**In Studio:** open your game → **WASM Referees**, pick a template (*Race to 21*, *Tic-Tac-Toe*, *Sealed Rock-Paper-Scissors*), edit the WAT, run it in the simulator, and save it to a room mode. **▶ Play** on a starter does this for you.
+**2. Register your host game loop (and the bot dealer) in plain JavaScript. Bots are ordinary code: no AI service, no key:**
 
-**Over the API** (builder session, from Studio's backend):
+```js
+room.host(async (action, { state, callerId, reject }) => {
+  if (action.type === "deal") {
+    // Runs atomically on the server; the shuffled 52-card shoe & dealerHole never touch any browser!
+    await room.vault.run([
+      { op: "shuffle", deck: "shoe" },
+      { op: "draw", deck: "shoe", count: 2, to: `players.${callerId}.cards` },
+      { op: "draw", deck: "shoe", count: 1, to: "dealer.cards" },
+      { op: "drawHidden", deck: "shoe", key: "dealerHole", count: 1 },
+      { op: "patch", set: { phase: "playing" } },
+    ]);
+  }
+  if (action.type === "stand") {
+    await room.deck.reveal("dealerHole", { to: "dealer.cards", append: true });
+    while (handValue(room.state.dealer.cards) < 17) {
+      await room.deck.draw("shoe", { count: 1, to: "dealer.cards", append: true });
+    }
+    await room.patch({ phase: "settled" });
+  }
+});
+```
+
+**3. Any player (solo host or remote friend) triggers actions with one line:**
+
+```js
+await room.dispatch({ type: "deal" });
+```
+
+### Blind Vault quick reference
+
+| Helper | What it does (invisible to all browsers, even the host) |
+| --- | --- |
+| `room.deck.shuffle(name, cards?)` | Shuffles `cards` (defaults to standard 52-card deck) into `vault.decks[name]` |
+| `room.deck.deal(name, { to, count, key })` | Pops `count` cards into `state.private[uid][key]` (`to: "*"` deals to everyone) |
+| `room.deck.draw(name, { count, to, append })` | Pops `count` public cards into `state.<to>` |
+| `room.deck.drawHidden(name, { key, count })` | Pops face-down card(s) into `vault.sealed[key]` (sets `state.hidden[key] = true`) |
+| `room.deck.reveal(key, { to, append })` | Moves `vault.sealed[key]` into public `state.<to>` |
+| `room.seal(key, value)` | Any member seals their own pick into `vault` + `state.private[myUid]` |
+| `room.revealSealed(key, { to })` | Moves every player's sealed pick into public `state.<to>` |
+| `room.roll({ sides, count, to })` | Rolls fair server dice (`rand::thread_rng`) into `state.<to>` |
+| `room.vault.run([...])` | Runs up to 25 vault steps + `patch` in **one atomic MongoDB write** |
+
+---
+
+## Option 2 (Advanced): Authoritative WASM Referees (`writePolicy: "wasm"`)
+
+A **WASM referee** is a small WebAssembly module that runs on `m-dash` (`wasmtime`) in response to `room.act(action)`. Even the room host cannot alter state or turn logic.
+
+### Easiest way to write one: the JSON ABI
+
+Export `memory` and `on_action () -> i32`, read the full room + action JSON with `read_input`, and write `{ state, status }` or `{ ok: false, error }` with `set_output` (works cleanly from Rust + `serde_json`, AssemblyScript, Zig, or TinyGo):
+
+```json
+// Input from read_input():
+{ "roomCode": "K7Q2M", "mode": "ttt", "hostId": "…", "callerId": "…", "callerUsername": "ace",
+  "callerSeat": 0, "memberCount": 2, "members": ["<uid>", "<uid>"], "stateVersion": 12,
+  "state": { … }, "action": { … } }
+```
+
+`set_output` accepts `{ "state": { … }, "status": "open" | "playing" | "closed" }`, a bare state object `{ … }`, or `{ "ok": false, "error": "Not your turn" }`.
+
+### Deploy & simulate
+
+**In Studio:** open your game → **Server Referees (WASM)**, pick a template (*Race to 21*, *Tic-Tac-Toe*, *Sealed Rock-Paper-Scissors*), test it in the simulator, and deploy to a room mode.
+
+**Over the API** (builder session, or game owner `role: "admin"`):
 
 ```http
 PUT /v1/studio/apps/{appId}/hooks/{mode}
 { "name": "Race to 21", "wat": "(module …)", "enforcePolicy": true, "initialState": { "turn": 0, "total": 0, "winner": 0 } }
 ```
 
-Or with the game's owner login (`role: "admin"`, set under Studio → **Origins & Access** → *Game Owner Login*): `PUT /v1/rooms/modes/{mode}/hook` with the same body. Send compiled modules as `wasmBase64` instead of `wat`.
+With `enforcePolicy: true` (the default), every new room in that mode gets `writePolicy: "wasm"`, starts from `initialState`, blocks `PUT /state` with `403`, and only accepts `room.act(action)`. Saving a referee invalidates cached copies on every `m-dash` node via the `room_hooks` change stream.
 
-With `enforcePolicy: true` (the default):
+---
 
-- Every new room in that mode gets `writePolicy: "wasm"` and starts from `initialState` (or `{}`). A client-supplied starting state is ignored, so nobody can open a room they've already won.
-- `PUT /v1/rooms/{code}/state` returns `403`. Players call `room.act(action)` (HTTP `POST /v1/rooms/{code}/action`, or WebSocket `room.action`).
-- Quick-match only seats players in referee-governed rooms of that mode. Actions in rooms opened before the referee was enforced return `403`.
+## Advanced Reference: Low-Level WASM Host API & Limits
 
-Saving a referee takes effect for the next action on every node: modules live in `room_hooks`, and every node's change stream watches that collection and drops its cached copy.
+Export `memory` and `(func (export "on_action") (result i32))` (return `0` to accept, or call `reject(ptr, len)` and return non-zero). There is no WASI: no clock, filesystem, network, or ambient randomness.
 
-## The contract
-
-A module must export its linear memory as `memory` and one function:
-
-```wat
-(func (export "on_action") (result i32))
-```
-
-`on_action` runs once per action. It reads the room and the action through host functions, writes the next state, and returns:
-
-- **`0`**: accept. The new state is committed with `stateVersion + 1` and fanned out to every player.
-- **anything else**, or a call to `reject(msg)`: refuse. The caller gets `422 rule_rejected` with your message, and nothing changes.
-
-There is no WASI: no clock, filesystem, network, environment, or ambient randomness. A module that imports anything other than the functions below fails at upload with `400`.
-
-## Host API (`import "mdash" …`)
+For zero-allocation `.wat` or `#![no_std]` Rust modules (roughly 10–20k fuel / ~10 µs per action):
 
 Keys are passed as `(ptr, len)` pairs pointing into your memory (at most 64 bytes, never containing `.` or starting with `$`). Setters return `0` on success and `-1` on a bad key, or when an object already has 256 keys.
 
@@ -73,20 +128,6 @@ Keys are passed as `(ptr, len)` pairs pointing into your memory (at most 64 byte
 | `reject` | `(msg_ptr, msg_len)` | Refuse with a message (≤ 256 bytes) |
 | `input_len` / `read_input` | `() → i32` / `(dst_ptr) → i32` | The full input as JSON (built only if you ask) |
 | `set_output` | `(ptr, len) → i32` | Replace the next state with JSON (see below) |
-
-**The JSON ABI**, for referees that are easier to write with a JSON library (Rust + `serde_json`, AssemblyScript, TinyGo). `read_input` copies this document into your memory:
-
-```json
-{ "roomCode": "K7Q2M", "mode": "ttt", "hostId": "…", "callerId": "…", "callerUsername": "ace",
-  "callerSeat": 0, "memberCount": 2, "members": ["<uid>", "<uid>"], "stateVersion": 12,
-  "state": { … }, "action": { … } }
-```
-
-`set_output` accepts one of three shapes (≤ 40 KB):
-
-- the complete next state, e.g. `{ "turn": 1, "board": [ … ] }`
-- `{ "state": { … }, "status": "open" | "playing" | "closed" }`
-- `{ "ok": false, "error": "Not your turn" }` to refuse
 
 `state` reflects the room *before* this action, even if you already called a setter. Setters and `set_output` can be mixed; `set_output` wins.
 

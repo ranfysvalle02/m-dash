@@ -603,6 +603,16 @@
     .vibe-history li { padding: 8px 10px; border-radius: 10px; background: var(--bg-inset); border: 1px solid var(--border-subtle); }
     .vibe-preview { width: 100%; height: 640px; border-radius: 16px; border: 1px solid var(--border-subtle); background: #07080d; }
     .vibe-empty { display: grid; place-items: center; color: var(--text-muted); font-size: 14px; }
+
+    /* Two-player split preview */
+    .split-backdrop { position: fixed; inset: 0; z-index: 60; display: flex; flex-direction: column; gap: 12px; padding: 18px; background: rgba(4, 8, 10, 0.9); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+    .split-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .split-head h3 { margin: 0; font-size: 16px; }
+    .split-panes { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    @media (max-width: 900px) { .split-panes { grid-template-columns: 1fr; overflow-y: auto; } }
+    .split-pane { display: flex; flex-direction: column; gap: 6px; min-height: 0; }
+    .split-pane iframe { flex: 1; width: 100%; min-height: 420px; border-radius: 14px; border: 1px solid var(--border-subtle); background: #07080d; }
+    .split-label { font-size: 12px; font-weight: 600; color: var(--text-secondary); }
     .vibe-report { display: grid; gap: 4px; padding: 12px 14px; border-radius: 12px; font-size: 13px; background: rgba(0, 237, 100, 0.06); border: 1px solid rgba(0, 237, 100, 0.25); }
     .vibe-report.failed { background: rgba(255, 93, 108, 0.06); border-color: rgba(255, 93, 108, 0.3); }
 
@@ -752,6 +762,7 @@
   </div>
 
   <div id="modalRoot"></div>
+  <div id="splitRoot"></div>
   <div id="toastRoot"></div>
 
   <script>
@@ -1155,21 +1166,24 @@ await stash.login({ email, password });
 await dash.boards.submit("weekly", 1840);
 
 const room = await dash.rooms.quickMatch({ mode: "duel", maxPlayers: 2 });
-room.on("state", ({ state }) => render(state));
-await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
+room.sync((r) => render(r.state));
+await room.update((s) => ({ ...s, turn: (s.turn || 0) + 1 }));`;
         }
 
         return `${tag}
 <script type="module">
-  // window.mStash (auth + saves) & window.mDash (rooms + leaderboards + chat) are ready:
-  await mStash.signup({ email: "ada@example.com", password: "correct-horse-battery", username: "ada" });
+  // window.mStash (auth + saves) & window.mDash (rooms + Blind Vault + chat) are ready:
+  const me = await mDash.auth.guest();            // one-line guest player (or mStash.login for accounts)
 
   await mDash.boards.submit("weekly", 1840, { ship: "manta" });
-  const room = await mDash.rooms.quickMatch({ mode: "duel", maxPlayers: 2 });
+const room = await mDash.rooms.quickMatch({ mode: "duel", maxPlayers: 2, writePolicy: "host" });
 
-  room.on("state", (next) => console.log("live state:", next.state));
+room.sync((r) => console.log("live state:", r.state));
   room.on("chat", (msg) => console.log(msg.senderName + ":", msg.text));
 
+// Optional Blind Vault magic (server-shuffled deck, invisible even to the host):
+// await room.deck.shuffle("shoe");
+// await room.deck.draw("shoe", { count: 2, to: "tableCards" });
   await room.chat("glhf from Miami");
 <\/script>`;
       }
@@ -1336,7 +1350,42 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
 
             <div>
               <div class="section-title">
-                <h3>3. Framework quickstarts</h3>
+                <h3>3. Build custom game logic in plain JS (zero-server tutorial)</h3>
+                <button class="btn btn-sm" id="btnJumpStarters">See Blackjack Starter →</button>
+              </div>
+              <p class="hint" style="margin:0 0 10px">Write all your game logic in front-end JavaScript. Use <code style="font-family:var(--font-mono);color:var(--mint)">room.sync()</code> for live updates, <code style="font-family:var(--font-mono);color:var(--mint)">room.update()</code> for conflict-free co-op writes, and <code style="font-family:var(--font-mono);color:var(--mint)">room.host()</code> + the <strong>Blind Vault</strong> when you need hidden decks, hole cards, sealed picks, or an AI dealer (invisible even to the host's DevTools!).</p>
+              <div class="code-box"><pre>${esc(`// Example: Blackjack vs a bot dealer in front-end JS (no WASM, no server code, no AI key)
+await mDash.auth.guest();
+const room = (await mDash.rooms.joinInvite())
+  ?? await mDash.rooms.create({ mode: "blackjack", visibility: "private", writePolicy: "host", maxPlayers: 4 });
+room.pinInvite();                     // the page URL is the invite link
+room.sync(() => render(room.state));
+
+room.host(async (action, { state, callerId, reject }) => {
+  if (action.type === "deal") {
+    await room.vault.run([
+      { op: "shuffle", deck: "shoe" },                               // 52 cards in MongoDB vault
+      { op: "draw", deck: "shoe", count: 2, to: \`players.\${callerId}.cards\` },
+      { op: "draw", deck: "shoe", count: 1, to: "dealer.cards" },    // 1 face-up card
+      { op: "drawHidden", deck: "shoe", key: "dealerHole" },         // blind hole card!
+    ]);
+  }
+  if (action.type === "stand") {
+    await room.deck.reveal("dealerHole", { to: "dealer.cards", append: true });
+    // AI Dealer hits to 17 using server-drawn cards:
+    while (handValue(room.state.dealer.cards) < 17) {
+      await room.deck.draw("shoe", { count: 1, to: "dealer.cards", append: true });
+    }
+  }
+});
+
+// Any player (or solo host) simply clicks Deal / Hit / Stand:
+await room.dispatch({ type: "deal" });`)}</pre></div>
+            </div>
+
+            <div>
+              <div class="section-title">
+                <h3>4. Framework quickstarts</h3>
                 <div style="display:flex;gap:6px;flex-wrap:wrap">
                   <button class="btn btn-sm ${state.snippetMode === "html" ? "btn-cyan" : ""}" data-snippet-mode="html">Embed HTML</button>
                   <button class="btn btn-sm ${state.snippetMode === "ts" ? "btn-cyan" : ""}" data-snippet-mode="ts">TypeScript</button>
@@ -1371,6 +1420,7 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
               <p class="hint">${refereeNote}</p>
               <div class="starter-actions">
                 <button class="btn btn-sm btn-primary" data-starter-play="${esc(s.id)}">▶ Play</button>
+                <button class="btn btn-sm btn-cyan" data-starter-split="${esc(s.id)}">👥 2-Player Preview</button>
                 <button class="btn btn-sm btn-cyan" data-starter-codepen="${esc(s.id)}">Open in CodePen</button>
                 <button class="btn btn-sm" data-starter-download="${esc(s.id)}">Download .html</button>
                 ${hostingEnabled() ? `<button class="btn btn-sm" data-starter-host="${esc(s.id)}">🚀 Host ${esc(hostingDays())} days</button>` : ""}
@@ -1382,7 +1432,7 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
           <div class="card" style="display:flex;flex-direction:column;gap:16px">
             <div>
               <div class="section-title"><h3>Playable in one click, remixable in one file</h3></div>
-              <p class="hint" style="margin:0">Each starter is a complete single-page HTML game on the one-tag embed, wired to <strong>${esc(app.displayName || app.slug)}</strong>. Press <strong>Play</strong>, then open the same link in a second tab to play against yourself. <strong>Open in CodePen</strong> drops it into a live editor with your key filled in; <strong>Download</strong> gives you the file to ship anywhere.</p>
+              <p class="hint" style="margin:0">Each starter is a complete single-page HTML game on the one-tag embed, wired to <strong>${esc(app.displayName || app.slug)}</strong>. Press <strong>👥 2-Player Preview</strong> to play both seats side by side in this window, or <strong>Play</strong> to open it in a tab. <strong>Open in CodePen</strong> drops it into a live editor with your key filled in; <strong>Download</strong> gives you the file to ship anywhere.</p>
             </div>
             <div class="starter-grid">${cards}</div>
           </div>
@@ -1452,6 +1502,81 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
 
       // Deploys HTML to this game's hosting. Every site has its own origin, which
       // is allowed for player logins once the deploy has assigned it.
+      // ---- Two-player split preview -------------------------------------------
+      // Each pane gets ?mdash_player=N, so the embed keeps a separate player per
+      // pane even though both share this tab's sessionStorage. Panes live outside
+      // #appRoot so Studio re-renders never reload them.
+      let splitTimer = null;
+      function withParams(href, params) {
+        const url = new URL(href, window.location.origin);
+        for (const [key, value] of Object.entries(params)) {
+          if (value == null) url.searchParams.delete(key);
+          else url.searchParams.set(key, value);
+        }
+        return url.toString();
+      }
+      function closeSplit() {
+        clearInterval(splitTimer);
+        splitTimer = null;
+        document.getElementById("splitRoot").innerHTML = "";
+        document.removeEventListener("keydown", splitKeys);
+      }
+      function splitKeys(ev) {
+        if (ev.key === "Escape") closeSplit();
+      }
+      function openSplit({ title, href, hint, pairInvites }) {
+        closeSplit();
+        const urls = [1, 2].map((n) => withParams(href, { mdash_player: String(n) }));
+        const root = document.getElementById("splitRoot");
+        root.innerHTML = `
+          <div class="split-backdrop" role="dialog" aria-label="Two-player preview">
+            <div class="split-head">
+              <div>
+                <h3>👥 ${esc(title)} · two players, one window</h3>
+                <span class="hint">${esc(hint)}</span>
+              </div>
+              <div style="display:flex;gap:8px">
+                <button class="btn btn-sm" id="btnSplitReload">↻ New players</button>
+                <button class="btn btn-sm btn-primary" id="btnSplitClose">Close (Esc)</button>
+              </div>
+            </div>
+            <div class="split-panes">
+              ${urls.map((url, i) => `
+                <div class="split-pane">
+                  <span class="split-label">Player ${i + 1}</span>
+                  <iframe id="splitFrame${i + 1}" src="${esc(url)}" allow="clipboard-write; fullscreen" title="Player ${i + 1}"></iframe>
+                </div>`).join("")}
+            </div>
+          </div>`;
+        document.getElementById("btnSplitClose").onclick = closeSplit;
+        document.getElementById("btnSplitReload").onclick = () => openSplit({ title, href, hint, pairInvites });
+        document.addEventListener("keydown", splitKeys);
+        if (!pairInvites) return;
+        // Same-origin panes: when one player opens a private room, send the other
+        // the invite, exactly as if they had followed the link.
+        const frames = [1, 2].map((n) => document.getElementById(`splitFrame${n}`));
+        const roomIn = (frame) => {
+          try {
+            return new URL(frame.contentWindow.location.href).searchParams.get("room");
+          } catch {
+            return null;
+          }
+        };
+        let paired = null;
+        splitTimer = setInterval(() => {
+          const codes = frames.map(roomIn);
+          for (const [from, to] of [[0, 1], [1, 0]]) {
+            const code = codes[from];
+            if (code && code !== paired && codes[to] !== code) {
+              paired = code;
+              frames[to].src = withParams(urls[to], { room: code });
+              toast(`Player ${to + 1} is following Player ${from + 1}'s invite to ${code}`);
+              return;
+            }
+          }
+        }, 700);
+      }
+
       async function deploySite(app, name, html) {
         const res = await studioApi(
           "PUT",
@@ -1512,6 +1637,7 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
 
       // ---- Vibe coding ------------------------------------------------------
       const VIBE_IDEAS = [
+        "Blackjack vs AI dealer: solo or 4-player table with a server-shuffled deck and hidden dealer hole card using room.deck and room.host.",
         "A 2–6 player emoji guessing game: one player picks a secret word, others guess from emoji clues, with invite links and round scores.",
         "Neon snake with a global leaderboard and a live feed of new high scores.",
         "A trivia party for up to 8 friends: the host starts rounds, everyone answers within 15 seconds, live scoreboard.",
@@ -1586,6 +1712,7 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
               ${v.html ? `
                 <div class="starter-actions">
                   <a class="btn btn-sm" href="${esc(v.siteUrl)}" target="_blank" rel="noopener">Open ↗</a>
+                  <button class="btn btn-sm btn-cyan" id="btnVibeSplit">👥 2-Player Preview</button>
                   <button class="btn btn-sm" id="btnVibeDownload">Download .html</button>
                   <button class="btn btn-sm btn-cyan" id="btnVibePwa">📦 Export PWA (.zip)</button>
                   <button class="btn btn-sm btn-danger" id="btnVibeReset">Start over</button>
@@ -1922,7 +2049,7 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
                     <button class="btn btn-cyan btn-sm" id="btnBenchMatch">${room ? `Room ${esc(room.code)} (v${esc(room.stateVersion)} · ${esc(room.writePolicy || "any")})` : "Quick-Match Duel"}</button>
                     ${room && room.writePolicy === "wasm"
                       ? `<button class="btn btn-sm btn-primary" id="btnBenchAct">WASM Act ({ step: 2 })</button>`
-                      : (room ? `<button class="btn btn-sm" id="btnBenchBump">Bump CAS State</button>` : "")
+                      : (room ? `<button class="btn btn-sm" id="btnBenchBump">Bump CAS State</button><button class="btn btn-sm" id="btnBenchRoll">🎲 Roll 2d6</button><button class="btn btn-sm" id="btnBenchCard">🃏 Shuffle &amp; Draw</button>` : "")
                     }
                     ${room ? `<button class="btn btn-sm" id="btnBenchChat">Send "gg!"</button>` : ""}
                   </div>
@@ -1974,6 +2101,9 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
 
         return `
           <div style="display:flex;flex-direction:column;gap:18px">
+            <div class="banner banner-info">
+              <span><strong>Tip:</strong> Building Blackjack, Poker, dice, sealed picks, or an AI dealer? You don't need WASM—use <code style="font-family:var(--font-mono)">room.host()</code>, <code style="font-family:var(--font-mono)">room.deck</code>, <code style="font-family:var(--font-mono)">room.seal()</code>, and <code style="font-family:var(--font-mono)">room.roll()</code> in browser JS! Use a WASM referee only when even the host player must not control turn validation.</span>
+            </div>
             <div class="card">
               <div class="section-title">
                 <h3>Deployed Mode Referees (${activeCount})</h3>
@@ -2224,7 +2354,7 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
                 <button type="button" class="tab-btn ${state.activeTab === "vibe" ? "active" : ""}" data-tab="vibe">✨ Vibe Code</button>
                 <button type="button" class="tab-btn ${state.activeTab === "starters" ? "active" : ""}" data-tab="starters">Starter Games</button>
                 <button type="button" class="tab-btn ${state.activeTab === "hosting" ? "active" : ""}" data-tab="hosting">Hosting</button>
-                <button type="button" class="tab-btn ${state.activeTab === "wasm" ? "active" : ""}" data-tab="wasm">WASM Referees</button>
+                <button type="button" class="tab-btn ${state.activeTab === "wasm" ? "active" : ""}" data-tab="wasm">Server Referees (WASM)</button>
                 <button type="button" class="tab-btn ${state.activeTab === "bench" ? "active" : ""}" data-tab="bench">Live Testbench</button>
                 <button type="button" class="tab-btn ${state.activeTab === "access" ? "active" : ""}" data-tab="access">Origins & Access</button>
               </div>
@@ -2507,6 +2637,9 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
         const jumpOrigins = document.getElementById("btnQuickJumpOrigins");
         if (jumpOrigins) jumpOrigins.onclick = () => { state.activeTab = "access"; render(); };
 
+        const jumpStarters = document.getElementById("btnJumpStarters");
+        if (jumpStarters) jumpStarters.onclick = () => { state.activeTab = "starters"; render(); };
+
         const copyEmbedTag = document.getElementById("btnCopyEmbedTag");
         if (copyEmbedTag) copyEmbedTag.onclick = () => copyText(embedTagFor(app), "Copied <script> embed tag");
 
@@ -2551,6 +2684,12 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
               setTimeout(() => URL.revokeObjectURL(url), 1000);
             };
             document.getElementById("btnVibePwa").onclick = () => exportPwa(app).catch((err) => toast(err.message, true));
+            document.getElementById("btnVibeSplit").onclick = () => openSplit({
+              title: state.vibe.name,
+              href: state.vibe.siteUrl,
+              hint: "Each pane is its own player. Quick-match on both sides, or paste Player 1's room code into Player 2.",
+              pairInvites: false,
+            });
             document.getElementById("btnVibeReset").onclick = () => {
               if (!confirm("Start a new game? The current one stays hosted until it expires.")) return;
               try {
@@ -2577,6 +2716,23 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
               render();
             } catch (err) {
               win?.close();
+              toast(err.message, true);
+            }
+          };
+        });
+        document.querySelectorAll("[data-starter-split]").forEach((btn) => {
+          btn.onclick = async () => {
+            const starter = starterById(btn.getAttribute("data-starter-split"));
+            try {
+              await prepareStarter(app, starter, window.location.origin);
+              openSplit({
+                title: starter.name,
+                href: `/play/${encodeURIComponent(starter.id)}?app=${encodeURIComponent(app.publishableKey)}`,
+                hint: "Each pane is its own guest. Open a private room on one side and the other joins automatically, or quick-match on both.",
+                pairInvites: true,
+              });
+              render();
+            } catch (err) {
               toast(err.message, true);
             }
           };
@@ -2787,6 +2943,35 @@ await room.setState({ turn: "p2" }, { ifVersion: room.stateVersion });`;
               const cur = state.bench.room;
               const nextTurn = ((cur.state && cur.state.turn) || 0) + 1;
               await cur.setState({ turn: nextTurn, updatedBy: state.bench.player.username }, { ifVersion: cur.stateVersion });
+              render();
+            } catch (err) {
+              toast(err.message, true);
+            }
+          };
+        }
+
+        const benchRoll = document.getElementById("btnBenchRoll");
+        if (benchRoll && state.bench.room) {
+          benchRoll.onclick = async () => {
+            try {
+              const res = await state.bench.room.roll({ sides: 6, count: 2, to: "lastRoll" });
+              logBench("vault.roll", res.rolls?.lastRoll || res.state.lastRoll);
+              render();
+            } catch (err) {
+              toast(err.message, true);
+            }
+          };
+        }
+
+        const benchCard = document.getElementById("btnBenchCard");
+        if (benchCard && state.bench.room) {
+          benchCard.onclick = async () => {
+            try {
+              const res = await state.bench.room.vault.run([
+                { op: "shuffle", deck: "shoe" },
+                { op: "draw", deck: "shoe", count: 1, to: "lastCard" },
+              ]);
+              logBench("vault.card", { drawn: res.drawn?.lastCard, deckRemaining: res.state.deckCounts?.shoe });
               render();
             } catch (err) {
               toast(err.message, true);

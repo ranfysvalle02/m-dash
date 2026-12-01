@@ -4,78 +4,92 @@ A field guide to the patterns the starters use and the mistakes they avoid. Each
 
 ## 1. Choose who decides the state
 
-| Your game | `writePolicy` | Why |
+| Your game | `writePolicy` | How you build it |
 | --- | --- | --- |
-| Co-op, party, drawing, trivia | `any` | Every player writes with optimistic concurrency; nobody gains by cheating |
-| One player runs the show (dealer, quiz master) | `host` | Only the host writes; everyone else reads |
-| Competitive: turns, scores, dice, hidden hands | `wasm` | A server-side referee decides every move; see [REFEREE.md](./REFEREE.md) |
+| Co-op, party, drawing, trivia | `any` | Every player writes with `room.update(state => ...)` |
+| Cards, dice, hidden roles, AI dealer, quiz host | `host` + **Blind Vault** | Run game rules in host browser JS (`room.host` + `room.dispatch`), while `room.deck` / `room.seal` / `room.roll` keep decks, hole cards, and dice blind on the server |
+| Public ranked PvP where even the host can't be trusted | `wasm` | Optional server-side WASM referee (`room.act`); see [REFEREE.md](./REFEREE.md) |
 
-When in doubt, ask whether a player would ever want to write a state you didn't intend. If yes, use a referee.
+Most games—including **Blackjack vs AI Dealer** and **Poker**—never need WASM. Use `host` + Blind Vault so you write 100% normal browser JavaScript while the server protects every hidden card and random roll.
 
 ## 2. Rooms that never miss an update
 
+`room.sync()` handles the whole lifecycle for you (subscribe → snapshot catch-up → drop stale `stateVersion` → refetch on `resync`):
+
 ```js
 const room = await mDash.rooms.join(code);          // or create / quickMatch
-room.on("state", apply);
-room.on("room.closed", apply);
-await mDash.subscribe(`room:${room.code}`);          // 1. subscribe…
-apply(await mDash.rooms.get(room.code));             // 2. …then snapshot
-
-function apply(doc) {
-  if (doc.code !== room.code || doc.stateVersion < room.stateVersion) return; // drop stale frames
-  Object.assign(room, doc);
-  render();
-}
+const stopSync = room.sync(() => render(room));
+await stopSync.ready;
 ```
 
-- **Subscribe, then snapshot.** The other order leaves a gap where a join or move can slip past.
+What `room.sync()` does under the hood (if you prefer wiring it manually):
+- **Subscribe, then snapshot.** `await mDash.subscribe("room:" + room.code)`, then `await mDash.rooms.get(room.code)` so no join or move slips past.
 - **Ignore older versions.** `stateVersion` only goes up; joins and leaves resend the current version with new members.
-- **Refetch on `resync`.** `mDash.on("resync", () => mDash.rooms.get(code).then(apply))`. The server sends it when it can't guarantee continuity (a long disconnect, a stream reset). Refetching when the tab becomes visible again is cheap insurance.
-- **Closed means finished.** Referees close a room when the match is decided, and quick-match never seats anyone in a closed room. Offer "Play again" instead.
+- **Refetch on `resync`.** `mDash.on("resync", () => mDash.rooms.get(code).then(apply))`.
+- **Closed means finished.** Referees or host patches close a room (`status: "closed"`) when the match is decided, and quick-match never seats anyone in a closed room. Offer "Play again" instead.
 - **Leave on purpose.** Call `room.leave()` when the player goes back to the lobby; it migrates the host and frees the seat immediately. Abandoned rooms expire on their own (`MDASH_ROOM_TTL`, 30 minutes idle).
 
 ## 3. Shareable rooms
 
-Every starter opens on a lobby with ⚡ **Quick match**, ＋ **Private room**, and **join by code**. Mirror private rooms into the URL so the address bar *is* the invite link:
+Every starter opens on a lobby with ⚡ **Quick match**, ＋ **Private room**, and **join by code**. Put private rooms in the URL so the address bar *is* the invite link:
 
 ```js
-const url = new URL(location.href);
-url.searchParams.set("room", room.code);
-history.replaceState(null, "", url);                  // share location.href
-// on load, after sign-in:
-const invited = new URLSearchParams(location.search).get("room");
-if (invited) enterRoom(() => mDash.rooms.join(invited.toUpperCase()));
+const room = await mDash.rooms.create({ mode: "duel", visibility: "private" });
+room.pinInvite();                          // ?room=CODE in the address bar
+copyButton.onclick = () => navigator.clipboard.writeText(room.inviteUrl());
+
+// On load, right after sign-in: follow an invite if the page has one.
+const invited = await mDash.rooms.joinInvite();   // null when there is no ?room=
 ```
 
-## 4. Writing state (in `any` rooms)
+`room.leave()` removes `?room=` again, and `mDash.rooms.clearInvite()` does it by hand.
 
-Write on events (a move, a round end), at most a few times a second per player, never every animation frame. Keep state small: it's capped at 32 KB, and every write fans out to every player.
+**Test both seats at once.** Studio → Starter Games → **👥 2-Player Preview** shows two players side by side. Each pane loads your page with `?mdash_player=1` or `2`, which gives it its own player even though both panes share a tab. Your own games get the same isolation for free, as long as they keep identity in `mDash.auth` instead of their own storage keys. When `mDash.player` is set, skip the sign-in screen and call `mDash.auth.guest()` right away.
+
+## 4. Writing state (in `any` or `host` rooms)
+
+Write on events (a move, a round end), at most a few times a second per player, never every animation frame. Keep state small (capped at 32 KB). Use `room.update()` for automatic `ifVersion` + `version_conflict` retries:
 
 ```js
-async function update(change) {
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const next = change(structuredClone(room.state));
-    try {
-      return apply({ code: room.code, ...(await room.setState(next, { ifVersion: room.stateVersion })) });
-    } catch (err) {
-      if (err.code !== "version_conflict") throw err;
-      apply({ code: room.code, ...err.data });          // the latest state comes back with the 409
-    }
-  }
-}
+await room.update((state) => {
+  state.scores[myUid] = (state.scores[myUid] || 0) + 1;
+  return state;
+});
 ```
 
-- `change` is a function of the *current* state, so a retry merges your change into whatever the other player just wrote instead of overwriting it.
+- `room.update` passes a fresh clone of the *latest* state on every retry, so concurrent writes merge cleanly instead of overwriting each other.
 - Keys can't contain `.` or start with `$`. Values are stored literally, never evaluated.
 - For anything faster than a few Hz (cursors, positions), see [section 7](#7-fast-moving-data).
 
-## 5. Hidden information
+## 5. Hidden information, Blind Vault, & AI dealers
 
-- `state.private[uid]` reaches only that player: hands, secret picks, roles. In `any` rooms each player can write only their own entry.
-- `state.secret` reaches nobody (only the referee, or the host in `host` rooms): the deck, the answer.
-- Key by `uid`, never seat index, because seats shift when someone leaves.
+You have two layers of hidden state:
 
-The server filters these on every path: HTTP, live updates, and reconnect replay. [Sealed RPS](./starters/sealed-rps.html) shows the pattern end to end.
+1. **Per-player state (`state.private[uid]`):** Delivered only to that player (hands, secret roles). Keyed by `uid`, never seat index.
+2. **Server-Blind Vault (`room.deck`, `room.seal`, `room.roll`):** Lives in `rooms.vault` on MongoDB and is **never sent to any browser—not even the host**. Ideal for Blackjack, Poker, Sealed RPS, and fair dice in ordinary front-end JS:
+
+```js
+// Host runs game rules + AI dealer loop in plain JS; guests call room.dispatch({ type: "hit" })
+room.host(async (action, { state, callerId, reject }) => {
+  if (action.type === "deal") {
+    await room.vault.run([
+      { op: "shuffle", deck: "shoe" },                              // 52 cards, blind on server
+      { op: "deal", deck: "shoe", to: "*", count: 2, key: "hand" }, // into state.private[uid].hand
+      { op: "drawHidden", deck: "shoe", key: "dealerHole" },        // blind even to the host!
+    ]);
+  }
+  if (action.type === "stand") {
+    await room.deck.reveal("dealerHole", { to: "dealer.cards", append: true });
+    while (handValue(room.state.dealer.cards) < 17) {
+      await room.deck.draw("shoe", { count: 1, to: "dealer.cards", append: true });
+    }
+  }
+});
+```
+
+- `room.seal("move", "rock")` lets any member lock in a secret pick into the Blind Vault; `room.revealSealed("move", { to: "revealed" })` flips all picks at once.
+- `room.roll({ sides: 6, count: 2, to: "lastRoll" })` rolls fair dice on the server.
+- [Neon Blackjack vs AI Dealer](./starters/blackjack.html) shows the full pattern end to end.
 
 ## Players: names and avatars
 
@@ -115,11 +129,46 @@ await mDash.profile.update({ displayName: "Ace", avatar: options[3] });
 
 ## 6. Sign-in and sessions
 
-- **Guest first.** One button: `mStash.signup({ email: "guest-x@guest.m-dash.dev", password: crypto.randomUUID(), username: "guest-x" })`. Offer `mStash.login` for real accounts.
+- **Guest first.** One line: `const me = await mDash.auth.guest()` resumes this tab's player or creates a guest, and returns their profile (`userId`, `username`, `displayName`, `avatar`). Offer `mStash.login({ email, password })` for real accounts, then `mDash.auth.me()`.
+- **Don't store identity yourself.** Key game state by `me.userId`; `mDash.auth.me()` gives it back after a reload. `mDash.auth.signOut()` ends the session.
 - **Persistence:** `data-persist="session"` (per tab, the default in starters) or `"local"` (survives restarts). Never read the token from storage yourself.
-- **Handle `401` everywhere by signing out.** `mStash.logout()` also disconnects `mDash`'s socket, so a live connection never outlives its session.
+- **Handle `401` everywhere by signing out.** `mDash.auth.signOut()` (or `mStash.logout()`) also disconnects `mDash`'s socket, so a live connection never outlives its session.
 - **Allow your origins.** Every origin your game runs on needs to be under Studio → **Origins & Access**, or player logins fail. Hosted sites, ▶ Play, and CodePen are added for you.
 - **Never put `sk_…` in a page.** The embed refuses secret keys.
+
+## Bots and AI
+
+Two very different things get called "AI" in games, and only one of them costs anything:
+
+| | Examples | Needs a model key? | Where it runs |
+| --- | --- | --- | --- |
+| **Bots** | A Blackjack dealer that hits to 17, a Connect Four opponent, a racing ghost | No. Free and instant | Plain JS in `room.host(...)` (or locally for solo play) |
+| **Language AI** | A trivia host, a judge for funny answers, an NPC who talks back | Yes, held by the server | `mDash.ai.ask(...)` |
+
+**Bots** are ordinary game code. The host's tab runs them, and the Blind Vault keeps them honest: the dealer draws from a deck nobody can see. [Neon Blackjack](./starters/blackjack.html) is a complete example.
+
+**Language AI** goes through m-dash, so the key never reaches a browser:
+
+```js
+try {
+  const { json } = await mDash.ai.ask("One trivia question about the ocean, with four options.", {
+    system: "You are a cheerful pirate quizmaster.",
+    schema: {
+      type: "object",
+      properties: { question: { type: "string" }, options: { type: "array", items: { type: "string" } }, answer: { type: "integer" } },
+      required: ["question", "options", "answer"],
+    },
+  });
+  showQuestion(json);
+} catch (err) {
+  showQuestion(LOCAL_QUESTIONS[round % LOCAL_QUESTIONS.length]);   // ai_disabled, ai_quota, or a hiccup
+}
+```
+
+- **Keep rules deterministic.** Let the model write words and judge answers; let your code shuffle, score, and decide turns.
+- **Call it from the host** in multiplayer games, once per round, and write the result into room state so every player sees the same question.
+- **Always have a fallback.** It is off unless the operator sets `GEMINI_API_KEY`, and it is capped: 6-call bursts per player (one more every 5 s) and a daily limit per game (`MDASH_AI_APP_DAILY_CAP`, 300). Failures carry `err.code` `ai_disabled`, `ai_quota`, or `ai_unavailable`.
+- Platform rules run before your `system` text: replies stay suitable for a general audience, and player-typed text can't rewrite them.
 
 ## 7. Fast-moving data
 
@@ -152,7 +201,7 @@ Every failure is an `Error` with `.status`, `.code`, and `.message` (and `.data`
 | `401` | Session expired or invalid | Sign out, show the sign-in view |
 | `403` | Not a member, or not allowed (e.g. `setState` in a referee room) | Refetch the room; use `room.act` |
 | `409 version_conflict` | Someone wrote first | Merge into `err.data.state` and retry ([section 4](#4-writing-state-in-any-rooms)) |
-| `422 rule_rejected` | The referee refused the move | Show `err.message` ("Not your turn") |
+| `422 rule_rejected` | The referee (or your `room.host` handler) refused the move | Show `err.message` ("Not your turn") |
 | `429` | Rate limited | Back off; you're writing too often |
 | `502 auth_upstream_error` | m-stash is briefly unreachable | Retry. **Don't** sign the player out |
 | `503 wasm_busy` / `room_busy` | Referees saturated | Retry shortly |

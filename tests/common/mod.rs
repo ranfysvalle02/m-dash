@@ -87,6 +87,9 @@ pub async fn setup_with(tweak: impl FnOnce(&mut Config)) -> Option<TestCtx> {
         vibe_judge_model: "test-judge".into(),
         vibe_daily_cap: 500,
         vibe_app_daily_cap: 40,
+        ai_model: "test-ai".into(),
+        ai_daily_cap: 5_000,
+        ai_app_daily_cap: 300,
         instance_id: "dash-test".into(),
     };
     tweak(&mut cfg);

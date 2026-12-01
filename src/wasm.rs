@@ -881,7 +881,7 @@ fn is_safe_bson_key(key: &str) -> bool {
     !key.is_empty() && !key.starts_with('$') && !key.contains('\0') && !key.contains('.')
 }
 
-fn validate_state_value(val: &Value) -> Result<(), String> {
+pub(crate) fn validate_state_value(val: &Value) -> Result<(), String> {
     let encoded = serde_json::to_vec(val).map_err(|e| e.to_string())?;
     if encoded.len() > MAX_ROOM_STATE_BYTES {
         return Err("Authoritative state output exceeds 32 KB limit".into());

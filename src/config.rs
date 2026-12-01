@@ -64,6 +64,11 @@ pub struct Config {
     /// Generations per day across all games / per game.
     pub vibe_daily_cap: u32,
     pub vibe_app_daily_cap: u32,
+    /// Model behind in-game `mDash.ai.ask` (needs GEMINI_API_KEY).
+    pub ai_model: String,
+    /// In-game AI calls per day across all games / per game.
+    pub ai_daily_cap: u32,
+    pub ai_app_daily_cap: u32,
     pub instance_id: String,
 }
 
@@ -178,6 +183,13 @@ impl Config {
         };
         let vibe_daily_cap = cap("MDASH_VIBE_DAILY_CAP", 500);
         let vibe_app_daily_cap = cap("MDASH_VIBE_APP_DAILY_CAP", 40);
+        let ai_model = std::env::var("MDASH_AI_MODEL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vibe_model.clone());
+        let ai_daily_cap = cap("MDASH_AI_DAILY_CAP", 5_000);
+        let ai_app_daily_cap = cap("MDASH_AI_APP_DAILY_CAP", 300);
         let instance_id = format!("dash-{:04x}", rand::random::<u16>());
 
         Self {
@@ -207,6 +219,9 @@ impl Config {
             vibe_judge_model,
             vibe_daily_cap,
             vibe_app_daily_cap,
+            ai_model,
+            ai_daily_cap,
+            ai_app_daily_cap,
             instance_id,
         }
     }

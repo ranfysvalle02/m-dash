@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod app;
 pub mod auth;
 pub mod avatars;
@@ -20,6 +21,7 @@ pub mod sse;
 pub mod starters;
 pub mod stream;
 pub mod studio;
+pub mod vault;
 pub mod vibe;
 pub mod vibe_audit;
 pub mod wasm;

@@ -4,7 +4,7 @@ Studio → **✨ Vibe Code** turns a sentence into a complete, hosted, multiplay
 
 > *"A two-player drawing duel: one player draws a secret word, the other guesses, first to 5 points wins."*
 
-About a minute later the game is live on its own subdomain, playable in Studio's preview, with an invite link you can send to a friend. Describe a change ("add a 60-second timer", "make it neon") and it's rebuilt in place at the same URL. When you love it, **📦 Export PWA** gives you an installable app to host anywhere.
+About a minute later the game is live on its own subdomain, playable in Studio's preview (or **👥 2-Player Preview**, both seats side by side), with an invite link you can send to a friend. Describe a change ("add a 60-second timer", "make it neon") and it's rebuilt in place at the same URL. When you love it, **📦 Export PWA** gives you an installable app to host anywhere.
 
 Every generated game runs on the same platform as the starters: real player accounts (guest or sign-in), profiles with generated avatars, private rooms with invite links, live state, leaderboards, and chat. The model doesn't invent a backend; it writes the one HTML file that uses yours.
 
@@ -36,8 +36,9 @@ Each build's report (which rules fired, what the reviewer noted, which round pas
 The contract in [`vibe.rs`](./src/vibe.rs) is the same API surface a human would use, condensed:
 
 - One HTML document, inline CSS and JS only, the m-dash embed tag in `<head>`.
-- Guest play via `mStash.signup`, sign-in via `mStash.login`, and a setup message if `window.mDash` is missing.
-- Rooms with a lobby (quick match, private room, join by code), `?room=CODE` invite links, subscribe-then-get after joining, and `setState` with `ifVersion` plus a retry on `version_conflict`.
+- Guest play via `mDash.auth.guest()` (no identity kept in the game's own storage, so Studio's 👥 2-Player Preview works), sign-in via `mStash.login`, and a setup message if `window.mDash` is missing.
+- Bots and dealers as plain game code; optional language AI through `mDash.ai.ask` with a local fallback when it is off or over quota.
+- Rooms with a lobby (quick match, private room, join by code), `?room=CODE` invite links, `room.sync()` (or subscribe-then-get), `room.update()` (or `setState` with `ifVersion` + retry on `version_conflict`), and `room.host()` / `room.dispatch()` + Blind Vault (`room.deck`, `room.seal`, `room.revealSealed`, `room.roll`) for card games, dice, and AI dealers.
 - `state.private[uid]` for hands and secret picks.
 - Profiles: show players with `mDash.avatars.url(...)` and their `displayName` inserted as text, offer a small profile editor, and key game state by `userId`/`username`, never by display name.
 - Leaderboards, chat, `resync` handling, and errors shown in the page (sign out on `401`).

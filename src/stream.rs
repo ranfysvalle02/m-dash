@@ -18,7 +18,7 @@ use crate::{
     db::{extract_member_uids, sanitize_doc_for_wire},
     hub::Hub,
     profiles::ProfileCards,
-    projection::split_room_wire,
+    projection::split_room_doc,
     routing::{self, Anchor, Feed, StreamCursor, StreamFilter},
     wasm::WasmRuntime,
 };
@@ -461,7 +461,7 @@ pub fn dispatch_change_event(
             };
 
             if interested(&room_ch) {
-                match split_room_wire(sanitize_doc_for_wire(doc)) {
+                match split_room_doc(doc) {
                     Ok(split) => hub.publish_spliced(app_id, &room_ch, event_name, split, event_id),
                     Err(wire) => hub.publish(app_id, &room_ch, event_name, wire, event_id),
                 }

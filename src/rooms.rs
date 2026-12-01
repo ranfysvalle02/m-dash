@@ -239,6 +239,7 @@ pub async fn get_rooms(
 pub struct QuickMatchReq {
     mode: Option<String>,
     max_players: Option<i32>,
+    write_policy: Option<String>,
     initial_state: Option<Value>,
 }
 
@@ -249,6 +250,12 @@ pub async fn post_quick_match(
 ) -> Result<Json<Value>, ApiError> {
     let mode = req.mode.unwrap_or_else(|| "default".into());
     let max_players = req.max_players.unwrap_or(2).clamp(2, MAX_ROOM_PLAYERS);
+    let requested_policy = req.write_policy.as_deref().unwrap_or("any");
+    if !matches!(requested_policy, "any" | "host") {
+        return Err(ApiError::bad_request(
+            "quickMatch writePolicy must be 'any' or 'host'",
+        ));
+    }
     let rooms: Collection<Document> = state.db.collection("rooms");
     let now = bson_now();
     let exp = bson_after(state.cfg.room_ttl);
@@ -268,6 +275,8 @@ pub async fn post_quick_match(
         .is_some_and(|h| h.enforce_policy)
     {
         filter.insert("writePolicy", "wasm");
+    } else if req.write_policy.is_some() {
+        filter.insert("writePolicy", requested_policy);
     }
     let update = doc! {
         "$push": { "members": member_bson(&player, &profile, now) },
@@ -297,7 +306,7 @@ pub async fn post_quick_match(
             mode: Some(mode),
             visibility: Some("public".into()),
             max_players: Some(max_players),
-            write_policy: Some("any".into()),
+            write_policy: Some(requested_policy.into()),
             state: req.initial_state,
         }),
     )

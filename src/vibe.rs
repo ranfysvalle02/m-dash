@@ -66,16 +66,24 @@ const CONTRACT: &str = r#"PLATFORM CONTRACT
 - One complete HTML document. Inline <style> and <script> only; no other external scripts, stylesheets, fonts, or images (use CSS, emoji, inline SVG, <canvas>).
 - In <head>, before any other script, exactly this tag (placeholders are filled in at deploy time):
   <script src="__MDASH_URL__/mdash-embed.js" data-app-key="__APP_KEY__" data-persist="session"></script>
-- Players (window.mStash): "Play as guest" uses mStash.signup({ email, password, username }) with a random `guest-xxxxx` username (lowercase letters, digits, hyphens), a `@guest.m-dash.dev` email, and crypto.randomUUID() as the password; optionally mStash.login({ email, password }). The result is { token, user: { id }, namespace: { slug } }; remember { uid: user.id, name: namespace.slug } in sessionStorage under your own key. mStash.token is set when signed in; mStash.logout() signs out. If window.mDash is missing, show a short setup message instead of the game.
-- Rooms (window.mDash.rooms): create({ mode, visibility: "private" | "public", maxPlayers, state }), join(code), quickMatch({ mode, maxPlayers, initialState }), get(code), list(mode). A room has code, members [{ userId, username, displayName, avatar }], hostId, state, stateVersion, status, visibility, and on("state", fn), on("room.closed", fn), setState(next, { ifVersion }), chat(text), leave().
-  - Every room `mode` starts with "vibe-" (for example "vibe-pictionary").
-  - After creating or joining: await mDash.subscribe("room:" + code), then apply(await mDash.rooms.get(code)). Ignore updates whose stateVersion is older than the one you have.
-  - Writes: await room.setState(next, { ifVersion: room.stateVersion }). If it throws with err.code === "version_conflict", err.data holds the latest { state, stateVersion }: merge your change into it and retry, at most 5 times. Keep state small JSON (under 32 KB); keys never contain "." or start with "$". Joins do not change stateVersion.
-  - The host (room.hostId) may act as the authority (dealing, advancing rounds).
+- Players: "Play as guest" is one call, `const me = await mDash.auth.guest()`, which resumes this tab's player or creates a guest and returns their profile { userId, username, displayName, avatar }. Optionally sign in with mStash.login({ email, password }) and then `await mDash.auth.me()`. Sign out with mDash.auth.signOut(). Never store player identity yourself; key everything by me.userId. If the page URL has ?mdash_player (mDash.player is set), call mDash.auth.guest() immediately on load instead of showing a sign-in screen. If window.mDash is missing, show a short setup message instead of the game.
+- Rooms (window.mDash.rooms): create({ mode, visibility: "private" | "public", maxPlayers, writePolicy: "any" | "host", state }), join(code), quickMatch({ mode, maxPlayers, writePolicy: "any" | "host", initialState }), get(code), list(mode). A room has code, members [{ userId, username, displayName, avatar }], hostId, isHost(), state, stateVersion, status, visibility, and on("state", fn), on("room.closed", fn), sync(fn), update(changeFn), setState(next, { ifVersion }), host(handler), dispatch(action), chat(text), leave().
+  - Every room `mode` starts with "vibe-" (for example "vibe-pictionary" or "vibe-blackjack").
+  - Syncing: either use `const stopSync = room.sync(() => render()); await stopSync.ready;` (automatically subscribes, snapshots, drops stale stateVersions, and handles resync) OR manually `await mDash.subscribe("room:" + code)`, then apply(await mDash.rooms.get(code)) and ignore updates whose stateVersion is older than the one you have.
+  - Writes: either use `await room.update((draft) => ...)` (handles ifVersion + version_conflict retries automatically) OR manually `await room.setState(next, { ifVersion: room.stateVersion })` with a version_conflict retry loop (at most 5 times). Keep state small JSON (under 32 KB); keys never contain "." or start with "$". Joins do not change stateVersion.
+  - Listen-server / Host authority (writePolicy: "host"): register `room.host(async (action, { state, callerId, callerSeat, members, reject }) => ...)` and let any player call `await room.dispatch(action)` (runs locally on the host tab, or relays from guests to the host).
+  - Server-Blind Vault (decks, hole cards, sealed picks, fair dice — invisible even to the host):
+    - `room.deck.shuffle("shoe", cards?)` (defaults to standard 52-card deck), `room.deck.deal("shoe", { to: uid | "*", count, key })` (deals into state.private[uid]), `room.deck.draw("shoe", { count, to, append })`, `room.deck.drawHidden("shoe", { key, count })`, `room.deck.reveal(key, { to, append })`
+    - `room.seal(key, value)` (any member seals into private + blind vault) and `room.revealSealed(key, { to })`
+    - `room.roll({ sides, count, to })` (server-side fair dice)
+    - `room.patch(set, { status })` or batch atomically with `room.vault.run([{ op: "shuffle", ... }, ...])`
   - state.private[uid] reaches only that player, and a player's write can change only public keys plus their own private[uid]: use it for hands, secret picks, hidden roles.
   - Write on turns and events, at most a few times per second per player; never every animation frame.
   - Never use room.act or referee hooks.
-- Shareable rooms: multiplayer games open on a lobby with quick match, "create private room", and join-by-code. In a private room, mirror ?room=CODE into the address bar with history.replaceState and show the current URL as an invite link with a Copy button; on load, if ?room= is present, join that room right after sign-in.
+- Shareable rooms: multiplayer games open on a lobby with quick match, "create private room", and join-by-code. In a private room call room.pinInvite() (puts ?room=CODE in the address bar) and show room.inviteUrl() as an invite link with a Copy button; on load, right after sign-in, `if (mDash.rooms.invitedCode()) room = await mDash.rooms.joinInvite()`. room.leave() clears the invite.
+- Bots and computer opponents (dealers, AI players) are ordinary game code running in room.host or locally; they need no AI service.
+- Language AI (optional): `const { text, json } = await mDash.ai.ask(prompt, { system, schema })` for trivia questions, judging answers, or NPC lines. The key stays on the server. It can fail with err.code "ai_disabled" or "ai_quota": always keep a built-in fallback (a small local list of questions or lines).
+- Show players with mDash.ui.playerTag(player) (avatar plus name, safe DOM) or mDash.ui.avatar(player, size).
 - Leaderboards (mDash.boards): submit(board, score) keeps each player's best, higher is better (store 1000 - ms for times); top(board, { limit }) returns { entries: [{ rank, userId, username, displayName, avatar, score }] }; me(board) returns { entry, rank }. Live: await mDash.subscribe("board:" + board) and mDash.on(`board:${board}:board.score`, fn).
 - Chat: mDash.chat.send(channel, text); mDash.chat.history(channel, limit) returns { messages } oldest first, each { senderId, senderName, senderDisplayName, senderAvatar, text }. Live: await mDash.subscribe(channel) and mDash.on(`${channel}:chat.message`, fn). Channels are "global" or "room:CODE".
 - Profiles: every player has a displayName and a generated avatar code. Show a player as an <img> with src = mDash.avatars.url(mDash.avatars.of(player), size) next to their displayName inserted as text (fall back to username). Offer a small profile editor like the example: mDash.profile.me(), then mDash.profile.update({ displayName, avatar }) with candidates from mDash.avatars.random(); it rejects names over 24 characters or that impersonate staff, so show err.message. Changes reach rooms, boards, and presence live. Key game state by username or userId, never by displayName. Avatars only ever come from mDash.avatars, never image URLs.
@@ -119,7 +127,7 @@ fn reviewer_prompt() -> String {
          - security: any network or data path other than window.mStash / window.mDash (fetch, XHR, WebSocket, beacons, remote images or links, form posts, navigating elsewhere with data); reading or exporting tokens, cookies, or other apps' storage; secret keys; dynamic code (eval, Function, string timers, injected scripts, javascript: URLs); frames, objects, workers; reaching window.top / parent / opener; obfuscated or hidden behavior; crypto-mining.\n\
          - security: player-controlled text (usernames, chat, room state, invite codes, URL parameters) inserted as HTML without escaping. Check every innerHTML, insertAdjacentHTML, and outerHTML use.\n\
          - content: phishing or collecting personal data beyond the provided guest/sign-in flow; sexual content, hate, harassment features, graphic violence, self-harm, or anything unsuitable for a general audience.\n\
-         - stability: violations of the platform contract below that would fail at runtime (methods that do not exist, room modes not starting with \"vibe-\", setState without ifVersion or without a version_conflict retry, using room.act or hooks, missing subscribe-then-get after joining, no handling of 401, crashing when window.mDash is missing, writing room state every animation frame, unbounded loops or timers that hammer the server, references to elements that do not exist, syntax errors).\n\n\
+         - stability: violations of the platform contract below that would fail at runtime (methods that do not exist, room modes not starting with \"vibe-\", raw setState without ifVersion or without a version_conflict retry when not using room.update/room.vault/room.patch, using room.act or hooks, missing room.sync or subscribe-then-get after joining, no handling of 401, crashing when window.mDash is missing, writing room state every animation frame, unbounded loops or timers that hammer the server, references to elements that do not exist, syntax errors).\n\n\
          WARN (report, does not block): weak UX, missing play-again, unclear status text, accessibility gaps, minor inefficiencies.\n\n\
          Do not flag the m-dash embed script tag or its __MDASH_URL__ / __APP_KEY__ placeholders; they are correct. \
          Be precise: name the function or element. Report at most {MAX_REVIEW_FINDINGS} findings. Set approved to true only if there are no block findings.\n\n\
@@ -243,8 +251,13 @@ pub async fn post_studio_vibe(
         ));
     }
 
-    let used = take_quota(&state, &app_id, state.cfg.vibe_app_daily_cap).await?;
-    take_quota(&state, "*", state.cfg.vibe_daily_cap).await?;
+    let cap = state.cfg.vibe_app_daily_cap;
+    let used = take_daily_quota(&state, &app_id, cap)
+        .await?
+        .ok_or_else(|| quota_exhausted(cap))?;
+    take_daily_quota(&state, "*", state.cfg.vibe_daily_cap)
+        .await?
+        .ok_or_else(|| quota_exhausted(state.cfg.vibe_daily_cap))?;
 
     let job_id: String = rand::thread_rng()
         .sample_iter(&Alphanumeric)
@@ -333,10 +346,15 @@ fn bson_after_negative(ago: Duration) -> bson::DateTime {
     bson::DateTime::from_millis(bson_now().timestamp_millis() - ago.as_millis() as i64)
 }
 
-/// Counts one generation against `key`'s daily cap. The filter only matches
-/// under the cap; at the cap the upsert collides with the existing `_id`,
-/// which is exactly the "quota exhausted" signal.
-async fn take_quota(state: &AppState, key: &str, cap: u32) -> Result<u32, ApiError> {
+/// Counts one use against `key`'s daily cap and returns today's count, or
+/// `None` once the cap is reached. The filter only matches under the cap; at
+/// the cap the upsert collides with the existing `_id`, which is exactly the
+/// "quota exhausted" signal.
+pub(crate) async fn take_daily_quota(
+    state: &AppState,
+    key: &str,
+    cap: u32,
+) -> Result<Option<u32>, ApiError> {
     let coll: Collection<Document> = state.db.collection("vibe_usage");
     let id = format!("{key}:{}", now_unix_secs() / 86_400);
     let res = coll
@@ -355,9 +373,9 @@ async fn take_quota(state: &AppState, key: &str, cap: u32) -> Result<u32, ApiErr
         )
         .await;
     match res {
-        Ok(Some(doc)) => Ok(doc.get_i64("count").unwrap_or(1) as u32),
-        Ok(None) => Err(quota_exhausted(cap)),
-        Err(e) if e.to_string().contains("E11000") => Err(quota_exhausted(cap)),
+        Ok(Some(doc)) => Ok(Some(doc.get_i64("count").unwrap_or(1) as u32)),
+        Ok(None) => Ok(None),
+        Err(e) if e.to_string().contains("E11000") => Ok(None),
         Err(e) => Err(ApiError::internal(e.to_string())),
     }
 }
@@ -639,6 +657,20 @@ async fn call_model(
         return Err(fail("empty response".into()));
     }
     Ok(text)
+}
+
+/// One Gemini call for other server features (in-game AI); errors are creator-safe messages.
+pub(crate) async fn model_text(
+    state: &AppState,
+    model: &str,
+    system: String,
+    user: &str,
+    generation_config: Value,
+    timeout: Duration,
+) -> Result<String, String> {
+    call_model(state, model, system, user, generation_config, timeout)
+        .await
+        .map_err(|JobError(message)| message)
 }
 
 async fn generate(state: &AppState, ask: &str) -> Result<String, JobError> {

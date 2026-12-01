@@ -65,26 +65,37 @@ struct SplicedEvent {
     default_frame: Frame,
     slots: HashMap<String, String>,
     overrides: HashMap<String, Frame>,
+    vault_needle: Option<String>,
+    vault_slots: HashMap<String, String>,
 }
 
 impl SplicedEvent {
     fn build(channel: &str, event: &str, event_id: Option<&str>, split: HiddenSplit) -> Self {
+        let vault_needle = split.vault_sentinel.as_ref().map(|s| format!("\"{s}\""));
         let rendered = render_event(channel, event, split.public, event_id);
-        let needle = format!("\"{}\"", split.sentinel);
-        // The sentinel is a fresh 128-bit nonce, so it cannot collide with game data.
-        let (prefix, suffix) = match rendered.find(&needle) {
-            Some(i) => (
-                rendered[..i].to_string(),
-                rendered[i + needle.len()..].to_string(),
-            ),
-            // Fail closed: without a slot nobody receives private data.
-            None => (rendered, String::new()),
+        let (prefix, suffix, spliced_ok) = if split.sentinel.is_empty() {
+            (rendered.clone(), String::new(), false)
+        } else {
+            let needle = format!("\"{}\"", split.sentinel);
+            // The sentinel is a fresh 128-bit nonce, so it cannot collide with game data.
+            match rendered.find(&needle) {
+                Some(i) => (
+                    rendered[..i].to_string(),
+                    rendered[i + needle.len()..].to_string(),
+                    true,
+                ),
+                // Fail closed: without a slot nobody receives private data.
+                None => (rendered, String::new(), false),
+            }
         };
-        let spliced_ok = !suffix.is_empty();
         let default_json = if spliced_ok {
             format!("{prefix}{{}}{suffix}")
         } else {
             prefix.clone()
+        };
+        let default_final = match &vault_needle {
+            Some(vn) => default_json.replace(vn, "{}"),
+            None => default_json,
         };
         let overrides = split
             .overrides
@@ -97,7 +108,7 @@ impl SplicedEvent {
         Self {
             event: event.to_string(),
             event_id: event_id.map(str::to_string),
-            default_frame: Frame::event(event, event_id, default_json),
+            default_frame: Frame::event(event, event_id, default_final),
             slots: if spliced_ok {
                 split.slots
             } else {
@@ -106,6 +117,8 @@ impl SplicedEvent {
             prefix,
             suffix,
             overrides,
+            vault_needle,
+            vault_slots: split.vault_slots,
         }
     }
 
@@ -113,17 +126,34 @@ impl SplicedEvent {
         if let Some(frame) = self.overrides.get(uid) {
             return frame.clone();
         }
-        match self.slots.get(uid) {
-            Some(slot) => {
-                let mut json =
-                    String::with_capacity(self.prefix.len() + slot.len() + self.suffix.len());
-                json.push_str(&self.prefix);
-                json.push_str(slot);
-                json.push_str(&self.suffix);
-                Frame::event(&self.event, self.event_id.as_deref(), json)
-            }
-            None => self.default_frame.clone(),
+        let has_private_slot = self.slots.contains_key(uid);
+        let has_vault_slot = self.vault_needle.is_some() && self.vault_slots.contains_key(uid);
+        if !has_private_slot && !has_vault_slot {
+            return self.default_frame.clone();
         }
+        let mut json = if let Some(slot) = self.slots.get(uid) {
+            let mut s = String::with_capacity(self.prefix.len() + slot.len() + self.suffix.len());
+            s.push_str(&self.prefix);
+            s.push_str(slot);
+            s.push_str(&self.suffix);
+            s
+        } else {
+            format!(
+                "{}{}{}",
+                self.prefix,
+                if self.suffix.is_empty() { "" } else { "{}" },
+                self.suffix
+            )
+        };
+        if let Some(vn) = &self.vault_needle {
+            let v_rep = self
+                .vault_slots
+                .get(uid)
+                .map(String::as_str)
+                .unwrap_or("{}");
+            json = json.replace(vn, v_rep);
+        }
+        Frame::event(&self.event, self.event_id.as_deref(), json)
     }
 }
 

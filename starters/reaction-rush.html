@@ -165,29 +165,10 @@
       $("#status").dataset.tone = tone;
     }
 
-    // ---- Player identity (m-stash) ---------------------------------------
-    const ID_KEY = `m-dash-starter:${window.mDash?.appKey}`;
-    const me = () => JSON.parse(sessionStorage.getItem(ID_KEY) || "null");
-    function remember(res, fallbackName) {
-      const player = { uid: res.user?.id ?? null, name: res.namespace?.slug ?? fallbackName };
-      sessionStorage.setItem(ID_KEY, JSON.stringify(player));
-      return player;
-    }
-    async function playAsGuest() {
-      for (let attempt = 0; ; attempt++) {
-        const name = `guest-${Math.random().toString(36).slice(2, 7)}`;
-        try {
-          const res = await mStash.signup({ email: `${name}@guest.m-dash.dev`, password: crypto.randomUUID(), username: name });
-          return remember(res, name);
-        } catch (err) {
-          if (err.status !== 409 || attempt === 2) throw err;
-        }
-      }
-    }
+    // ---- Player identity: mDash.auth.guest() is the whole guest flow -------
     function signOut(message = "") {
       leaveParty();
-      mStash.logout();
-      sessionStorage.removeItem(ID_KEY);
+      mDash.auth.signOut();
       profile = null;
       $("#who").hidden = true;
       $("#profile").hidden = true;
@@ -203,33 +184,16 @@
     // An avatar is a short code ("orbit:3f9a1c2b") that the embed draws as an
     // inline SVG, so it never loads anything remote. Names go in as text, never HTML.
     let profile = null;
-    function avatarImg(who, size = 24) {
-      const img = document.createElement("img");
-      img.className = "avatar";
-      img.alt = "";
-      img.width = img.height = size;
-      img.src = mDash.avatars.url(mDash.avatars.of(who), size * 2);
-      return img;
-    }
+    const avatarImg = (who, size = 24) => mDash.ui.avatar(who, size);
     const nameOf = (who) => who?.displayName || who?.username || "…";
-    function tag(who, suffix = "") {
-      const span = document.createElement("span");
-      span.className = "tag";
-      span.append(avatarImg(who), `${nameOf(who)}${suffix}`);
-      return span;
-    }
+    const tag = (who, suffix = "") => mDash.ui.playerTag(who, { suffix });
     function renderChip() {
       $("#who").replaceChildren(avatarImg(profile, 22), profile.displayName);
       $("#who").hidden = false;
     }
-    // A profile is decoration: if it can't load, play on under the m-stash name.
     async function loadProfile() {
-      try {
-        profile = await mDash.profile.me();
-      } catch (err) {
-        if (err.status === 401) throw err;
-        profile = { userId: player.uid, username: player.name, displayName: player.name };
-      }
+      profile = await mDash.auth.me();
+      player = { uid: profile.userId, name: profile.username };
       renderChip();
     }
     let picked = null;
@@ -273,7 +237,6 @@
     let player = null;
 
     async function start() {
-      player = me();
       try {
         await loadProfile();
       } catch (err) {
@@ -288,8 +251,7 @@
         fail(err);
       }
       // Invite links carry ?room=CODE straight into that party.
-      const invited = new URLSearchParams(location.search).get("room");
-      if (invited) joinParty(() => mDash.rooms.join(invited.toUpperCase()));
+      if (mDash.rooms.invitedCode()) joinParty(() => mDash.rooms.joinInvite());
     }
 
     // ---- Party: a private room whose state holds each friend's best ------
@@ -301,47 +263,36 @@
         const room = await open();
         leaveParty();
         party = room;
-        party.off = party.on("state", applyParty);
-        setRoomParam(party.code);
-        await mDash.subscribe(`room:${party.code}`);
-        applyParty(await mDash.rooms.get(party.code));
+        // The page URL is the invite link; sync keeps the party live across reconnects.
+        party.pinInvite();
+        party.stopSync = party.sync(renderParty);
+        await party.stopSync.ready;
       } catch (err) {
         if (err.status === 401) return fail(err);
-        setRoomParam(null);
+        mDash.rooms.clearInvite();
         say(err.status === 404 ? "That party doesn't exist anymore." : err.message, "warn");
       }
     }
 
-    function applyParty(doc) {
-      if (!party || doc.code !== party.code || doc.stateVersion < party.stateVersion) return;
-      Object.assign(party, doc);
-      renderParty();
-    }
-
     function leaveParty() {
       if (!party) return;
-      party.off();
+      party.stopSync?.();
       party.leave().catch(() => {});
       party = null;
-      setRoomParam(null);
+      mDash.rooms.clearInvite();
       renderParty();
     }
 
-    // Optimistic concurrency: write against the version we saw; on a conflict the
-    // server returns the latest state, so merge into that and try again.
+    // room.update retries on version_conflict with the latest state, so two
+    // friends finishing at once both land their times.
     async function postPartyTime(ms) {
-      for (let attempt = 0; party && attempt < 5; attempt++) {
-        const bests = { ...(party.state?.bests || {}) };
-        if (bests[player.name] <= ms) return;
-        bests[player.name] = ms;
-        try {
-          const res = await party.setState({ ...party.state, bests }, { ifVersion: party.stateVersion });
-          return applyParty({ code: party.code, ...res });
-        } catch (err) {
-          if (err.code !== "version_conflict") throw err;
-          applyParty({ code: party.code, ...err.data });
-        }
-      }
+      if (!party || party.state?.bests?.[player.name] <= ms) return;
+      await party.update((state) => {
+        const bests = { ...(state.bests || {}) };
+        if (!(bests[player.name] <= ms)) bests[player.name] = ms;
+        return { ...state, bests };
+      });
+      renderParty();
     }
 
     function renderParty() {
@@ -351,18 +302,11 @@
       const members = party.members || [];
       const bests = party.state?.bests || {};
       $("#partyInfo").textContent = `code ${party.code} · ${members.length} in`;
-      $("#shareLink").value = location.href;
+      $("#shareLink").value = party.inviteUrl();
       const rows = members
         .map((member) => ({ member, ms: bests[member.username] }))
         .sort((a, b) => (a.ms ?? Infinity) - (b.ms ?? Infinity));
       $("#standings").replaceChildren(...rows.map((row, i) => standing(i + 1, row.member, row.ms ? `${row.ms} ms` : "no time yet")));
-    }
-
-    // Mirrors the party into the address bar, so the current URL is the invite link.
-    function setRoomParam(code) {
-      const url = new URL(location.href);
-      code ? url.searchParams.set("room", code) : url.searchParams.delete("room");
-      history.replaceState(null, "", url);
     }
 
     // One ranked row: "#rank [avatar] name ……… value", built as DOM, never HTML.
@@ -472,11 +416,10 @@
       $("#text").value = "";
       mDash.chat.send(CHAT, text).catch(fail);
     };
-    $("#guest").onclick = () => playAsGuest().then(start).catch(fail);
+    $("#guest").onclick = () => mDash.auth.guest().then(start).catch(fail);
     $("#login").onsubmit = (event) => {
       event.preventDefault();
       mStash.login({ email: $("#email").value, password: $("#password").value })
-        .then((res) => remember(res, $("#email").value.split("@")[0]))
         .then(start)
         .catch(fail);
     };
@@ -507,7 +450,9 @@
       });
       mDash.on(`${CHAT}:chat.message`, addMessage);
       mDash.on("resync", () => player && Promise.all([refreshTop(), loadChat()]).catch(() => {}));
-      mStash.token && me() ? start() : view("auth");
+      // Studio's 2-player preview panes (?mdash_player=N) skip the sign-in screen.
+      if (mStash.token || mDash.player) mDash.auth.guest().then(start).catch(fail);
+      else view("auth");
     }
   </script>
 </body>

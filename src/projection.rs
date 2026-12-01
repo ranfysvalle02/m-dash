@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 
 use bson::Document;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::db::sanitize_doc_for_wire;
 
@@ -94,9 +94,41 @@ pub fn project_room_wire(room_wire: &Value, viewer_uid: &str) -> Value {
     Value::Object(out)
 }
 
+pub fn extract_vault_by_user(doc: &Document) -> HashMap<String, Value> {
+    let mut out = HashMap::new();
+    let Ok(vault) = doc.get_document("vault") else {
+        return out;
+    };
+    let Ok(by_user) = vault.get_document("byUser") else {
+        return out;
+    };
+    for (uid, bson_val) in by_user {
+        if let Ok(val) = bson::from_bson::<Value>(bson_val.clone()) {
+            out.insert(uid.clone(), val);
+        }
+    }
+    out
+}
+
+pub fn extract_my_vault(doc: &Document, viewer_uid: &str) -> Option<Value> {
+    if viewer_uid.is_empty() {
+        return None;
+    }
+    let vault = doc.get_document("vault").ok()?;
+    let by_user = vault.get_document("byUser").ok()?;
+    let bson_val = by_user.get(viewer_uid)?;
+    bson::from_bson::<Value>(bson_val.clone()).ok()
+}
+
 /// Sanitizes a raw room document and projects it for `viewer_uid`.
 pub fn room_doc_for_viewer(doc: &Document, viewer_uid: &str) -> Value {
-    project_room_wire(&sanitize_doc_for_wire(doc), viewer_uid)
+    let mut wire = project_room_wire(&sanitize_doc_for_wire(doc), viewer_uid);
+    if let Some(mine) = extract_my_vault(doc, viewer_uid)
+        && let Some(obj) = wire.as_object_mut()
+    {
+        obj.insert("myVault".into(), mine);
+    }
+    wire
 }
 
 /// A room event pre-split for fan-out: one public rendering plus small per-viewer
@@ -109,6 +141,9 @@ pub struct HiddenSplit {
     pub slots: HashMap<String, String>,
     /// uid -> complete wire (the host of a `host` room sees everything).
     pub overrides: HashMap<String, Value>,
+    /// Optional sentinel + per-uid JSON for `myVault` (blind even to the host).
+    pub vault_sentinel: Option<String>,
+    pub vault_slots: HashMap<String, String>,
 }
 
 /// Splits a room wire for per-viewer fan-out. Returns the wire unchanged in `Err`
@@ -150,7 +185,55 @@ pub fn split_room_wire(mut wire: Value) -> Result<HiddenSplit, Value> {
         sentinel,
         slots,
         overrides,
+        vault_sentinel: None,
+        vault_slots: HashMap::new(),
     })
+}
+
+/// Sanitizes and splits a raw MongoDB room document, keeping `vault.byUser` private per player
+/// even in `host` rooms.
+pub fn split_room_doc(doc: &Document) -> Result<HiddenSplit, Value> {
+    let by_user = extract_vault_by_user(doc);
+    let sanitized = sanitize_doc_for_wire(doc);
+    if by_user.is_empty() {
+        return split_room_wire(sanitized);
+    }
+
+    let vault_sentinel = format!("__mdash_vault_{:032x}__", rand::random::<u128>());
+    let vault_slots: HashMap<String, String> = by_user
+        .iter()
+        .map(|(uid, val)| {
+            (
+                uid.clone(),
+                serde_json::to_string(val).unwrap_or_else(|_| "{}".into()),
+            )
+        })
+        .collect();
+
+    let mut split = match split_room_wire(sanitized) {
+        Ok(s) => s,
+        Err(public) => HiddenSplit {
+            public,
+            sentinel: String::new(),
+            slots: HashMap::new(),
+            overrides: HashMap::new(),
+            vault_sentinel: None,
+            vault_slots: HashMap::new(),
+        },
+    };
+
+    if let Some(obj) = split.public.as_object_mut() {
+        obj.insert("myVault".into(), Value::String(vault_sentinel.clone()));
+    }
+    for (uid, override_wire) in &mut split.overrides {
+        if let Some(obj) = override_wire.as_object_mut() {
+            let mine = by_user.get(uid).cloned().unwrap_or_else(|| json!({}));
+            obj.insert("myVault".into(), mine);
+        }
+    }
+    split.vault_sentinel = Some(vault_sentinel);
+    split.vault_slots = vault_slots;
+    Ok(split)
 }
 
 #[cfg(test)]

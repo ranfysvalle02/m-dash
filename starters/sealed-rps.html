@@ -149,29 +149,10 @@
       $("#status").dataset.tone = tone;
     }
 
-    // ---- Player identity (m-stash) ---------------------------------------
-    const ID_KEY = `m-dash-starter:${window.mDash?.appKey}`;
-    const me = () => JSON.parse(sessionStorage.getItem(ID_KEY) || "null");
-    function remember(res, fallbackName) {
-      const player = { uid: res.user?.id ?? null, name: res.namespace?.slug ?? fallbackName };
-      sessionStorage.setItem(ID_KEY, JSON.stringify(player));
-      return player;
-    }
-    async function playAsGuest() {
-      for (let attempt = 0; ; attempt++) {
-        const name = `guest-${Math.random().toString(36).slice(2, 7)}`;
-        try {
-          const res = await mStash.signup({ email: `${name}@guest.m-dash.dev`, password: crypto.randomUUID(), username: name });
-          return remember(res, name);
-        } catch (err) {
-          if (err.status !== 409 || attempt === 2) throw err;
-        }
-      }
-    }
+    // ---- Player identity: mDash.auth.guest() is the whole guest flow -------
     function signOut(message = "") {
       leaveRoom();
-      mStash.logout();
-      sessionStorage.removeItem(ID_KEY);
+      mDash.auth.signOut();
       profile = null;
       $("#who").hidden = true;
       $("#profile").hidden = true;
@@ -187,33 +168,16 @@
     // An avatar is a short code ("orbit:3f9a1c2b") that the embed draws as an
     // inline SVG, so it never loads anything remote. Names go in as text, never HTML.
     let profile = null;
-    function avatarImg(who, size = 24) {
-      const img = document.createElement("img");
-      img.className = "avatar";
-      img.alt = "";
-      img.width = img.height = size;
-      img.src = mDash.avatars.url(mDash.avatars.of(who), size * 2);
-      return img;
-    }
+    const avatarImg = (who, size = 24) => mDash.ui.avatar(who, size);
     const nameOf = (who) => who?.displayName || who?.username || "…";
-    function tag(who, suffix = "") {
-      const span = document.createElement("span");
-      span.className = "tag";
-      span.append(avatarImg(who), `${nameOf(who)}${suffix}`);
-      return span;
-    }
+    const tag = (who, suffix = "") => mDash.ui.playerTag(who, { suffix });
     function renderChip() {
       $("#who").replaceChildren(avatarImg(profile, 22), profile.displayName);
       $("#who").hidden = false;
     }
-    // A profile is decoration: if it can't load, play on under the m-stash name.
     async function loadProfile() {
-      try {
-        profile = await mDash.profile.me();
-      } catch (err) {
-        if (err.status === 401) throw err;
-        profile = { userId: player.uid, username: player.name, displayName: player.name };
-      }
+      profile = await mDash.auth.me();
+      player = { uid: profile.userId, name: profile.username };
       renderChip();
     }
     let picked = null;
@@ -259,7 +223,6 @@
     const isMe = (member) => member.userId === player.uid || member.username === player.name;
 
     async function start() {
-      player = me();
       try {
         await loadProfile();
       } catch (err) {
@@ -273,13 +236,12 @@
         return say(`No referee on mode "${MODE}" yet. In m-dash Studio → Starter Games, press Play: it deploys the referee for you.`, "warn");
       }
       // Invite links carry ?room=CODE straight into that room.
-      const invited = new URLSearchParams(location.search).get("room");
-      invited ? enter(() => mDash.rooms.join(invited.toUpperCase())) : showLobby();
+      mDash.rooms.invitedCode() ? enter(() => mDash.rooms.joinInvite()) : showLobby();
     }
 
     function showLobby(message = "", tone = "") {
       leaveRoom();
-      setRoomParam(null);
+      mDash.rooms.clearInvite();
       view("lobby");
       say(message, tone);
     }
@@ -298,48 +260,35 @@
         if (err.status === 401) return fail(err);
         return showLobby(err.status === 404 ? "That room doesn't exist or has already finished." : err.message, "warn");
       }
-      setRoomParam(room.visibility === "private" ? room.code : null);
-      room.offs = [room.on("state", apply), room.on("room.closed", apply)];
-      // Subscribe, then snapshot, so a join that lands in between is never missed.
-      await mDash.subscribe(`room:${room.code}`);
-      apply(await mDash.rooms.get(room.code));
+      // A private room's page URL is its invite link.
+      room.visibility === "private" ? room.pinInvite() : mDash.rooms.clearInvite();
+      // Live updates: subscribe, snapshot, drop stale versions, catch up after reconnects.
+      room.stopSync = room.sync(render);
+      await room.stopSync.ready;
     }
 
     const quickMatch = () => enter(() => mDash.rooms.quickMatch({ mode: MODE, maxPlayers: 2 }));
     const privateRoom = () => enter(() => mDash.rooms.create({ mode: MODE, visibility: "private", maxPlayers: 2 }));
 
-    // Mirrors the room into the address bar, so the current URL is the invite link.
-    function setRoomParam(code) {
-      const url = new URL(location.href);
-      code ? url.searchParams.set("room", code) : url.searchParams.delete("room");
-      history.replaceState(null, "", url);
-    }
-
     function renderShare(waiting) {
       const show = waiting && room.visibility === "private";
       $("#share").hidden = !show;
       if (!show) return;
-      $("#shareLink").value = location.href;
+      $("#shareLink").value = room.inviteUrl();
       $("#shareCode").textContent = room.code;
-    }
-
-    function apply(doc) {
-      if (!room || doc.code !== room.code || doc.stateVersion < room.stateVersion) return;
-      Object.assign(room, doc);
-      render();
     }
 
     function leaveRoom() {
       if (!room) return;
-      room.offs?.forEach((off) => off());
+      room.stopSync?.();
       room.leave().catch(() => {});
       room = null;
     }
 
     async function throwHand(move) {
       try {
-        const res = await room.act({ move });
-        apply({ code: room.code, ...res });
+        await room.act({ move });
+        render();
       } catch (err) {
         fail(err);
       }
@@ -397,11 +346,10 @@
     $("#profileForm").onsubmit = saveProfile;
     $("#profileClose").onclick = () => ($("#profile").hidden = true);
     $("#shuffle").onclick = renderPicks;
-    $("#guest").onclick = () => playAsGuest().then(start).catch(fail);
+    $("#guest").onclick = () => mDash.auth.guest().then(start).catch(fail);
     $("#login").onsubmit = (event) => {
       event.preventDefault();
       mStash.login({ email: $("#email").value, password: $("#password").value })
-        .then((res) => remember(res, $("#email").value.split("@")[0]))
         .then(start)
         .catch(fail);
     };
@@ -423,14 +371,12 @@
         $("#shareLink").select();
       }
     };
-    // After a reconnect or a server-side stream reset, refetch the authoritative room.
-    const refresh = () => room && mDash.rooms.get(room.code).then(apply).catch(() => {});
-    document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && refresh());
 
     if (!window.mDash) view("setup");
     else {
-      mDash.on("resync", refresh);
-      mStash.token && me() ? start() : view("auth");
+      // Studio's 2-player preview panes (?mdash_player=N) skip the sign-in screen.
+      if (mStash.token || mDash.player) mDash.auth.guest().then(start).catch(fail);
+      else view("auth");
     }
   </script>
 </body>

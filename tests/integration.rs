@@ -1543,13 +1543,19 @@ async fn starter_games_are_listed_and_playable_with_a_game_key() {
         .iter()
         .filter_map(|s| s["id"].as_str())
         .collect();
-    assert_eq!(ids, ["tic-tac-toe", "sealed-rps", "reaction-rush"]);
+    assert_eq!(
+        ids,
+        ["blackjack", "tic-tac-toe", "sealed-rps", "reaction-rush"]
+    );
 
     let play = |path: &str| client.get(format!("{}{path}", ctx.base)).send();
     let page = play("/play/tic-tac-toe?app=pk_app_alpha").await.unwrap();
     assert_eq!(page.status(), 200);
     let html = page.text().await.unwrap();
     assert!(html.contains(r#"<script src="/mdash-embed.js" data-app-key="pk_app_alpha""#));
+    let bj = play("/play/blackjack?app=pk_app_alpha").await.unwrap();
+    assert_eq!(bj.status(), 200);
+    assert!(bj.text().await.unwrap().contains("Neon Blackjack"));
 
     assert_eq!(play("/play/tic-tac-toe").await.unwrap().status(), 400);
     assert_eq!(
@@ -2172,6 +2178,289 @@ async fn player_profiles_follow_players_onto_every_live_surface() {
         m_dash::avatars::default_for(&alice)
     );
     assert_eq!(reset["profile"]["displayName"], "Ace Pilot");
+}
+
+#[tokio::test]
+async fn blind_vault_hides_deck_and_sealed_picks_even_from_host() {
+    let ctx = ctx_or_skip!();
+    let client = reqwest::Client::new();
+
+    // Quick-match with writePolicy: "host" creates a host-governed table.
+    let qm: Value = req(
+        &client,
+        Method::POST,
+        &ctx.base,
+        "/v1/rooms/quick-match",
+        APP_A,
+        "alice",
+    )
+    .json(&json!({ "mode": "blackjack", "maxPlayers": 4, "writePolicy": "host" }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let code = qm["room"]["code"].as_str().unwrap().to_string();
+    assert_eq!(qm["room"]["writePolicy"], "host");
+    let alice_uid = qm["room"]["hostId"].as_str().unwrap().to_string();
+
+    let joined: Value = req(
+        &client,
+        Method::POST,
+        &ctx.base,
+        &format!("/v1/rooms/{code}/join"),
+        APP_A,
+        "bob",
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let bob_uid = joined["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["userId"].as_str())
+        .find(|u| *u != alice_uid)
+        .unwrap()
+        .to_string();
+
+    // Host shuffles, deals private cards to Bob, draws 1 public card & 1 blind hole card.
+    let dealt_resp = req(
+        &client,
+        Method::POST,
+        &ctx.base,
+        &format!("/v1/rooms/{code}/vault"),
+        APP_A,
+        "alice",
+    )
+    .json(&json!({
+        "steps": [
+            { "op": "shuffle", "deck": "shoe" },
+            { "op": "deal", "deck": "shoe", "to": bob_uid, "count": 2, "key": "hand" },
+            { "op": "draw", "deck": "shoe", "to": "dealer.cards", "count": 1 },
+            { "op": "drawHidden", "deck": "shoe", "key": "dealerHole", "count": 1 },
+            { "op": "roll", "sides": 6, "count": 2, "to": "lastRoll" }
+        ]
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(dealt_resp.status(), 200);
+    let dealt: Value = dealt_resp.json().await.unwrap();
+    assert_eq!(dealt["state"]["deckCounts"]["shoe"], 48);
+    assert_eq!(dealt["state"]["hidden"]["dealerHole"], true);
+    assert_eq!(
+        dealt["state"]["dealer"]["cards"].as_array().unwrap().len(),
+        1
+    );
+    assert!(dealt.get("vault").is_none());
+    // Host cannot see Bob's private dealt cards or the hidden hole card!
+    assert_eq!(dealt["myVault"], json!({}));
+    assert_eq!(
+        dealt["rolls"]["lastRoll"]["dice"].as_array().unwrap().len(),
+        2
+    );
+
+    // Non-host Bob cannot shuffle or draw from the deck...
+    let bob_draw = req(
+        &client,
+        Method::POST,
+        &ctx.base,
+        &format!("/v1/rooms/{code}/vault"),
+        APP_A,
+        "bob",
+    )
+    .json(&json!({ "steps": [{ "op": "draw", "deck": "shoe", "to": "cheat", "count": 1 }] }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(bob_draw.status(), 403);
+
+    // ...but Bob CAN seal his own pick, and sees his own dealt hand in myVault.
+    let bob_room: Value = req(
+        &client,
+        Method::GET,
+        &ctx.base,
+        &format!("/v1/rooms/{code}"),
+        APP_A,
+        "bob",
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert!(bob_room.get("vault").is_none());
+    assert_eq!(bob_room["myVault"]["hand"].as_array().unwrap().len(), 2);
+
+    let bob_seal = req(
+        &client,
+        Method::POST,
+        &ctx.base,
+        &format!("/v1/rooms/{code}/vault"),
+        APP_A,
+        "bob",
+    )
+    .json(&json!({ "steps": [{ "op": "seal", "key": "throw", "value": "rock" }] }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(bob_seal.status(), 200);
+    let bob_sealed: Value = bob_seal.json().await.unwrap();
+    assert_eq!(bob_sealed["myVault"]["sealed"]["throw"], "rock");
+
+    // Host still cannot see Bob's sealed pick or dealt hand via GET /rooms/{code}.
+    let host_room: Value = req(
+        &client,
+        Method::GET,
+        &ctx.base,
+        &format!("/v1/rooms/{code}"),
+        APP_A,
+        "alice",
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert!(host_room.get("myVault").is_none());
+
+    // Host reveals both the blind hole card and Bob's sealed pick.
+    let revealed: Value = req(
+        &client,
+        Method::POST,
+        &ctx.base,
+        &format!("/v1/rooms/{code}/vault"),
+        APP_A,
+        "alice",
+    )
+    .json(&json!({
+        "steps": [
+            { "op": "reveal", "key": "dealerHole", "to": "dealer.cards", "append": true },
+            { "op": "revealSealed", "key": "throw", "to": "revealed.throw" }
+        ]
+    }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(
+        revealed["state"]["dealer"]["cards"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(revealed["state"]["revealed"]["throw"][&bob_uid], "rock");
+}
+
+#[tokio::test]
+async fn in_game_ai_keeps_the_key_server_side_and_enforces_quotas() {
+    use axum::{Json, Router, extract::Path, routing::post};
+    use std::sync::{Arc, Mutex};
+
+    // Off by default: no key, no AI.
+    let ctx = ctx_or_skip!();
+    let client = reqwest::Client::new();
+    let off = req(
+        &client,
+        Method::POST,
+        &ctx.base,
+        "/v1/ai/ask",
+        APP_A,
+        "alice",
+    )
+    .json(&json!({ "prompt": "hi" }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(off.status(), 503);
+    assert_eq!(off.json::<Value>().await.unwrap()["code"], "ai_disabled");
+
+    let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let record = seen.clone();
+    let gemini = Router::new().route(
+        "/models/{call}",
+        post(move |Path(call): Path<String>, Json(body): Json<Value>| {
+            let record = record.clone();
+            async move {
+                record.lock().unwrap().push((call, body));
+                Json(
+                    json!({ "candidates": [{ "finishReason": "STOP", "content": { "parts": [
+                    { "text": "```json\n{\"question\":\"Deepest ocean?\",\"answer\":0}\n```" }
+                ] } }] }),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gemini_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, gemini).await.unwrap() });
+
+    let Some(ctx) = setup_with(|cfg| {
+        cfg.gemini_api_key = Some(m_dash::config::SecretString("test-gemini-key".into()));
+        cfg.gemini_api_url = gemini_url;
+        cfg.ai_app_daily_cap = 2;
+    })
+    .await
+    else {
+        return;
+    };
+    let ask = |token: &str| {
+        req(&client, Method::POST, &ctx.base, "/v1/ai/ask", APP_A, token).json(&json!({
+            "prompt": "One ocean trivia question",
+            "system": "You are a pirate quizmaster.",
+            "schema": { "type": "object", "properties": { "question": { "type": "string" } } }
+        }))
+    };
+
+    let first = ask("alice").send().await.unwrap();
+    assert_eq!(first.status(), 200);
+    let body: Value = first.json().await.unwrap();
+    assert_eq!(body["json"]["question"], "Deepest ocean?");
+    assert_eq!(body["usage"], json!({ "today": 1, "cap": 2 }));
+    {
+        let calls = seen.lock().unwrap();
+        let (call, sent) = &calls[0];
+        assert!(
+            call.starts_with("test-ai:"),
+            "uses the configured AI model: {call}"
+        );
+        let system = sent["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            system.starts_with("You power one feature") && system.ends_with("pirate quizmaster.")
+        );
+        assert_eq!(sent["generationConfig"]["responseSchema"]["type"], "OBJECT");
+        assert!(
+            !sent.to_string().contains("test-gemini-key"),
+            "the key travels as a header only"
+        );
+    }
+
+    // The per-game daily cap covers every player of the game.
+    assert_eq!(ask("bob").send().await.unwrap().status(), 200);
+    let capped = ask("carol").send().await.unwrap();
+    assert_eq!(capped.status(), 429);
+    assert_eq!(capped.json::<Value>().await.unwrap()["code"], "ai_quota");
+
+    let anonymous = client
+        .post(format!("{}/v1/ai/ask", ctx.base))
+        .header("X-M-Stash-App", APP_A)
+        .json(&json!({ "prompt": "hi" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), 401);
 }
 
 // --------------------------- WebSocket helpers -----------------------------
