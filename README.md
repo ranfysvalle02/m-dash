@@ -461,6 +461,7 @@ CI ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml)) enforces `cargo fm
 
 - **[The Live Layer](./blog-1.md)** — Why multiplayer games need a second backend, and how `m-dash` runs rooms, leaderboards, and fan-out on interest-filtered MongoDB change streams with zero Redis.
 - **[One Script Tag, Zero Stored Secrets](./blog-2.md)** — How borrowed trust, `m-dash` Studio, and a framework-neutral browser embed eliminate both developer friction and cross-service credential blast radius.
+- **[The Database Is the Referee](./blog-3.md)** — Why game rules moved from WASM to the host's browser to MongoDB itself, how a move becomes one atomic `findOneAndUpdate`, what a code review caught, and the costs.
 
 ## Guides
 

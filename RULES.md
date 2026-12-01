@@ -247,6 +247,7 @@ A rules room has `writePolicy: "rules"`. In it, `PUT /state` (`room.update` / `s
 | `400` | `invalid_rules` | Deploy rejected: the message says where. |
 | `403` | `forbidden` | Not a member, a state write in a rules room, or a room opened before the mode's rules. |
 | `409` | `rules_missing` | The room's rules were deleted. |
+| `409` | `no_rules` | `room.act` in a room without rules (open it with `rules`, or use `room.update()`). |
 | `409` | `version_conflict` | Lost a race three times in a row, or `ifVersion` was stale. Retry. |
 
 ## When to use something else

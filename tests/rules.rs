@@ -799,6 +799,12 @@ async fn deployed_rules_govern_a_mode_and_hot_reload() {
     )
     .await;
     let before_code = before["code"].as_str().unwrap().to_string();
+    let (status, body) = act(&client, base, &before_code, "alice", json!({ "by": 1 })).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (409, Some("no_rules")),
+        "{body}"
+    );
 
     let counter = json!({
         "name": "Clicker",

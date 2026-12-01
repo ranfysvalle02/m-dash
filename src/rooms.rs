@@ -858,13 +858,19 @@ pub async fn apply_room_action(
                 "Room was opened before this mode's rules were deployed; start a new room",
             ));
         }
-        if write_policy != "wasm"
-            && wasm::get_active_hook_meta(state, &player.app_id, &mode)
-                .await?
-                .is_some_and(|h| h.enforce_policy)
-        {
+        let hook = wasm::get_active_hook_meta(state, &player.app_id, &mode).await?;
+        if write_policy != "wasm" && hook.as_ref().is_some_and(|h| h.enforce_policy) {
             return Err(ApiError::forbidden(
                 "Room was opened before this mode's referee was enforced; start a new room",
+            ));
+        }
+        if hook.is_none() {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "no_rules",
+                format!(
+                    "This room has no rules, so there is nothing for room.act to check. Open it with rules (rules: \"tic-tac-toe\", or rules deployed to mode '{mode}'), or write state with room.update()"
+                ),
             ));
         }
         let host_id = cur.get_str("hostId").unwrap_or("").to_string();

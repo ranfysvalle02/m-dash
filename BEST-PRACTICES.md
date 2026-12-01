@@ -231,6 +231,7 @@ Every failure is an `Error` with `.status`, `.code`, and `.message` (and `.data`
 | `403` | Not a member, or not allowed (e.g. `setState` in a rules or referee room) | Refetch the room; use `room.act` |
 | `409 version_conflict` | Someone wrote first | Merge into `err.data.state` and retry ([section 4](#4-writing-state-in-any-or-host-rooms)) |
 | `409 rules_missing` | The rules this room was opened under were removed | Start a new room |
+| `409 no_rules` | `room.act` in a room without rules | Open the room with `rules: "…"`, or write with `room.update()` |
 | `422 rule_rejected` | A rule (or a referee, or your `room.host` handler) refused the move | Show `err.message` ("Not your turn") |
 | `400 rule_error` | A rulebook expression failed inside MongoDB; nothing changed | Fix the rule (Studio → 📜 Game Rules → Run in MongoDB) |
 | `429` | Rate limited | Back off; you're writing too often |
