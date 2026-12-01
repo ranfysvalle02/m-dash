@@ -55,6 +55,8 @@ room.host(async (action, { state, callerId, reject }) => {
 await room.dispatch({ type: "deal" });
 ```
 
+Every player registers the same `room.host(...)` handler. Dispatched actions are queued on the server, so they survive reconnects, and if the host's tab disappears the next player takes over within `MDASH_HOST_STALE` (15 s) and carries on with the queue. Skip the menu screens entirely with `mDash.ui.lobby(el, { mode: "blackjack", writePolicy: "host", solo: true, onEnter(room) { … } })`; [Neon Blackjack](./starters/blackjack.html) shows both.
+
 ### Blind Vault quick reference
 
 | Helper | What it does (invisible to all browsers, even the host) |

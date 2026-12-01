@@ -40,6 +40,8 @@ pub struct Config {
     pub verify_cache_ttl: Duration,
     pub admin_cache_ttl: Duration,
     pub room_ttl: Duration,
+    /// A host whose heartbeat is older than this can be replaced by another member.
+    pub host_stale: Duration,
     pub chat_room_ttl: Duration,
     pub chat_global_ttl: Duration,
     pub metrics_token: String,
@@ -69,6 +71,8 @@ pub struct Config {
     /// In-game AI calls per day across all games / per game.
     pub ai_daily_cap: u32,
     pub ai_app_daily_cap: u32,
+    /// Publishable key of the game behind the public `/demo` page (off when unset).
+    pub demo_app_key: Option<String>,
     pub instance_id: String,
 }
 
@@ -94,6 +98,7 @@ impl Config {
         let verify_cache_ttl = parse_duration_env("MDASH_VERIFY_CACHE_TTL", 60);
         let admin_cache_ttl = parse_duration_env("MDASH_ADMIN_CACHE_TTL", 10);
         let room_ttl = parse_duration_env("MDASH_ROOM_TTL", 30 * 60);
+        let host_stale = parse_duration_env("MDASH_HOST_STALE", 15);
         let chat_room_ttl = parse_duration_env("MDASH_CHAT_ROOM_TTL", 24 * 3600);
         let chat_global_ttl = parse_duration_env("MDASH_CHAT_GLOBAL_TTL", 168 * 3600);
         let metrics_token = std::env::var("MDASH_METRICS_TOKEN").unwrap_or_default();
@@ -190,6 +195,10 @@ impl Config {
             .unwrap_or_else(|| vibe_model.clone());
         let ai_daily_cap = cap("MDASH_AI_DAILY_CAP", 5_000);
         let ai_app_daily_cap = cap("MDASH_AI_APP_DAILY_CAP", 300);
+        let demo_app_key = std::env::var("MDASH_DEMO_APP_KEY")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
         let instance_id = format!("dash-{:04x}", rand::random::<u16>());
 
         Self {
@@ -202,6 +211,7 @@ impl Config {
             verify_cache_ttl,
             admin_cache_ttl,
             room_ttl,
+            host_stale,
             chat_room_ttl,
             chat_global_ttl,
             metrics_token,
@@ -222,6 +232,7 @@ impl Config {
             ai_model,
             ai_daily_cap,
             ai_app_daily_cap,
+            demo_app_key,
             instance_id,
         }
     }

@@ -50,7 +50,7 @@ Recommended:
 | `GEMINI_API_KEY` | from Google AI Studio (secret) | Enables Studio → ✨ Vibe Code and in-game `mDash.ai.ask`. Never sent to browsers |
 | `RUST_LOG` | `info` | Request logs are JSON lines |
 
-Optional (defaults are fine): `MSTASH_PUBLIC_URL` (the m-stash URL browsers use, if different from `MSTASH_API_URL`), `MDASH_ALLOWED_ORIGINS` (CORS, default `*`; per-game origins are still enforced by m-stash), `MDASH_WASM_CONCURRENCY`, `MDASH_WASM_FUEL`, `MDASH_VIBE_MODEL`, `MDASH_VIBE_JUDGE_MODEL`, `MDASH_AI_MODEL`, `MDASH_AI_APP_DAILY_CAP` / `MDASH_AI_DAILY_CAP` (in-game AI quotas, default 300 per game and 5,000 overall per day), `MDASH_STREAM_*`, TTLs. The full list is in the README's *Configuration & Safety Caps* table and [`.env.example`](./.env.example).
+Optional (defaults are fine): `MSTASH_PUBLIC_URL` (the m-stash URL browsers use, if different from `MSTASH_API_URL`), `MDASH_ALLOWED_ORIGINS` (CORS, default `*`; per-game origins are still enforced by m-stash), `MDASH_WASM_CONCURRENCY`, `MDASH_WASM_FUEL`, `MDASH_VIBE_MODEL`, `MDASH_VIBE_JUDGE_MODEL`, `MDASH_AI_MODEL`, `MDASH_AI_APP_DAILY_CAP` / `MDASH_AI_DAILY_CAP` (in-game AI quotas, default 300 per game and 5,000 overall per day), `MDASH_HOST_STALE` (host takeover, default 15 s), `MDASH_DEMO_APP_KEY` (see *The public demo*), `MDASH_STREAM_*`, TTLs. The full list is in the README's *Configuration & Safety Caps* table and [`.env.example`](./.env.example).
 
 `.env` is for local runs only. It is git-ignored; never commit it. In Docker, Render injects the environment and `.env` is not read.
 
@@ -94,6 +94,15 @@ m-dash holds no identity of its own: builders and players are m-stash accounts, 
 - `MSTASH_API_URL` must reach m-stash's `/healthz`, or `/readyz` reports `mstash_unreachable`.
 - Player logins from a browser are allowed only from a game's **allowed origins** in m-stash. Studio manages these: hosting a site adds `https://<id>.play.m-dash.dev`, deleting it removes it, and **▶ Play** on a starter adds `https://m-dash.dev`.
 
+### The public demo (`/demo`)
+
+`https://m-dash.dev/demo` shows two players at one Blackjack table, side by side, with no sign-up. To turn it on:
+
+1. In Studio, create a game for it (for example "m-dash demo") and press **▶ Play** on Neon Blackjack once. That allows `https://m-dash.dev` for its player logins.
+2. Set `MDASH_DEMO_APP_KEY` to that game's `pk_…` on the Render service and redeploy.
+
+Visitors play as guests of that game. Its rooms, players, and boards are ordinary game data, so keep it separate from games you care about.
+
 ## 5. Verify a deploy
 
 ```bash
@@ -109,6 +118,7 @@ Then in a browser:
 2. **Starter Games → 🚀 Host** on Tic-Tac-Toe. It opens `https://<id>.play.m-dash.dev/` with a valid certificate.
 3. **Play as guest**, create a room, and open the invite link in a second browser. Moves show up live on both.
 4. Tap your profile chip, pick a new avatar and name, and save. The other browser shows the change live, which exercises profiles, propagation, and the change streams.
+5. Open `https://m-dash.dev/demo`, press **＋ Private room** on Player 1, deal a hand, then close Player 1's pane with the browser's devtools (or just wait in another tab). Within about 20 seconds Player 2 becomes host and the hand finishes.
 5. Optional: **✨ Vibe Code** a small game (needs `GEMINI_API_KEY`).
 
 Startup log lines worth knowing:

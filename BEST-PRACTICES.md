@@ -31,7 +31,22 @@ What `room.sync()` does under the hood (if you prefer wiring it manually):
 
 ## 3. Shareable rooms
 
-Every starter opens on a lobby with ⚡ **Quick match**, ＋ **Private room**, and **join by code**. Put private rooms in the URL so the address bar *is* the invite link:
+Every starter opens on a lobby with ⚡ **Quick match**, ＋ **Private room**, and **join by code**. The fastest way to get one is the drop-in lobby:
+
+```js
+const lobby = mDash.ui.lobby(document.getElementById("lobby"), {
+  title: "Pick a table", mode: "blackjack", maxPlayers: 4, writePolicy: "host", solo: true,
+  onEnter(room) {
+    showGame(room);                                        // the lobby hides itself
+    gameEl.prepend(mDash.ui.invite(room));                 // link + Copy, for private rooms
+    const stop = room.sync(render);
+    return () => { stop(); hideGame(); };                  // runs on lobby.leave() / sign-out
+  },
+});
+leaveButton.onclick = () => lobby.leave();                 // back to the lobby; lobby.again() replays
+```
+
+It handles guest sign-in (and email sign-in), the profile editor, `?room=` invites, and Studio's two-player preview. Theme it with `--mdash-accent`, `--mdash-accent-2`, `--mdash-panel`, `--mdash-line`, `--mdash-text`, and `--mdash-muted`. To build your own instead, put private rooms in the URL so the address bar *is* the invite link:
 
 ```js
 const room = await mDash.rooms.create({ mode: "duel", visibility: "private" });
@@ -45,6 +60,16 @@ const invited = await mDash.rooms.joinInvite();   // null when there is no ?room
 `room.leave()` removes `?room=` again, and `mDash.rooms.clearInvite()` does it by hand.
 
 **Test both seats at once.** Studio → Starter Games → **👥 2-Player Preview** shows two players side by side. Each pane loads your page with `?mdash_player=1` or `2`, which gives it its own player even though both panes share a tab. Your own games get the same isolation for free, as long as they keep identity in `mDash.auth` instead of their own storage keys. When `mDash.player` is set, skip the sign-in screen and call `mDash.auth.guest()` right away.
+
+### Hosts that leave (or vanish)
+
+In `host` rooms the host's tab runs the rules, so a host that closes the tab, crashes, or loses wifi used to freeze the table. Now:
+
+- **Every player registers the same rules** with `room.host(rules)`. Only the current host's copy runs.
+- **`room.dispatch(action)` is durable.** The action is stored on the server first, then handed to the host in arrival order. A reconnect never loses it, and the sender's promise resolves with what the rules returned (or rejects with `reject("Not your turn")`'s message).
+- **The host heartbeats; the next player watches.** If the heartbeat goes quiet for `MDASH_HOST_STALE` (15 s by default), the next player in join order becomes host, picks up the waiting actions, and keeps going. The old host keeps their seat and plays on as a guest if they come back.
+- **Resume a stalled turn** on `room.on("host.changed", ({ previousHostId }) => …)`. Blackjack stands the vanished host's hand so the table never waits on someone who left.
+- Across a takeover an action can run twice (the old host may have applied it just before vanishing). Turn checks like `callerSeat !== state.turn` absorb that; for anything else, record `ctx.intentId` in state and skip repeats.
 
 ## 4. Writing state (in `any` or `host` rooms)
 

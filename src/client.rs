@@ -420,7 +420,106 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
     const ch = `room:${code}`;
     const subReady = subscribe(ch).catch(() => {});
     let hostHandler = null;
-    let hostQueue = Promise.resolve();
+    let draining = null;
+    let pulseTimer = null;
+    let syncing = 0;
+    let pendingDispatches = 0;
+    const PULSE_MS = 5000;
+    let lastHostId = roomData.hostId || null;
+
+    // Every source of a host change (pulse, sync, a fetched snapshot) funnels
+    // through here, so "host.changed" fires exactly once per change.
+    function noteHost(hostId) {
+      if (!hostId || hostId === lastHostId) return;
+      const previousHostId = lastHostId;
+      lastHostId = hostId;
+      emit(`${ch}:host.changed`, { hostId, previousHostId });
+    }
+
+    function memberAt(uid) {
+      const members = Array.isArray(room.members) ? room.members : [];
+      const seat = members.findIndex((m) => m.userId === uid);
+      return { seat, member: seat >= 0 ? members[seat] : null, members };
+    }
+
+    async function runHandler(action, callerId, intentId = null) {
+      const { seat, member, members } = memberAt(callerId);
+      const reject = (msg, errCode = "rule_rejected") => {
+        const e = new Error(msg || "Rejected");
+        e.code = errCode;
+        throw e;
+      };
+      return await hostHandler(action, {
+        room,
+        state: room.state,
+        callerId,
+        caller: member,
+        callerSeat: seat,
+        members,
+        intentId,
+        reject,
+      });
+    }
+
+    // Claims and runs waiting actions one at a time while this tab is the host.
+    function drainIntents() {
+      if (draining || !hostHandler) return draining;
+      draining = (async () => {
+        try {
+          await ensureSelfUid().catch(() => null);
+          while (hostHandler && selfUid && room.hostId === selfUid) {
+            const { intent } = await request("POST", `/v1/rooms/${code}/intents/next`);
+            if (!intent) break;
+            let outcome;
+            try {
+              const result = await runHandler(intent.action, intent.from, intent.id);
+              outcome = { ok: true, result: result ?? null };
+            } catch (err) {
+              outcome = { ok: false, error: err?.message || "Action rejected", code: err?.code || "rule_rejected" };
+            }
+            await request("POST", `/v1/rooms/${code}/intents/${encodeURIComponent(intent.id)}/done`, outcome).catch(() => {});
+          }
+        } catch {
+          // Lost the host role or the connection; the next pulse or nudge retries.
+        } finally {
+          draining = null;
+        }
+      })();
+      return draining;
+    }
+
+    function wantsPulse() {
+      return Boolean(hostHandler) || ((syncing > 0) && room.writePolicy === "host");
+    }
+
+    // Host: heartbeat. Next-in-line member or anyone waiting on the host: takeover check.
+    async function pulseOnce() {
+      const uid = selfUid || (await ensureSelfUid().catch(() => null));
+      if (!uid) return;
+      const members = Array.isArray(room.members) ? room.members : [];
+      const nextInLine = members.find((m) => m.userId !== room.hostId);
+      const isHost = room.hostId === uid;
+      if (!isHost && nextInLine?.userId !== uid && pendingDispatches === 0) return;
+      const res = await request("POST", `/v1/rooms/${code}/pulse`);
+      if (res.hostId) {
+        room.hostId = res.hostId;
+        noteHost(res.hostId);
+      }
+      if (res.isHost && res.pending > 0) drainIntents();
+    }
+
+    function startPulse() {
+      if (pulseTimer || !wantsPulse()) return;
+      pulseOnce().catch(() => {});
+      pulseTimer = setInterval(() => pulseOnce().catch(() => {}), PULSE_MS);
+    }
+
+    function maybeStopPulse() {
+      if (pulseTimer && !wantsPulse()) {
+        clearInterval(pulseTimer);
+        pulseTimer = null;
+      }
+    }
 
     function applyDoc(doc) {
       if (!doc || (doc.code && doc.code !== code)) return false;
@@ -428,6 +527,7 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
         return false;
       }
       Object.assign(room, doc);
+      noteHost(room.hostId);
       return true;
     }
 
@@ -454,6 +554,11 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
         };
         const offState = room.on("state", notify);
         const offClosed = room.on("room.closed", notify);
+        const offHost = room.on("host.changed", () => {
+          if (!stopped && typeof onChange === "function") onChange(room);
+        });
+        syncing++;
+        startPulse();
         const refresh = () => {
           if (stopped) return Promise.resolve(room);
           return request("GET", `/v1/rooms/${encodeURIComponent(code)}`).then(notify).then(() => room).catch(() => room);
@@ -472,10 +577,14 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
           return room;
         })();
         const stop = () => {
+          if (stopped) return;
           stopped = true;
           offState();
           offClosed();
+          offHost();
           offResync();
+          syncing--;
+          maybeStopPulse();
           globalThis.document?.removeEventListener?.("visibilitychange", onVisible);
         };
         stop.ready = ready;
@@ -537,111 +646,85 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
         room.vault.run([{ op: "roll", sides, count, to }], { ifVersion }),
       patch: (set, { status, ifVersion } = {}) =>
         room.vault.run([{ op: "patch", set, status }], { ifVersion }),
-      /** Registers a host-authority handler for room.dispatch(action) intents from any player. */
+      /**
+       * Registers the host's game logic. Actions from room.dispatch are stored on
+       * the server and handed to whoever hosts, in arrival order, so they survive
+       * reconnects and host takeovers. Every player should register the same
+       * handler: if the host vanishes, the next one picks up where it left off.
+       */
       host(handler) {
         hostHandler = handler;
         ensureSelfUid().catch(() => null);
-        const off = room.on("mdash.intent", (ev) => {
-          const payload = ev && ev.data;
-          if (!payload || !payload.reqId) return;
-          if (!selfUid || room.hostId !== selfUid) return;
-          const callerId = ev.from;
-          hostQueue = hostQueue.then(async () => {
-            if (!selfUid || room.hostId !== selfUid) return;
-            const callerSeat = Array.isArray(room.members)
-              ? room.members.findIndex((m) => m.userId === callerId)
-              : -1;
-            const caller = callerSeat >= 0 ? room.members[callerSeat] : null;
-            const reject = (msg) => {
-              const e = new Error(msg || "Rejected");
-              e.code = "rule_rejected";
-              throw e;
-            };
-            try {
-              const result = await handler(payload.action, {
-                room,
-                state: room.state,
-                callerId,
-                caller,
-                callerSeat,
-                members: room.members || [],
-                reject,
-              });
-              await room.broadcast("mdash.intent_reply", { reqId: payload.reqId, ok: true, result: result ?? null });
-            } catch (err) {
-              await room.broadcast("mdash.intent_reply", {
-                reqId: payload.reqId,
-                ok: false,
-                code: err?.code || "rule_rejected",
-                error: err?.message || "Action rejected",
-              }).catch(() => {});
-            }
-          });
+        const offNudge = room.on("mdash.intent", () => drainIntents());
+        const offState = room.on("state", (doc) => {
+          if (doc && doc.hostId && doc.hostId === selfUid) drainIntents();
         });
+        startPulse();
+        drainIntents();
         return () => {
           if (hostHandler === handler) hostHandler = null;
-          off();
+          offNudge();
+          offState();
+          maybeStopPulse();
         };
       },
-      /** Sends an intent to the room host (runs locally if you are the host). */
-      async dispatch(action, { timeoutMs = 8000 } = {}) {
+      /**
+       * Sends an action to the host and resolves with what the host's handler
+       * returned (or rejects with its error). Runs locally when you are the host.
+       */
+      async dispatch(action, { timeoutMs = 30000 } = {}) {
         await subReady;
         const uid = await ensureSelfUid();
         if (uid && room.hostId === uid && hostHandler) {
-          const callerSeat = Array.isArray(room.members)
-            ? room.members.findIndex((m) => m.userId === uid)
-            : 0;
-          const caller = callerSeat >= 0 ? room.members[callerSeat] : null;
-          const reject = (msg) => {
-            const e = new Error(msg || "Rejected");
-            e.code = "rule_rejected";
-            throw e;
-          };
-          return await hostHandler(action, {
-            room,
-            state: room.state,
-            callerId: uid,
-            caller,
-            callerSeat,
-            members: room.members || [],
-            reject,
-          });
+          return await runHandler(action, uid);
         }
-        const reqId = (globalThis.crypto && crypto.randomUUID)
-          ? crypto.randomUUID()
-          : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-        return new Promise((resolve, reject) => {
+        const { id } = await request("POST", `/v1/rooms/${code}/intents`, { action, timeoutMs });
+        return await new Promise((resolve, reject) => {
           let settled = false;
-          const timer = setTimeout(() => {
+          let polls = 0;
+          const finish = (fn, value) => {
             if (settled) return;
             settled = true;
+            clearInterval(timer);
             off();
-            const e = new Error("Host did not respond in time");
-            e.code = "host_timeout";
-            reject(e);
-          }, timeoutMs);
-          const off = room.on("mdash.intent_reply", (ev) => {
-            const p = ev && ev.data;
-            if (!p || p.reqId !== reqId || ev.from !== room.hostId) return;
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            off();
-            if (p.ok) resolve(p.result);
-            else {
-              const e = new Error(p.error || "Action rejected");
-              e.code = p.code || "rule_rejected";
-              reject(e);
+            pendingDispatches--;
+            fn(value);
+          };
+          const check = async () => {
+            try {
+              const res = await request("GET", `/v1/rooms/${code}/intents/${encodeURIComponent(id)}`);
+              if (res.status === "done") {
+                if (res.ok) finish(resolve, res.result ?? undefined);
+                else {
+                  const e = new Error(res.error || "Action rejected");
+                  e.code = res.code || "rule_rejected";
+                  finish(reject, e);
+                }
+              } else if (res.status === "expired") {
+                const e = new Error("The host did not respond in time");
+                e.code = "host_timeout";
+                finish(reject, e);
+              }
+            } catch (err) {
+              if (err.status === 401 || err.status === 403 || err.status === 404) finish(reject, err);
             }
+          };
+          pendingDispatches++;
+          const off = room.on("mdash.intent_done", (ev) => {
+            if (ev && ev.data && ev.data.id === id) check();
           });
-          room.broadcast("mdash.intent", { reqId, action }).catch((err) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            off();
-            reject(err);
-          });
+          // Fallback polling; every few polls also check whether the host went silent.
+          const timer = setInterval(() => {
+            polls++;
+            check();
+            if (polls % 3 === 0) pulseOnce().catch(() => {});
+          }, 2000);
+          setTimeout(() => check(), timeoutMs + 500);
         });
+      },
+      /** Host only: removes a player from the room. */
+      kick(userId) {
+        return request("POST", `/v1/rooms/${code}/kick`, { userId });
       },
       async act(action, { ifVersion } = {}) {
         const res = await request("POST", `/v1/rooms/${code}/action`, { action, ifVersion });
@@ -672,6 +755,9 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
       },
       leave() {
         activeSubs.delete(ch);
+        hostHandler = null;
+        syncing = 0;
+        maybeStopPulse();
         if (invitedCode() === code) clearInvite();
         return request("POST", `/v1/rooms/${code}/leave`);
       },
@@ -679,7 +765,7 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
     return room;
   }
 
-  return {
+  const api = {
     appKey: app,
     dashUrl: base,
     stash,
@@ -781,6 +867,319 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
       of: (player) => (isAvatar(player?.avatar) ? player.avatar : avatarFor(player?.userId ?? player?.uid)),
     },
   };
+  api.ui.profileButton = (opts) => profileButton(opts);
+  api.ui.invite = (room) => inviteBar(room);
+  api.ui.lobby = (container, opts) => createLobby(container, opts);
+  return api;
+
+  // ---- Drop-in UI: lobby, profile editor, invite bar ------------------------
+  // Plain DOM with a small injected stylesheet (works under hosted-game CSPs).
+  // Every player-supplied string is inserted as text, never HTML. Theme with
+  // CSS variables: --mdash-accent, --mdash-bg, --mdash-panel, --mdash-text.
+  function el(tag, props = {}, ...children) {
+    const node = globalThis.document.createElement(tag);
+    for (const [key, value] of Object.entries(props)) {
+      if (value == null || value === false) continue;
+      if (key === "class") node.className = value;
+      else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+      else if (key in node && key !== "list") node[key] = value;
+      else node.setAttribute(key, value === true ? "" : value);
+    }
+    node.append(...children.flat().filter((c) => c != null && c !== false));
+    return node;
+  }
+
+  function injectStyles() {
+    const doc = globalThis.document;
+    if (doc.getElementById("mdash-ui-style")) return;
+    doc.head.append(el("style", { id: "mdash-ui-style", textContent: `
+.mdash-ui{--a:var(--mdash-accent,#00ed64);--b:var(--mdash-accent-2,#22d3ee);--p:var(--mdash-panel,rgba(255,255,255,.045));--l:var(--mdash-line,rgba(255,255,255,.1));--t:var(--mdash-text,#eef1f7);--m:var(--mdash-muted,#8b93a7);color:var(--t);font:inherit;display:grid;gap:14px}
+.mdash-ui *{box-sizing:border-box}
+.mdash-card{background:var(--p);border:1px solid var(--l);border-radius:18px;padding:20px;display:grid;gap:12px}
+.mdash-ui h2{margin:0;font-size:22px;letter-spacing:-.02em}
+.mdash-ui button,.mdash-dialog button{font:inherit;cursor:pointer;border-radius:12px;border:1px solid var(--l,rgba(255,255,255,.1));background:transparent;color:inherit;padding:11px 15px}
+.mdash-ui button:disabled{opacity:.45;cursor:default}
+.mdash-ui .mdash-primary,.mdash-dialog .mdash-primary{border:0;font-weight:700;color:#06120b;background:linear-gradient(135deg,var(--a,#00ed64),var(--b,#22d3ee))}
+.mdash-ui input,.mdash-dialog input{font:inherit;width:100%;padding:11px 13px;border-radius:12px;border:1px solid var(--l,rgba(255,255,255,.1));background:rgba(0,0,0,.3);color:inherit}
+.mdash-row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.mdash-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.mdash-join{display:flex;gap:8px}.mdash-join input{text-transform:uppercase;letter-spacing:.2em}
+.mdash-status{min-height:22px;color:var(--m);font-size:14px}.mdash-status[data-tone=bad]{color:#ff6b8b}.mdash-status[data-tone=good]{color:var(--a)}
+.mdash-chip{display:inline-flex;align-items:center;gap:8px;padding:4px 12px 4px 4px!important;border-radius:999px!important;font-size:13px;background:var(--p,rgba(255,255,255,.05))}
+.mdash-link{border:0!important;padding:0!important;background:none!important;color:var(--m)!important;text-decoration:underline;font-size:13px}
+.mdash-invite{display:grid;gap:8px;padding:12px;border:1px dashed var(--l,rgba(255,255,255,.15));border-radius:14px;font-size:13px}
+.mdash-invite .mdash-row{flex-wrap:nowrap}.mdash-invite input{font-size:13px}
+.mdash-dialog{position:fixed;inset:0;z-index:2147483000;display:grid;place-items:center;padding:16px;background:rgba(0,0,0,.6);color:#eef1f7;font:15px/1.5 system-ui,sans-serif}
+.mdash-dialog>div{width:min(420px,100%);background:#10141c;border:1px solid rgba(255,255,255,.12);border-radius:18px;padding:20px;display:grid;gap:12px}
+.mdash-avatars{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.mdash-avatars button{padding:4px;border-radius:50%;line-height:0}.mdash-avatars button[aria-pressed=true]{box-shadow:0 0 0 2px var(--b,#22d3ee)}
+.mdash-avatars img{width:100%;height:auto}
+.mdash-ui [hidden],.mdash-dialog [hidden]{display:none!important}` }));
+  }
+
+  /** A button showing the signed-in player; clicking it edits name and avatar. */
+  function profileButton({ onChange } = {}) {
+    injectStyles();
+    const button = el("button", { type: "button", class: "mdash-chip", hidden: true, "aria-label": "Edit your profile" });
+    let card = null;
+    const draw = () => {
+      button.replaceChildren(...(card ? [avatarNode(card, 22), card.displayName || card.username] : []));
+      button.hidden = !card;
+    };
+    button.refresh = async () => {
+      try {
+        card = await myProfile();
+      } catch {
+        card = null;
+      }
+      draw();
+      return card;
+    };
+    button.addEventListener("click", () => {
+      if (!card) return;
+      let picked = card.avatar;
+      const name = el("input", { maxLength: 24, value: card.displayName || "", "aria-label": "Display name" });
+      const grid = el("div", { class: "mdash-avatars", role: "radiogroup", "aria-label": "Avatar" });
+      const note = el("div", { class: "mdash-status" });
+      const shuffle = () => {
+        const options = [picked, ...Array.from({ length: 7 }, (_, i) => randomAvatar(AVATAR_STYLES[i % AVATAR_STYLES.length]))];
+        grid.replaceChildren(...options.map((code) => {
+          const pick = el("button", { type: "button", "aria-pressed": String(code === picked) }, avatarNode({ avatar: code }, 48));
+          pick.addEventListener("click", () => {
+            picked = code;
+            grid.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(b === pick)));
+          });
+          return pick;
+        }));
+      };
+      const close = () => dialog.remove();
+      const save = el("button", { type: "button", class: "mdash-primary" }, "Save");
+      save.addEventListener("click", async () => {
+        save.disabled = true;
+        try {
+          card = (await request("PATCH", "/v1/profiles/me", { displayName: name.value, avatar: picked })).profile;
+          draw();
+          close();
+          onChange?.(card);
+        } catch (err) {
+          note.dataset.tone = "bad";
+          note.textContent = err.message;
+          save.disabled = false;
+        }
+      });
+      const dialog = el("div", { class: "mdash-dialog", role: "dialog", "aria-label": "Your player card", onclick: (e) => e.target === dialog && close() },
+        el("div", {},
+          el("strong", {}, "Your player card"),
+          name,
+          el("div", { class: "mdash-row", style: "justify-content:space-between" },
+            el("span", { style: "opacity:.7;font-size:13px" }, "Pick an avatar"),
+            el("button", { type: "button", onclick: shuffle }, "Shuffle")),
+          grid,
+          note,
+          el("div", { class: "mdash-row" }, save, el("button", { type: "button", onclick: close }, "Cancel"))));
+      shuffle();
+      globalThis.document.body.append(dialog);
+      name.focus();
+    });
+    return button;
+  }
+
+  /** "Invite friends" panel with the room's link and a Copy button. */
+  function inviteBar(room) {
+    injectStyles();
+    const link = el("input", { readOnly: true, value: room.inviteUrl(), "aria-label": "Invite link" });
+    const copy = el("button", { type: "button" }, "Copy");
+    copy.addEventListener("click", async () => {
+      try {
+        await globalThis.navigator.clipboard.writeText(link.value);
+        copy.textContent = "Copied!";
+        setTimeout(() => (copy.textContent = "Copy"), 1500);
+      } catch {
+        link.select();
+      }
+    });
+    const code = el("strong", { style: "letter-spacing:.15em" }, room.code);
+    return el("div", { class: "mdash-ui mdash-invite" }, el("span", {}, "Invite friends to room ", code, ":"), el("div", { class: "mdash-row" }, link, copy));
+  }
+
+  /**
+   * A complete lobby: guest sign-in (or email), profile button, quick match,
+   * private rooms, join by code, solo play, and invite links. Calls
+   * onEnter(room) when a room is ready; return a cleanup function from it.
+   */
+  function createLobby(container, opts = {}) {
+    injectStyles();
+    const {
+      title = "",
+      mode = "default",
+      maxPlayers = 2,
+      writePolicy,
+      initialState,
+      solo = false,
+      quickMatch = true,
+      privateRooms = true,
+      emailSignIn = true,
+      onEnter,
+      onLeave,
+      onSignOut,
+    } = opts;
+    let room = null;
+    let cleanup = null;
+    let busy = false;
+
+    const status = el("div", { class: "mdash-status", role: "status" });
+    const say = (text, tone = "") => {
+      status.textContent = text;
+      status.dataset.tone = tone;
+    };
+    const chip = profileButton();
+    const header = el("div", { class: "mdash-row", style: "justify-content:space-between" }, title ? el("h2", {}, title) : el("span"), chip);
+
+    const email = el("input", { type: "email", placeholder: "Email", autocomplete: "email", required: true });
+    const password = el("input", { type: "password", placeholder: "Password", autocomplete: "current-password", required: true });
+    const authCard = el("div", { class: "mdash-card", hidden: true },
+      el("button", { type: "button", class: "mdash-primary", onclick: () => signIn(() => auth.guest()) }, "Play as guest"),
+      emailSignIn
+        ? el("details", {},
+            el("summary", { style: "cursor:pointer;opacity:.75;font-size:14px" }, "Or sign in with an account"),
+            el("form", { style: "display:grid;gap:10px;margin-top:10px", onsubmit: (e) => {
+              e.preventDefault();
+              signIn(async () => {
+                await stash.login({ email: email.value.trim(), password: password.value });
+                return myProfile();
+              });
+            } }, email, password, el("button", { type: "submit" }, "Sign in")))
+        : null);
+
+    const code = el("input", { maxLength: 8, placeholder: "CODE", autocomplete: "off", "aria-label": "Room code" });
+    const roomCard = el("div", { class: "mdash-card", hidden: true },
+      el("div", { class: "mdash-grid" },
+        solo ? el("button", { type: "button", class: "mdash-primary", onclick: () => enter(() => api.rooms.create({ mode, visibility: "private", maxPlayers: 1, writePolicy, state: initialState })) }, "Play solo") : null,
+        quickMatch ? el("button", { type: "button", class: solo ? "" : "mdash-primary", onclick: () => enter(() => api.rooms.quickMatch({ mode, maxPlayers, writePolicy, initialState })) }, "⚡ Quick match") : null,
+        privateRooms ? el("button", { type: "button", onclick: () => enter(() => api.rooms.create({ mode, visibility: "private", maxPlayers, writePolicy, state: initialState })) }, "＋ Private room") : null),
+      privateRooms
+        ? el("form", { class: "mdash-join", onsubmit: (e) => {
+            e.preventDefault();
+            const value = code.value.trim().toUpperCase();
+            if (value) enter(() => api.rooms.join(value));
+          } }, code, el("button", { type: "submit" }, "Join"))
+        : null,
+      el("button", { type: "button", class: "mdash-link", onclick: () => signOut() }, "Sign out"));
+
+    const root = el("div", { class: "mdash-ui" }, header, authCard, roomCard, status);
+    container.replaceChildren(root);
+
+    function view(name) {
+      container.hidden = name === "game";
+      authCard.hidden = name !== "auth";
+      roomCard.hidden = name !== "rooms";
+    }
+
+    function fail(err) {
+      if (err && err.status === 401) return signOut("Your session expired. Sign in again.");
+      say(err?.message || String(err), "bad");
+    }
+
+    async function signIn(how) {
+      if (busy) return;
+      busy = true;
+      say("Signing in…");
+      try {
+        await how();
+        await chip.refresh();
+        say("");
+        await afterSignIn();
+      } catch (err) {
+        fail(err);
+      } finally {
+        busy = false;
+      }
+    }
+
+    async function afterSignIn() {
+      if (api.rooms.invitedCode()) return enter(() => api.rooms.joinInvite());
+      view("rooms");
+    }
+
+    async function enter(open) {
+      if (busy && room) return;
+      busy = true;
+      say("Connecting…");
+      try {
+        const next = await open();
+        await teardown();
+        room = next;
+        if (room.visibility === "private" && room.maxPlayers > 1) room.pinInvite();
+        else clearInvite();
+        say("");
+        view("game");
+        const result = await onEnter?.(room, lobby);
+        cleanup = typeof result === "function" ? result : null;
+      } catch (err) {
+        if (err && err.status === 401) return fail(err);
+        clearInvite();
+        view("rooms");
+        say(err && err.status === 404 ? "That room doesn't exist or has already finished." : err?.message || String(err), "bad");
+      } finally {
+        busy = false;
+      }
+    }
+
+    async function teardown() {
+      const old = room;
+      room = null;
+      try {
+        cleanup?.();
+      } catch {
+        // A game's cleanup must never strand the player in a dead room.
+      }
+      cleanup = null;
+      if (old) {
+        onLeave?.(old);
+        await old.leave().catch(() => {});
+      }
+    }
+
+    async function signOut(message = "") {
+      await teardown();
+      auth.signOut();
+      chip.hidden = true;
+      view("auth");
+      say(message);
+      onSignOut?.();
+    }
+
+    const lobby = {
+      element: root,
+      get room() {
+        return room;
+      },
+      /** Leaves the current room and shows the lobby again. */
+      async leave(message = "") {
+        await teardown();
+        clearInvite();
+        view("rooms");
+        say(message);
+      },
+      /** Leaves the current room and opens a new one like it (play again). */
+      async again() {
+        const last = room;
+        if (!last) return view("rooms");
+        if (last.visibility === "private") {
+          return enter(() => api.rooms.create({ mode, visibility: "private", maxPlayers: last.maxPlayers, writePolicy, state: initialState }));
+        }
+        return enter(() => api.rooms.quickMatch({ mode, maxPlayers, writePolicy, initialState }));
+      },
+      say,
+      signOut,
+      profileButton: chip,
+    };
+
+    // Resume a session, or skip the sign-in screen in Studio's two-player preview.
+    if (stash?.token || api.player) signIn(() => auth.guest());
+    else view("auth");
+    return lobby;
+  }
 }"##;
 
 const EMBED_WRAPPER_TEMPLATE: &str = r#"// m-dash one-tag browser embed: wires BOTH window.mStash (identity + saves)
@@ -1388,7 +1787,45 @@ export interface HostIntentContext<TState = Record<string, unknown>> {
   caller: RoomMember | null;
   callerSeat: number;
   members: RoomMember[];
-  reject(message?: string): never;
+  /** Server id of a dispatched action (null when the host acted locally); use it to dedupe after a takeover. */
+  intentId: string | null;
+  /** Refuse the action; the sender's dispatch rejects with this message and code. */
+  reject(message?: string, code?: string): never;
+}
+
+export interface HostChangedEvent {
+  hostId: string;
+  /** Who hosted before: they left, or went silent and were replaced. */
+  previousHostId: string | null;
+}
+
+export interface LobbyOptions<TState = Record<string, unknown>> {
+  title?: string;
+  mode?: string;
+  maxPlayers?: number;
+  writePolicy?: "any" | "host";
+  initialState?: TState;
+  /** Show "Play solo" (a private one-seat room). */
+  solo?: boolean;
+  quickMatch?: boolean;
+  privateRooms?: boolean;
+  emailSignIn?: boolean;
+  /** Called with a ready room (the lobby hides itself). Return a cleanup function. */
+  onEnter?(room: DashRoom<TState>, lobby: Lobby<TState>): void | (() => void) | Promise<void | (() => void)>;
+  onLeave?(room: DashRoom<TState>): void;
+  onSignOut?(): void;
+}
+
+export interface Lobby<TState = Record<string, unknown>> {
+  element: HTMLElement;
+  readonly room: DashRoom<TState> | null;
+  /** Leaves the room and shows the lobby again. */
+  leave(message?: string): Promise<void>;
+  /** Leaves and opens a fresh room of the same kind (play again). */
+  again(): Promise<void>;
+  say(text: string, tone?: "" | "good" | "bad"): void;
+  signOut(message?: string): Promise<void>;
+  profileButton: HTMLButtonElement;
 }
 
 export interface RoomSyncHandle<TState = Record<string, unknown>> {
@@ -1476,7 +1913,11 @@ export interface DashRoom<TState = Record<string, unknown>> extends RoomData<TSt
     set: Record<string, unknown>,
     opts?: { status?: RoomStatus; ifVersion?: number }
   ): Promise<VaultResult<TState>>;
-  /** Listen-server authority: handles `room.dispatch(action)` intents when you are the host. */
+  /**
+   * Listen-server authority. Every player registers the same handler; whoever hosts runs it.
+   * Actions are queued on the server, so they survive reconnects, and if the host goes
+   * silent another member takes over automatically and continues the queue.
+   */
   host<TAction = Record<string, unknown>, TResult = unknown>(
     handler: (action: TAction, ctx: HostIntentContext<TState>) => TResult | Promise<TResult>
   ): () => void;
@@ -1484,7 +1925,11 @@ export interface DashRoom<TState = Record<string, unknown>> extends RoomData<TSt
   inviteUrl(): string;
   /** Puts ?room=CODE in the address bar and returns the invite link. */
   pinInvite(): string;
-  /** Sends an intent to the room host (runs locally if you are the host). */
+  /** Host only: removes a player from the room. */
+  kick(userId: string): Promise<RoomData<TState>>;
+  /** Fires when the host changes, including automatic takeovers. */
+  on(event: "host.changed", fn: (ev: HostChangedEvent) => void): () => void;
+  /** Sends an action to the host and resolves with the handler's return value (runs locally if you host). */
   dispatch<TAction = Record<string, unknown>, TResult = unknown>(
     action: TAction,
     opts?: { timeoutMs?: number }
@@ -1548,6 +1993,12 @@ export interface DashClient {
       player: { avatar?: string; userId?: string; displayName?: string; username?: string } | null | undefined,
       opts?: { size?: number; suffix?: string }
     ): HTMLSpanElement;
+    /** A complete lobby rendered into `container`: sign-in, profile, quick match, private rooms, invites. */
+    lobby<TState = Record<string, unknown>>(container: HTMLElement, opts?: LobbyOptions<TState>): Lobby<TState>;
+    /** The signed-in player's avatar + name; click to edit. Call `.refresh()` after sign-in. */
+    profileButton(opts?: { onChange?(profile: PlayerProfile): void }): HTMLButtonElement & { refresh(): Promise<PlayerProfile | null> };
+    /** An invite panel with the room's link and a Copy button. */
+    invite(room: DashRoom): HTMLDivElement;
   };
   boards: {
     configure(board: string, cfg: BoardConfigInput): Promise<Record<string, unknown>>;

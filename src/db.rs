@@ -207,9 +207,26 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
         )
         .await?;
 
-    // TTL-only collections: signal and broadcast buses, and vibe-coding jobs
-    // (24 h, they hold prompts and generated HTML) and daily quota counters.
-    for coll_name in ["signals", "ephemeral", "vibe_jobs", "vibe_usage"] {
+    // Host-authority intents, drained by the room host in arrival order.
+    db.collection::<Document>("room_intents")
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "appId": 1, "roomCode": 1, "status": 1, "createdAt": 1 })
+                .build(),
+        )
+        .await?;
+
+    // TTL-only collections: signal and broadcast buses, host heartbeats and
+    // intents (never change-streamed), vibe-coding jobs (24 h, they hold
+    // prompts and generated HTML), and daily quota counters.
+    for coll_name in [
+        "signals",
+        "ephemeral",
+        "room_heartbeats",
+        "room_intents",
+        "vibe_jobs",
+        "vibe_usage",
+    ] {
         db.collection::<Document>(coll_name)
             .create_index(
                 IndexModel::builder()

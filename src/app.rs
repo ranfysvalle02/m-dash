@@ -26,6 +26,7 @@ use crate::{
     config::{AppState, Config},
     db,
     error::ApiError,
+    host,
     hub::Hub,
     limits::RateLimiter,
     metrics::Metrics,
@@ -186,6 +187,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/mdash.d.ts", get(crate::client::get_mdash_dts))
         // Stateless Studio Control-Plane Bridge (relays to m-stash /v1/builder/*)
         .route("/play/{id}", get(starters::get_play_starter))
+        .route("/demo", get(starters::get_demo))
         .route("/v1/studio/apps/{id}/sites", get(sites::get_studio_sites))
         .route("/v1/studio/apps/{id}/vibe", post(vibe::post_studio_vibe))
         .route(
@@ -270,6 +272,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/rooms/{code}/kick", post(rooms::post_kick_room))
         .route("/v1/rooms/{code}/state", put(rooms::put_room_state))
         .route("/v1/rooms/{code}/vault", post(vault::post_room_vault))
+        // Host authority: heartbeats with takeover, and a durable intent queue
+        .route("/v1/rooms/{code}/pulse", post(host::post_pulse))
+        .route("/v1/rooms/{code}/intents", post(host::post_intent))
+        .route(
+            "/v1/rooms/{code}/intents/next",
+            post(host::post_next_intent),
+        )
+        .route("/v1/rooms/{code}/intents/{id}", get(host::get_intent))
+        .route(
+            "/v1/rooms/{code}/intents/{id}/done",
+            post(host::post_intent_done),
+        )
         .route("/v1/rooms/{code}/action", post(rooms::post_room_action))
         .route("/v1/rooms/{code}/status", post(rooms::post_room_status))
         // Chat

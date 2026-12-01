@@ -14,7 +14,9 @@
     :root {
       --bg: #070a0d; --felt: radial-gradient(circle at 50% 25%, rgba(0, 237, 100, 0.14), rgba(10, 20, 18, 0.92));
       --panel: rgba(255, 255, 255, 0.045); --line: rgba(255, 255, 255, 0.1);
-      --text: #eef1f7; --muted: #8b9bb0; --mint: #00ed64; --cyan: #22d3ee; --pink: #ff4fd8; --sun: #ffb547; --red: #ff5d6c;
+      --text: #eef1f7; --muted: #8b9bb0; --mint: #00ed64; --cyan: #22d3ee; --sun: #ffb547; --red: #ff5d6c;
+      /* The drop-in lobby picks these up. */
+      --mdash-accent: var(--mint); --mdash-accent-2: var(--cyan); --mdash-panel: var(--panel); --mdash-line: var(--line);
     }
     * { box-sizing: border-box; }
     body {
@@ -26,31 +28,22 @@
       color: var(--text); font: 15px/1.5 Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
     }
     .app { width: min(640px, 100%); display: grid; gap: 14px; }
-    .brand { display: flex; align-items: center; justify-content: space-between; color: var(--muted); font-size: 13px; }
+    .brand { color: var(--muted); font-size: 13px; }
     .brand b { color: var(--mint); font-weight: 600; }
     h1 {
       margin: 0; font-size: 28px; letter-spacing: -0.025em;
       background: linear-gradient(120deg, var(--mint), var(--cyan) 55%, #fff); -webkit-background-clip: text; background-clip: text; color: transparent;
     }
-    .card { background: var(--panel); border: 1px solid var(--line); border-radius: 20px; padding: 20px; backdrop-filter: blur(14px); }
+    .card { background: var(--panel); border: 1px solid var(--line); border-radius: 20px; padding: 20px; }
     .table { background: var(--felt); border-color: rgba(0, 237, 100, 0.22); display: grid; gap: 16px; }
     .status { min-height: 24px; color: var(--muted); font-size: 14px; }
     .status[data-tone="good"] { color: var(--mint); font-weight: 600; }
     .status[data-tone="warn"] { color: var(--sun); font-weight: 600; }
     .status[data-tone="bad"] { color: var(--red); font-weight: 600; }
-    button { font: inherit; cursor: pointer; border-radius: 12px; border: 1px solid var(--line); background: rgba(255,255,255,0.03); color: var(--text); padding: 10px 15px; transition: transform 0.1s, border-color 0.12s; }
-    button:hover:not(:disabled) { border-color: rgba(255,255,255,0.28); transform: translateY(-1px); }
-    button:disabled { opacity: 0.4; cursor: default; transform: none; }
+    button { font: inherit; cursor: pointer; border-radius: 12px; border: 1px solid var(--line); background: rgba(255,255,255,0.03); color: var(--text); padding: 10px 15px; }
+    button:disabled { opacity: 0.4; cursor: default; }
     .primary { border: 0; font-weight: 700; color: #05140c; background: linear-gradient(135deg, var(--mint), var(--cyan)); }
     .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-    input { font: inherit; width: 100%; padding: 11px 13px; border-radius: 12px; border: 1px solid var(--line); background: rgba(0, 0, 0, 0.35); color: var(--text); }
-    .lobby { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-    @media (max-width: 500px) { .lobby { grid-template-columns: 1fr; } }
-    .join { display: flex; gap: 8px; margin-top: 12px; }
-    .join input { text-transform: uppercase; letter-spacing: 0.2em; }
-    .share { display: grid; gap: 8px; padding: 12px; border: 1px dashed var(--line); border-radius: 14px; background: rgba(0,0,0,0.2); }
-    .share .row { flex-wrap: nowrap; }
-    .share input { flex: 1; font-size: 13px; }
     .zone { padding: 14px; border-radius: 16px; border: 1px solid rgba(255,255,255,0.08); background: rgba(0,0,0,0.24); }
     .zone.active { border-color: var(--mint); box-shadow: 0 0 0 1px rgba(0,237,100,0.28); }
     .zone-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; font-size: 13px; }
@@ -62,8 +55,7 @@
     }
     .playing-card.red { color: #dc2626; }
     .playing-card.back {
-      background: linear-gradient(135deg, #102a3a, #0b1b24);
-      color: var(--cyan); border: 1px solid rgba(34,211,238,0.4);
+      background: linear-gradient(135deg, #102a3a, #0b1b24); color: var(--cyan); border: 1px solid rgba(34,211,238,0.4);
       align-items: center; justify-content: center; font-size: 20px;
     }
     .playing-card .suit { align-self: flex-end; font-size: 16px; line-height: 1; }
@@ -73,109 +65,44 @@
     .badge.lose { color: var(--red); border-color: rgba(255,93,108,0.4); background: rgba(255,93,108,0.12); }
     .badge.push { color: var(--sun); border-color: rgba(255,181,71,0.4); background: rgba(255,181,71,0.12); }
     .muted { color: var(--muted); font-size: 13px; }
-    .link { border: 0; padding: 0; background: none; color: var(--muted); text-decoration: underline; font-size: 13px; }
-    .me-chip { display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px 4px 4px; border-radius: 999px; font-size: 13px; background: var(--panel); }
-    .avatar { border-radius: 50%; vertical-align: middle; flex: none; }
-    .tag { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
-    .profile { display: grid; gap: 12px; }
-    .avatars { display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; }
-    @media (max-width: 420px) { .avatars { grid-template-columns: repeat(4, 1fr); } }
-    .avatars button { padding: 3px; border-radius: 50%; line-height: 0; }
-    .avatars button[aria-pressed="true"] { border-color: var(--cyan); box-shadow: 0 0 0 2px var(--cyan); }
-    .avatars img { width: 100%; height: auto; }
     details { color: var(--muted); font-size: 13px; }
-    details form { display: grid; gap: 10px; margin-top: 12px; }
     [hidden] { display: none !important; }
   </style>
 </head>
 <body>
   <main class="app">
-    <div class="brand"><span><b>m-dash</b> starter · blind vault</span><button class="me-chip" id="who" type="button" hidden aria-label="Edit your profile"></button></div>
+    <div class="brand"><b>m-dash</b> starter · blind vault · bot dealer</div>
     <h1>Neon Blackjack · AI Dealer</h1>
 
     <section class="card" id="setup" hidden>
       <p><strong>Needs an m-dash game key.</strong> Open this starter from <em>m-dash Studio → Starter Games</em>, or fill in <code>__MDASH_URL__</code> and <code>__APP_KEY__</code>.</p>
     </section>
 
-    <section class="card" id="auth" hidden>
-      <p class="status" id="authNote">One click gives you a guest seat. The 52-card shoe and dealer hole card stay sealed on the server—zero WASM needed.</p>
-      <button class="primary" id="guest">Play as guest</button>
-      <details>
-        <summary>Or sign in with an existing account</summary>
-        <form id="loginForm">
-          <input id="email" type="email" placeholder="Email" required autocomplete="email" />
-          <input id="pw" type="password" placeholder="Password" required autocomplete="current-password" />
-          <button type="submit">Sign in</button>
-        </form>
-      </details>
-    </section>
-
-    <section class="card profile" id="profile" hidden>
-      <strong>Your player card</strong>
-      <input id="displayName" maxlength="24" placeholder="Display name (1–24 chars)" />
-      <div class="row" style="justify-content:space-between">
-        <span class="muted">Pick an avatar</span>
-        <button id="shuffleAvatar" type="button">Shuffle</button>
-      </div>
-      <div class="avatars" id="avatarGrid" role="radiogroup" aria-label="Choose an avatar"></div>
-      <p class="status" id="profileStatus" hidden></p>
-      <div class="row">
-        <button class="primary" id="saveProfile" type="button">Save</button>
-        <button id="cancelProfile" type="button">Back</button>
-      </div>
-    </section>
-
-    <section class="card" id="lobby" hidden>
-      <p class="status" id="lobbyStatus">Play solo against the AI Dealer, or host a table and invite friends.</p>
-      <div class="lobby">
-        <button class="primary" id="solo">🃏 Play solo vs AI Dealer</button>
-        <button id="create">＋ Host friends table</button>
-      </div>
-      <div style="margin-top:10px">
-        <button id="quick" style="width:100%">⚡ Quick match public table</button>
-      </div>
-      <form class="join" id="joinForm">
-        <input id="codeInput" maxlength="5" placeholder="CODE" aria-label="Table code" />
-        <button type="submit">Join</button>
-      </form>
-      <button class="link" id="signOut" type="button">Sign out</button>
-    </section>
+    <!-- mDash.ui.lobby renders sign-in, profile, solo / quick match / private tables, and invites here. -->
+    <div id="lobby"></div>
 
     <section class="card table" id="play" hidden>
-      <div class="share" id="share" hidden>
-        <span class="muted">Invite friends to table <strong id="roomCode"></strong>:</span>
-        <div class="row">
-          <input id="inviteUrl" readonly aria-label="Invite link" />
-          <button id="copyInvite" type="button">Copy</button>
-        </div>
-      </div>
-
+      <div id="invite"></div>
       <div class="zone">
-        <div class="zone-head">
-          <strong>🤖 AI Dealer</strong>
-          <span class="muted" id="dealerMeta">Ready</span>
-        </div>
+        <div class="zone-head"><strong>🤖 Dealer</strong><span class="muted" id="dealerMeta">Ready</span></div>
         <div class="cards" id="dealerCards"></div>
       </div>
-
       <div class="seats" id="seats"></div>
-
       <p class="status" id="status"></p>
-
-      <div class="row" id="controls">
+      <div class="row">
         <button class="primary" id="btnDeal" type="button">Deal ($10)</button>
         <button class="primary" id="btnHit" type="button" hidden>Hit</button>
         <button id="btnStand" type="button" hidden>Stand</button>
         <button id="btnRebuy" type="button" hidden>Rebuy ($100)</button>
         <button id="leave" type="button" style="margin-left:auto">Leave table</button>
       </div>
-
       <details>
-        <summary>How this works (100% browser JS + Server Blind Vault)</summary>
+        <summary>How this works (browser JS + the server's Blind Vault)</summary>
         <p class="muted" style="margin-top:8px">
-          • <code>room.vault.run([...])</code> shuffles the 52-card shoe and draws the dealer's face-down hole card inside MongoDB—not even the host's DevTools can see them.<br />
-          • <code>room.host(...)</code> + <code>room.dispatch(...)</code> lets guests click Hit/Stand while the host's browser runs the AI Dealer (<code>hits to 17</code>).<br />
-          • <code>room.sync()</code> handles live subscriptions, snapshot catch-up, and reconnects automatically.
+          • <code>mDash.ui.lobby()</code> is the whole sign-in, profile, and matchmaking UI.<br />
+          • <code>room.vault.run([...])</code> shuffles the shoe and draws the dealer's face-down card on the server. No browser can see them, not even the host's devtools.<br />
+          • <code>room.host(...)</code> runs the rules in the host's tab; <code>room.dispatch(...)</code> queues every Hit/Stand on the server, so if the host leaves, another player takes over and the hand goes on.<br />
+          • The dealer is a bot: plain code that hits to 17. No AI key involved.
         </p>
       </details>
     </section>
@@ -183,40 +110,136 @@
 
   <script>
     const MODE = "blackjack";
-    const INITIAL_STATE = {
-      phase: "betting",
-      round: 0,
-      turn: -1,
-      dealer: { cards: [], value: 0, busted: false },
-      players: {},
-    };
+    const BET = 10;
+    const INITIAL_STATE = { phase: "betting", round: 0, turn: -1, dealer: { cards: [], value: 0, busted: false }, players: {} };
     const SUIT_SYMBOL = { S: "♠", H: "♥", D: "♦", C: "♣" };
 
     const $ = (id) => document.getElementById(id);
-    const show = (id) => ["setup", "auth", "profile", "lobby", "play"].forEach((k) => ($(k).hidden = k !== id));
-    const setStatus = (el, msg, tone = "") => { el.textContent = msg; el.dataset.tone = tone; };
-
-    let me = null;
+    const setStatus = (msg, tone = "") => { $("status").textContent = msg; $("status").dataset.tone = tone; };
     let room = null;
-    let stopSync = null;
-    let stopHost = null;
-    let myProfile = null;
-    let avatarDraft = null;
-    let avatarChoices = [];
     let busy = false;
 
+    // ---- Rules (run by whoever hosts; the deck itself never leaves the server) ----
     function handValue(cards) {
       let total = 0, aces = 0;
       for (const c of cards || []) {
         const rank = String(c).slice(0, -1);
         if (rank === "A") { total += 11; aces++; }
-        else if (rank === "K" || rank === "Q" || rank === "J") total += 10;
+        else if ("KQJ".includes(rank)) total += 10;
         else total += Number(rank) || 0;
       }
       while (total > 21 && aces > 0) { total -= 10; aces--; }
       return total;
     }
 
+    const freshSeat = (chips = 100) => ({ chips, bet: 0, cards: [], value: 0, busted: false, blackjack: false, status: "waiting", outcome: null });
+
+    async function handleTableAction(action, { state, callerId, callerSeat, members, reject }) {
+      const s = structuredClone(state || INITIAL_STATE);
+      s.players = s.players || {};
+      s.players[callerId] = s.players[callerId] || freshSeat();
+      const kind = String(action?.type || "");
+
+      if (kind === "rebuy") {
+        if (s.phase === "playing") reject("Finish this hand before rebuying");
+        if (s.players[callerId].chips >= BET) reject("You still have chips");
+        s.players[callerId] = freshSeat();
+        return room.patch({ players: s.players });
+      }
+
+      if (kind === "deal") {
+        if (s.phase === "playing") reject("Finish the current hand first");
+        if (s.players[callerId].chips < BET) reject("Out of chips: rebuy first");
+        // Seat everyone with chips, then shuffle and deal, in one atomic vault call.
+        const seats = {};
+        for (const m of members) {
+          const prev = s.players[m.userId] || freshSeat();
+          seats[m.userId] = prev.chips >= BET
+            ? { ...freshSeat(prev.chips - BET), bet: BET, status: "playing" }
+            : { ...freshSeat(prev.chips), outcome: "broke" };
+        }
+        const steps = [
+          { op: "patch", set: { round: (s.round || 0) + 1, phase: "playing", turn: -1, players: seats, dealer: { cards: [], value: 0, busted: false } } },
+          { op: "shuffle", deck: "shoe" },
+          ...members.filter((m) => seats[m.userId].status === "playing")
+            .map((m) => ({ op: "draw", deck: "shoe", count: 2, to: `players.${m.userId}.cards` })),
+          { op: "draw", deck: "shoe", count: 1, to: "dealer.cards" },
+          { op: "drawHidden", deck: "shoe", key: "dealerHole" },
+        ];
+        const dealt = structuredClone((await room.vault.run(steps)).state);
+        for (const p of Object.values(dealt.players)) {
+          if (p.status !== "playing") continue;
+          p.value = handValue(p.cards);
+          p.blackjack = p.value === 21;
+          if (p.blackjack) p.status = "stand";
+        }
+        dealt.dealer.value = handValue(dealt.dealer.cards);
+        return advanceOrSettle(dealt, members);
+      }
+
+      if (s.phase !== "playing") reject("Click Deal to start a hand");
+      if (callerSeat !== s.turn) reject("Wait for your turn");
+      const p = s.players[callerId];
+      if (p.status !== "playing") reject("Your hand is already settled");
+
+      if (kind === "hit") {
+        const next = structuredClone((await room.deck.draw("shoe", { to: `players.${callerId}.cards`, append: true })).state);
+        const mine = next.players[callerId];
+        mine.value = handValue(mine.cards);
+        if (mine.value > 21) Object.assign(mine, { busted: true, status: "bust" });
+        else if (mine.value === 21) mine.status = "stand";
+        return mine.status === "playing" ? room.patch({ players: next.players }) : advanceOrSettle(next, members);
+      }
+      if (kind === "stand") {
+        p.status = "stand";
+        return advanceOrSettle(s, members);
+      }
+      reject("Unknown action");
+    }
+
+    // Next player's turn, or (when everyone is done) the dealer bot plays and the hand settles.
+    async function advanceOrSettle(s, members) {
+      for (let i = (s.turn ?? -1) + 1; i < members.length; i++) {
+        if (s.players[members[i].userId]?.status === "playing") {
+          return room.patch({ phase: "playing", turn: i, players: s.players, dealer: s.dealer });
+        }
+      }
+      await room.patch({ players: s.players, turn: -1 });
+      let current = structuredClone((await room.deck.reveal("dealerHole", { to: "dealer.cards", append: true })).state);
+      const someoneStands = Object.values(current.players).some((p) => p.status === "stand" && !p.blackjack);
+      while (someoneStands && handValue(current.dealer.cards) < 17) {
+        current = structuredClone((await room.deck.draw("shoe", { to: "dealer.cards", append: true })).state);
+      }
+      const dealer = handValue(current.dealer.cards);
+      current.dealer.value = dealer;
+      current.dealer.busted = dealer > 21;
+      for (const p of Object.values(current.players)) {
+        if (p.status === "waiting") continue;
+        if (p.blackjack) {
+          const dealerBlackjack = current.dealer.cards.length === 2 && dealer === 21;
+          p.outcome = dealerBlackjack ? "push" : "blackjack";
+          p.chips += dealerBlackjack ? p.bet : Math.floor(p.bet * 2.5);
+        } else if (p.busted) p.outcome = "bust";
+        else if (current.dealer.busted || p.value > dealer) { p.outcome = "win"; p.chips += p.bet * 2; }
+        else if (p.value === dealer) { p.outcome = "push"; p.chips += p.bet; }
+        else p.outcome = "lose";
+      }
+      return room.patch({ phase: "settled", turn: -1, dealer: current.dealer, players: current.players });
+    }
+
+    // If this tab just became host because the old one vanished mid-hand, stand
+    // their hand for them so the table never waits on someone who left.
+    async function onHostChanged({ previousHostId }) {
+      if (!previousHostId || !room?.isHost()) return;
+      const s = structuredClone(room.state);
+      const members = room.members || [];
+      const seat = members.findIndex((m) => m.userId === previousHostId);
+      if (s.phase !== "playing" || seat < 0 || s.turn !== seat) return;
+      s.players[previousHostId].status = "stand";
+      await advanceOrSettle(s, members).catch(() => {});
+    }
+
+    // ---- Rendering --------------------------------------------------------
     function cardNode(code, faceDown = false) {
       const el = document.createElement("div");
       if (faceDown) {
@@ -225,419 +248,128 @@
         return el;
       }
       const suit = String(code).slice(-1);
-      const rank = String(code).slice(0, -1);
       el.className = `playing-card${suit === "H" || suit === "D" ? " red" : ""}`;
-      const top = document.createElement("span");
-      top.textContent = rank;
-      const bot = document.createElement("span");
-      bot.className = "suit";
-      bot.textContent = SUIT_SYMBOL[suit] || suit;
-      el.append(top, bot);
+      const rank = document.createElement("span");
+      rank.textContent = String(code).slice(0, -1);
+      const pip = document.createElement("span");
+      pip.className = "suit";
+      pip.textContent = SUIT_SYMBOL[suit] || suit;
+      el.append(rank, pip);
       return el;
     }
 
-    // Avatar + name as safe DOM (names go in as text, avatars are local SVGs).
-    const playerChip = (member) => mDash.ui.playerTag(member, { size: 22 });
-
-    function drawMeChip() {
-      const btn = $("who");
-      if (!mStash?.token || !myProfile) { btn.hidden = true; return; }
-      btn.replaceChildren(playerChip(myProfile));
-      btn.hidden = false;
+    function badge(text, tone = "") {
+      const b = document.createElement("span");
+      b.className = `badge ${tone}`;
+      b.textContent = text;
+      return b;
     }
 
-    async function loadMe() {
-      myProfile = await mDash.auth.me();
-      me = { uid: myProfile.userId, name: myProfile.username };
-      drawMeChip();
-    }
-
-    // Host-authority logic (runs in plain JS on the host browser; decks & hole card live in server Vault!)
-    async function handleTableAction(action, { state, callerId, callerSeat, members, reject }) {
-      const s = structuredClone(state || INITIAL_STATE);
-      s.players = s.players || {};
-      s.dealer = s.dealer || { cards: [], value: 0, busted: false };
-      if (!s.players[callerId]) {
-        s.players[callerId] = { chips: 100, bet: 0, cards: [], value: 0, busted: false, blackjack: false, status: "waiting", outcome: null };
-      }
-
-      const kind = String(action?.type || "");
-      if (kind === "rebuy") {
-        if (s.phase === "playing") reject("Finish this hand before rebuying");
-        if (s.players[callerId].chips >= 10) reject("You still have chips");
-        s.players[callerId].chips = 100;
-        s.players[callerId].outcome = null;
-        await room.patch({ players: s.players });
-        return;
-      }
-
-      if (kind === "deal") {
-        if (s.phase === "playing") reject("Finish the current hand first");
-        const bet = 10;
-        const activeMembers = members.filter((m) => (s.players[m.userId]?.chips ?? 100) >= bet || m.userId === callerId);
-        if ((s.players[callerId]?.chips ?? 100) < bet) reject("Out of chips — click Rebuy first");
-
-        // 1. Shuffle a fresh 52-card shoe & draw the dealer's up-card + BLIND hole card in ONE atomic call!
-        const steps = [{ op: "shuffle", deck: "shoe" }];
-        const nextPlayers = {};
-        for (const m of members) {
-          const prev = s.players[m.userId] || { chips: 100 };
-          const wager = prev.chips >= bet ? bet : 0;
-          if (wager === 0) {
-            nextPlayers[m.userId] = { ...prev, bet: 0, cards: [], value: 0, busted: false, blackjack: false, status: "waiting", outcome: "broke" };
-            continue;
-          }
-          nextPlayers[m.userId] = { chips: prev.chips - wager, bet: wager, cards: [], value: 0, busted: false, blackjack: false, status: "playing", outcome: null };
-          steps.push({ op: "draw", deck: "shoe", count: 2, to: `players.${m.userId}.cards` });
-        }
-        steps.push({ op: "draw", deck: "shoe", count: 1, to: "dealer.cards" });
-        steps.push({ op: "drawHidden", deck: "shoe", key: "dealerHole", count: 1 });
-        steps.push({ op: "patch", set: { round: (s.round || 0) + 1, phase: "playing", players: nextPlayers } });
-
-        const res = await room.vault.run(steps);
-        const dealt = structuredClone(res.state);
-        for (const m of activeMembers) {
-          const p = dealt.players[m.userId];
-          if (!p || p.status !== "playing") continue;
-          p.value = handValue(p.cards);
-          p.blackjack = p.value === 21;
-          if (p.blackjack) p.status = "stand";
-        }
-        dealt.dealer.value = handValue(dealt.dealer.cards);
-        dealt.dealer.busted = false;
-        dealt.turn = -1;
-        await advanceOrSettle(dealt, members);
-        return;
-      }
-
-      if (s.phase !== "playing") reject("Click Deal to start a hand");
-      if (callerSeat !== s.turn) reject("Wait for your turn");
-      const p = s.players[callerId];
-      if (!p || p.status !== "playing") reject("Your hand is already settled");
-
-      if (kind === "hit") {
-        const res = await room.deck.draw("shoe", { count: 1, to: `players.${callerId}.cards`, append: true });
-        const next = structuredClone(res.state);
-        const meState = next.players[callerId];
-        meState.value = handValue(meState.cards);
-        if (meState.value > 21) {
-          meState.busted = true;
-          meState.status = "bust";
-          await advanceOrSettle(next, members);
-        } else if (meState.value === 21) {
-          meState.status = "stand";
-          await advanceOrSettle(next, members);
-        } else {
-          await room.patch({ players: next.players });
-        }
-        return;
-      }
-
-      if (kind === "stand") {
-        p.status = "stand";
-        await advanceOrSettle(s, members);
-        return;
-      }
-
-      reject("Unknown action");
-    }
-
-    async function advanceOrSettle(s, members) {
-      for (let i = (s.turn ?? -1) + 1; i < members.length; i++) {
-        const p = s.players[members[i].userId];
-        if (p && p.status === "playing") {
-          await room.patch({ phase: "playing", turn: i, players: s.players, dealer: s.dealer });
-          return;
-        }
-      }
-
-      // All players finished: reveal the blind server hole card, then AI Dealer hits to 17!
-      let current = s;
-      await room.patch({ players: current.players });
-      const rev = await room.deck.reveal("dealerHole", { to: "dealer.cards", append: true });
-      current = structuredClone(rev.state);
-
-      const anyStanding = members.some((m) => {
-        const p = current.players[m.userId];
-        return p && p.status === "stand" && !p.blackjack;
-      });
-      if (anyStanding) {
-        while (handValue(current.dealer.cards) < 17) {
-          const hit = await room.deck.draw("shoe", { count: 1, to: "dealer.cards", append: true });
-          current = structuredClone(hit.state);
-        }
-      }
-
-      const dVal = handValue(current.dealer.cards);
-      current.dealer.value = dVal;
-      current.dealer.busted = dVal > 21;
-
-      for (const m of members) {
-        const p = current.players[m.userId];
-        if (!p || p.status === "waiting") continue;
-        if (p.blackjack) {
-          const dBj = current.dealer.cards.length === 2 && dVal === 21;
-          if (dBj) { p.outcome = "push"; p.chips += p.bet; }
-          else { p.outcome = "blackjack"; p.chips += Math.floor(p.bet * 2.5); }
-        } else if (p.busted) {
-          p.outcome = "bust";
-        } else if (current.dealer.busted || p.value > dVal) {
-          p.outcome = "win";
-          p.chips += p.bet * 2;
-        } else if (p.value === dVal) {
-          p.outcome = "push";
-          p.chips += p.bet;
-        } else {
-          p.outcome = "lose";
-        }
-      }
-
-      await room.patch({
-        phase: "settled",
-        turn: -1,
-        dealer: current.dealer,
-        players: current.players,
-      });
-    }
-
-    function renderTable() {
+    function render() {
       if (!room) return;
       const s = room.state || INITIAL_STATE;
       const members = room.members || [];
-      const mySeat = members.findIndex((m) => m.userId === me?.uid);
-      const myData = s.players?.[me?.uid] || { chips: 100, cards: [], value: 0, status: "waiting" };
-      const isPlaying = s.phase === "playing";
-      const isMyTurn = isPlaying && s.turn === mySeat && myData.status === "playing";
+      const mySeat = members.findIndex((m) => m.userId === room.myUid);
+      const mine = s.players?.[room.myUid] || freshSeat();
+      const playing = s.phase === "playing";
+      const myTurn = playing && s.turn === mySeat && mine.status === "playing";
 
-      $("share").hidden = room.visibility !== "private";
-      if (room.visibility === "private") {
-        $("roomCode").textContent = room.code;
-        $("inviteUrl").value = room.inviteUrl();
-      }
-
-      // Render Dealer
-      const dCards = s.dealer?.cards || [];
-      const dNodes = dCards.map((c) => cardNode(c, false));
-      if (s.hidden?.dealerHole) dNodes.push(cardNode("", true));
-      $("dealerCards").replaceChildren(...dNodes);
-      $("dealerMeta").textContent = dCards.length
-        ? `${s.dealer.value || handValue(dCards)}${s.hidden?.dealerHole ? " + ?" : s.dealer.busted ? " · BUST" : ""}`
+      const dealerCards = (s.dealer?.cards || []).map((c) => cardNode(c));
+      if (s.hidden?.dealerHole) dealerCards.push(cardNode("", true));
+      $("dealerCards").replaceChildren(...dealerCards);
+      $("dealerMeta").textContent = s.dealer?.cards?.length
+        ? `${s.dealer.value || handValue(s.dealer.cards)}${s.hidden?.dealerHole ? " + ?" : s.dealer.busted ? " · BUST" : ""}`
         : "Waiting for deal";
 
-      // Render Seated Players
-      const seatNodes = members.map((m, idx) => {
-        const p = s.players?.[m.userId] || { chips: 100, cards: [], value: 0, status: "waiting" };
+      $("seats").replaceChildren(...members.map((m, i) => {
+        const p = s.players?.[m.userId] || freshSeat();
         const zone = document.createElement("div");
-        zone.className = `zone${isPlaying && s.turn === idx ? " active" : ""}`;
-
+        zone.className = `zone${playing && s.turn === i ? " active" : ""}`;
         const head = document.createElement("div");
         head.className = "zone-head";
-        const who = playerChip(m);
-        if (m.userId === room.hostId) {
-          const h = document.createElement("span");
-          h.className = "badge";
-          h.textContent = "HOST";
-          who.append(h);
-        }
+        const who = mDash.ui.playerTag(m, { size: 22 });
+        if (m.userId === room.hostId) who.append(badge("HOST"));
         const right = document.createElement("span");
         right.className = "muted";
-        right.textContent = `$${p.chips ?? 100}${p.value ? ` · ${p.value}` : ""}`;
+        right.textContent = `$${p.chips}${p.value ? ` · ${p.value}` : ""}`;
         head.append(who, right);
-
-        const cardsEl = document.createElement("div");
-        cardsEl.className = "cards";
-        cardsEl.replaceChildren(...(p.cards || []).map((c) => cardNode(c, false)));
-
+        const cards = document.createElement("div");
+        cards.className = "cards";
+        cards.replaceChildren(...(p.cards || []).map((c) => cardNode(c)));
         const foot = document.createElement("div");
         foot.className = "row";
         foot.style.marginTop = "8px";
-        if (p.outcome) {
-          const b = document.createElement("span");
-          const cls = p.outcome === "win" || p.outcome === "blackjack" ? "win" : p.outcome === "push" ? "push" : "lose";
-          b.className = `badge ${cls}`;
-          b.textContent = p.outcome.toUpperCase();
-          foot.append(b);
-        } else if (isPlaying && s.turn === idx) {
-          const b = document.createElement("span");
-          b.className = "badge win";
-          b.textContent = m.userId === me?.uid ? "YOUR TURN" : "THINKING…";
-          foot.append(b);
-        }
-
-        zone.append(head, cardsEl, foot);
+        if (p.outcome) foot.append(badge(p.outcome.toUpperCase(), ["win", "blackjack"].includes(p.outcome) ? "win" : p.outcome === "push" ? "push" : "lose"));
+        else if (playing && s.turn === i) foot.append(badge(m.userId === room.myUid ? "YOUR TURN" : "THINKING…", "win"));
+        zone.append(head, cards, foot);
         return zone;
-      });
-      $("seats").replaceChildren(...seatNodes);
+      }));
 
-      // Controls & status
-      $("btnDeal").hidden = isPlaying || (myData.chips ?? 100) < 10;
-      $("btnHit").hidden = !isMyTurn;
-      $("btnStand").hidden = !isMyTurn;
-      $("btnRebuy").hidden = isPlaying || (myData.chips ?? 100) >= 10;
-      $("btnDeal").disabled = busy;
-      $("btnHit").disabled = busy;
-      $("btnStand").disabled = busy;
+      $("btnDeal").hidden = playing || mine.chips < BET;
+      $("btnRebuy").hidden = playing || mine.chips >= BET;
+      $("btnHit").hidden = $("btnStand").hidden = !myTurn;
+      for (const id of ["btnDeal", "btnHit", "btnStand", "btnRebuy"]) $(id).disabled = busy;
 
-      if (s.phase === "settled") {
-        if (myData.outcome === "blackjack") setStatus($("status"), "Blackjack! Paid 3:2.", "good");
-        else if (myData.outcome === "win") setStatus($("status"), "You beat the AI Dealer!", "good");
-        else if (myData.outcome === "push") setStatus($("status"), "Push — bet returned.", "warn");
-        else if (myData.outcome === "bust") setStatus($("status"), "Busted over 21.", "bad");
-        else if (myData.outcome === "lose") setStatus($("status"), "Dealer takes this hand.", "bad");
-        else setStatus($("status"), "Round settled. Deal when ready.");
-      } else if (isMyTurn) {
-        setStatus($("status"), "Your turn: Hit or Stand?", "good");
-      } else if (isPlaying) {
-        const active = members[s.turn];
-        setStatus($("status"), `Waiting on ${active?.displayName || active?.username || "player"}…`);
-      } else {
-        setStatus($("status"), "Ready on the felt. Click Deal ($10) to start.");
-      }
+      const outcomes = {
+        blackjack: ["Blackjack! Paid 3:2.", "good"], win: ["You beat the dealer!", "good"], push: ["Push: bet returned.", "warn"],
+        bust: ["Busted over 21.", "bad"], lose: ["Dealer takes this hand.", "bad"],
+      };
+      if (s.phase === "settled") setStatus(...(outcomes[mine.outcome] || ["Round settled. Deal when ready."]));
+      else if (myTurn) setStatus("Your turn: Hit or Stand?", "good");
+      else if (playing) setStatus(`Waiting on ${members[s.turn]?.displayName || "the dealer"}…`);
+      else setStatus(`Ready on the felt. Click Deal ($${BET}) to start.`);
     }
 
-    async function sendAction(action) {
+    async function send(action) {
       if (!room || busy) return;
       busy = true;
-      renderTable();
+      render();
       try {
         await room.dispatch(action);
       } catch (err) {
-        if (err.status === 401) return signOut();
-        setStatus($("status"), err.message, "bad");
+        if (err.status === 401) return lobby.signOut("Your session expired. Sign in again.");
+        setStatus(err.message, "bad");
       } finally {
         busy = false;
-        renderTable();
+        render();
       }
     }
 
-    async function enterRoom(joinOrCreate) {
-      setStatus($("lobbyStatus"), "Setting up table…");
-      try {
-        room = await joinOrCreate();
-        // A private table's page URL is its invite link.
-        if (room.visibility === "private") room.pinInvite();
-        stopHost = room.host(handleTableAction);
-        stopSync = room.sync(() => renderTable());
-        await stopSync.ready;
-        show("play");
-        renderTable();
-      } catch (err) {
-        if (err.status === 401) return signOut();
-        setStatus($("lobbyStatus"), err.message, "bad");
-      }
-    }
-
-    async function leaveRoom() {
-      stopSync?.(); stopSync = null;
-      stopHost?.(); stopHost = null;
-      const old = room; room = null;
-      mDash.rooms.clearInvite();
-      show("lobby");
-      await old?.leave().catch(() => {});
-    }
-
-    function signOut() {
-      mDash.auth.signOut();
-      me = null; myProfile = null;
-      drawMeChip();
-      show("auth");
-    }
-
-    async function start() {
-      if (!window.mDash || !window.mStash) return show("setup");
-      mDash.on("profiles:profile.updated", (card) => {
-        if (card.userId === me?.uid) { myProfile = card; drawMeChip(); }
+    // ---- Wiring -----------------------------------------------------------
+    let lobby = null;
+    if (!window.mDash) $("setup").hidden = false;
+    else {
+      lobby = mDash.ui.lobby($("lobby"), {
+        title: "Pick a table",
+        mode: MODE,
+        maxPlayers: 4,
+        writePolicy: "host",
+        initialState: INITIAL_STATE,
+        solo: true,
+        async onEnter(joined) {
+          room = joined;
+          $("invite").replaceChildren(...(room.visibility === "private" && room.maxPlayers > 1 ? [mDash.ui.invite(room)] : []));
+          $("play").hidden = false;
+          // Every seat registers the rules, so any player can take over as host.
+          const stopHost = room.host(handleTableAction);
+          const offHost = room.on("host.changed", onHostChanged);
+          const stopSync = room.sync(render);
+          await stopSync.ready;
+          return () => {
+            stopSync();
+            stopHost();
+            offHost();
+            room = null;
+            $("play").hidden = true;
+          };
+        },
       });
-
-      $("guest").onclick = async () => {
-        try {
-          await mDash.auth.guest();
-          await afterLogin();
-        } catch (err) { setStatus($("authNote"), err.message, "bad"); }
-      };
-      $("loginForm").onsubmit = async (e) => {
-        e.preventDefault();
-        try {
-          await mStash.login({ email: $("email").value.trim(), password: $("pw").value });
-          await afterLogin();
-        } catch (err) { setStatus($("authNote"), err.message, "bad"); }
-      };
-      $("solo").onclick = () => enterRoom(() => mDash.rooms.create({ mode: MODE, visibility: "private", maxPlayers: 1, writePolicy: "host", state: INITIAL_STATE }));
-      $("create").onclick = () => enterRoom(() => mDash.rooms.create({ mode: MODE, visibility: "private", maxPlayers: 4, writePolicy: "host", state: INITIAL_STATE }));
-      $("quick").onclick = () => enterRoom(() => mDash.rooms.quickMatch({ mode: MODE, maxPlayers: 4, writePolicy: "host", initialState: INITIAL_STATE }));
-      $("joinForm").onsubmit = (e) => {
-        e.preventDefault();
-        const code = $("codeInput").value.trim().toUpperCase();
-        if (code) enterRoom(() => mDash.rooms.join(code));
-      };
-      $("copyInvite").onclick = () => navigator.clipboard?.writeText(room?.inviteUrl() || "").then(() => setStatus($("status"), "Invite link copied!", "good"));
-      $("btnDeal").onclick = () => sendAction({ type: "deal" });
-      $("btnHit").onclick = () => sendAction({ type: "hit" });
-      $("btnStand").onclick = () => sendAction({ type: "stand" });
-      $("btnRebuy").onclick = () => sendAction({ type: "rebuy" });
-      $("leave").onclick = leaveRoom;
-      $("signOut").onclick = signOut;
-
-      // Profile editor
-      $("who").onclick = async () => {
-        if (!myProfile) await loadMe();
-        $("displayName").value = myProfile.displayName || "";
-        avatarDraft = myProfile.avatar;
-        avatarChoices = [avatarDraft, ...Array.from({ length: 7 }, () => mDash.avatars.random())];
-        renderAvatarGrid();
-        show("profile");
-      };
-      $("shuffleAvatar").onclick = () => {
-        avatarChoices = [avatarDraft, ...Array.from({ length: 7 }, () => mDash.avatars.random())];
-        renderAvatarGrid();
-      };
-      $("saveProfile").onclick = async () => {
-        try {
-          myProfile = await mDash.profile.update({ displayName: $("displayName").value.trim(), avatar: avatarDraft });
-          drawMeChip();
-          show(room ? "play" : "lobby");
-        } catch (err) { $("profileStatus").hidden = false; setStatus($("profileStatus"), err.message, "bad"); }
-      };
-      $("cancelProfile").onclick = () => show(room ? "play" : "lobby");
-
-      // Studio's 2-player preview panes (?mdash_player=N) skip the sign-in screen.
-      if (mStash.token || mDash.player) {
-        try {
-          await mDash.auth.guest();
-          await afterLogin();
-        } catch (err) {
-          show("auth");
-          setStatus($("authNote"), err.message, "bad");
-        }
-      } else show("auth");
+      $("btnDeal").onclick = () => send({ type: "deal" });
+      $("btnHit").onclick = () => send({ type: "hit" });
+      $("btnStand").onclick = () => send({ type: "stand" });
+      $("btnRebuy").onclick = () => send({ type: "rebuy" });
+      $("leave").onclick = () => lobby.leave();
     }
-
-    function renderAvatarGrid() {
-      $("avatarGrid").replaceChildren(...avatarChoices.map((code) => {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.setAttribute("aria-pressed", String(code === avatarDraft));
-        const img = document.createElement("img");
-        img.src = mDash.avatars.url(code, 64);
-        img.alt = code;
-        b.append(img);
-        b.onclick = () => { avatarDraft = code; renderAvatarGrid(); };
-        return b;
-      }));
-    }
-
-    async function afterLogin() {
-      try {
-        await loadMe();
-        if (mDash.rooms.invitedCode()) return enterRoom(() => mDash.rooms.joinInvite());
-        show("lobby");
-      } catch (err) {
-        if (err.status === 401) return signOut();
-        show("auth");
-      }
-    }
-
-    start();
   </script>
 </body>
 </html>

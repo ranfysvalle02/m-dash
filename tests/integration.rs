@@ -2463,6 +2463,181 @@ async fn in_game_ai_keeps_the_key_server_side_and_enforces_quotas() {
     assert_eq!(anonymous.status(), 401);
 }
 
+#[tokio::test]
+async fn silent_hosts_are_replaced_and_queued_actions_survive_the_takeover() {
+    let Some(ctx) = setup_with(|cfg| cfg.host_stale = Duration::from_millis(1200)).await else {
+        return;
+    };
+    let client = reqwest::Client::new();
+    let call = |method: Method, path: String, token: &str, body: Option<Value>| {
+        let mut r = req(&client, method, &ctx.base, &path, APP_A, token);
+        if let Some(b) = body {
+            r = r.json(&b);
+        }
+        async move {
+            let resp = r.send().await.unwrap();
+            let status = resp.status().as_u16();
+            (status, resp.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+
+    let (_, room) = call(
+        Method::POST,
+        "/v1/rooms".into(),
+        "alice",
+        Some(json!({ "mode": "cards", "visibility": "private", "maxPlayers": 4, "writePolicy": "host" })),
+    )
+    .await;
+    let code = room["code"].as_str().unwrap().to_string();
+    let alice = room["hostId"].as_str().unwrap().to_string();
+    call(Method::POST, format!("/v1/rooms/{code}/join"), "bob", None).await;
+    let pulse =
+        |token: &'static str| call(Method::POST, format!("/v1/rooms/{code}/pulse"), token, None);
+
+    // A host that never pulsed is never replaced, however long it has been.
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    let (_, p) = pulse("bob").await;
+    assert_eq!(
+        (p["tookOver"].clone(), p["hostId"].clone()),
+        (json!(false), json!(alice))
+    );
+
+    // The host pulses; a guest's action is queued and only the host can claim it.
+    let (_, p) = pulse("alice").await;
+    assert_eq!(
+        (p["isHost"].clone(), p["pending"].clone()),
+        (json!(true), json!(0))
+    );
+    let (status, sent) = call(
+        Method::POST,
+        format!("/v1/rooms/{code}/intents"),
+        "bob",
+        Some(json!({ "action": { "type": "hit" } })),
+    )
+    .await;
+    assert_eq!(status, 200, "{sent}");
+    let first = sent["id"].as_str().unwrap().to_string();
+    assert_eq!(pulse("alice").await.1["pending"], 1);
+    let (status, _) = call(
+        Method::POST,
+        format!("/v1/rooms/{code}/intents/next"),
+        "bob",
+        None,
+    )
+    .await;
+    assert_eq!(status, 403, "only the host claims actions");
+
+    let (_, next) = call(
+        Method::POST,
+        format!("/v1/rooms/{code}/intents/next"),
+        "alice",
+        None,
+    )
+    .await;
+    assert_eq!(next["intent"]["id"], first.as_str());
+    assert_eq!(next["intent"]["action"], json!({ "type": "hit" }));
+    let bob_uid = next["intent"]["from"].as_str().unwrap().to_string();
+    call(
+        Method::POST,
+        format!("/v1/rooms/{code}/intents/{first}/done"),
+        "alice",
+        Some(json!({ "ok": false, "error": "Wait for your turn", "code": "not<your>turn" })),
+    )
+    .await;
+    let (_, outcome) = call(
+        Method::GET,
+        format!("/v1/rooms/{code}/intents/{first}"),
+        "bob",
+        None,
+    )
+    .await;
+    assert_eq!(outcome["status"], "done");
+    assert_eq!(outcome["ok"], false);
+    assert_eq!(outcome["error"], "Wait for your turn");
+    assert_eq!(outcome["code"], "notyourturn");
+
+    // The host claims the next action and then goes silent mid-turn.
+    let (_, sent) = call(
+        Method::POST,
+        format!("/v1/rooms/{code}/intents"),
+        "bob",
+        Some(json!({ "action": { "type": "stand" } })),
+    )
+    .await;
+    let second = sent["id"].as_str().unwrap().to_string();
+    let (_, claimed) = call(
+        Method::POST,
+        format!("/v1/rooms/{code}/intents/next"),
+        "alice",
+        None,
+    )
+    .await;
+    assert_eq!(claimed["intent"]["id"], second.as_str());
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let (status, _) = pulse("carol").await;
+    assert_eq!(status, 403, "outsiders can't take a room over");
+    let (_, p) = pulse("bob").await;
+    assert_eq!(p["tookOver"], true);
+    assert_eq!(p["hostId"], bob_uid.as_str());
+    assert_eq!(p["previousHostId"], alice.as_str());
+    assert_eq!(
+        p["pending"], 1,
+        "the abandoned claim is waiting for the new host"
+    );
+    let (_, room) = call(Method::GET, format!("/v1/rooms/{code}"), "alice", None).await;
+    assert_eq!(room["hostId"], bob_uid.as_str());
+    assert_eq!(room["memberCount"], 2, "the old host keeps their seat");
+
+    // The new host finishes what the old one started; the old one can't interfere.
+    let (status, _) = call(
+        Method::POST,
+        format!("/v1/rooms/{code}/intents/next"),
+        "alice",
+        None,
+    )
+    .await;
+    assert_eq!(status, 403);
+    let (_, next) = call(
+        Method::POST,
+        format!("/v1/rooms/{code}/intents/next"),
+        "bob",
+        None,
+    )
+    .await;
+    assert_eq!(next["intent"]["id"], second.as_str());
+    let (status, _) = call(
+        Method::POST,
+        format!("/v1/rooms/{code}/intents/{second}/done"),
+        "bob",
+        Some(json!({ "ok": true, "result": { "settled": true } })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (_, outcome) = call(
+        Method::GET,
+        format!("/v1/rooms/{code}/intents/{second}"),
+        "bob",
+        None,
+    )
+    .await;
+    assert_eq!(
+        (outcome["ok"].clone(), outcome["result"].clone()),
+        (json!(true), json!({ "settled": true }))
+    );
+    let (status, _) = call(
+        Method::GET,
+        format!("/v1/rooms/{code}/intents/{second}"),
+        "alice",
+        None,
+    )
+    .await;
+    assert_eq!(
+        status, 403,
+        "only the sender and the current host read an outcome"
+    );
+}
+
 // --------------------------- WebSocket helpers -----------------------------
 
 async fn next_ws_json(

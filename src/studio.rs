@@ -632,6 +632,7 @@ const dash = createDash({{ url: "{mdash_url}", app: "{app_pk}", stash }});
 - **Guests in one line:** `const me = await mDash.auth.guest()` resumes this tab's player or creates a guest and returns their profile (`userId`, `username`, `displayName`, `avatar`). Key game state by `me.userId`; never store identity yourself. `mDash.auth.me()` re-reads it, `mDash.auth.signOut()` ends it.
 - **Two players in one tab:** pages loaded with `?mdash_player=N` (Studio's 👥 2-Player Preview) get a separate player per N. When `mDash.player` is set, call `mDash.auth.guest()` on load instead of showing a sign-in screen.
 - **Show players safely:** `mDash.ui.playerTag(player)` returns an avatar + name element (text, never HTML); `mDash.ui.avatar(player, size)` returns just the image.
+- **Drop-in lobby (recommended):** `const lobby = mDash.ui.lobby(el, {{ title, mode, maxPlayers, writePolicy, initialState, solo, onEnter(room) {{ …start the game…; return cleanup; }} }})` renders sign-in, the profile editor, solo / quick match / private rooms, join-by-code, and invite links, and follows `?room=` invites. Use `lobby.leave()` / `lobby.again()`, and `mDash.ui.invite(room)` for an invite panel in private rooms.
 
 Real accounts and saves go through `window.mStash`:
 
@@ -693,6 +694,7 @@ await room.roll({{ sides: 6, count: 2, to: "dice" }});   // server-side fair dic
 - **Server-Blind Vault (`room.vault`, `room.deck`, `room.seal`, `room.roll`):** Decks, face-down hole cards, and sealed picks live in `rooms.vault` on MongoDB and are **never sent to any browser (not even the host)**. Use them for Blackjack, Poker, Sealed RPS, dice, or hidden roles without writing a single line of WASM.
 - **Hidden information:** `state.private[uid]` is delivered only to that player (`room.deck.deal` and `room.seal` write there automatically). In `any` rooms, a player's state write can only change public keys and their own `private[uid]`.
 - **Advanced — Authoritative WASM Room Referees (`writePolicy: "wasm"`):** Only needed when *not even the host player* can be trusted to run turn validation (e.g., public ranked PvP). Configure per-mode hooks in **m-dash Studio → Server Referees (WASM)** and submit moves with `await room.act({{ cell: 4 }})`.
+- **Host-run rules survive the host:** every player calls `room.host(rules)` with the same handler; `room.dispatch(action)` queues the action on the server and resolves with the handler's result. If the host's tab vanishes, the next player becomes host automatically (`room.on("host.changed", ({{ previousHostId }}) => …)` to resume a stalled turn) and works through the queue.
 - **Invite links:** `room.pinInvite()` puts `?room=CODE` in the address bar, `room.inviteUrl()` returns the link to share, and on load `await mDash.rooms.joinInvite()` follows an invite (or returns `null`). `room.leave()` clears it.
 - **Bots vs. language AI:** computer opponents and dealers are plain JS in `room.host(...)` and need no AI service. For words (trivia, judging, NPC lines) use `const {{ text, json }} = await mDash.ai.ask(prompt, {{ system, schema }})`; the model key stays on the server, calls are capped per player and per game, and it can fail with `err.code` `ai_disabled` / `ai_quota`, so always keep a local fallback.
 - Also available: `mDash.rooms.create({{ mode, visibility, maxPlayers, writePolicy, state }})`, `mDash.rooms.join(code)`, `mDash.rooms.list(mode)`, `mDash.rooms.get(code)`, `room.chat("gg!")`, `room.leave()`.
@@ -753,5 +755,6 @@ mod tests {
             md.contains("await mDash.auth.guest()")
                 && md.contains("mDash.ai.ask(prompt, { system, schema })")
         );
+        assert!(md.contains("mDash.ui.lobby(el, {") && md.contains("room.on(\"host.changed\""));
     }
 }

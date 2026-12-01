@@ -7,14 +7,14 @@
 
 use axum::{
     Json,
-    extract::{Path, Query},
+    extract::{Path, Query, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::studio::is_valid_app_key;
+use crate::{config::AppState, studio::is_valid_app_key};
 
 pub const MDASH_URL_PLACEHOLDER: &str = "__MDASH_URL__";
 pub const APP_KEY_PLACEHOLDER: &str = "__APP_KEY__";
@@ -107,6 +107,140 @@ pub async fn get_play_starter(Path(id): Path<String>, Query(q): Query<PlayQuery>
             "Add your game key: /play/{id}?app=pk_… (or press Play in m-dash Studio → Starter Games).",
         ),
     }
+}
+
+/// The public demo: two players at one Blackjack table, side by side, no sign-up.
+const DEMO_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>m-dash · Player two has entered the game</title>
+<meta name="description" content="Two players, one window, zero backend code. A live multiplayer Blackjack table built with one script tag." />
+<style>
+  :root { --bg:#070a0d; --text:#eef1f7; --muted:#8b9bb0; --mint:#00ed64; --cyan:#22d3ee; --line:rgba(255,255,255,.1); }
+  * { box-sizing: border-box; }
+  body { margin:0; background: radial-gradient(1000px 520px at 10% -10%, rgba(0,237,100,.13), transparent 60%), radial-gradient(900px 480px at 95% -10%, rgba(34,211,238,.12), transparent 60%), var(--bg); color:var(--text); font:15px/1.55 Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header, section { max-width: 1280px; margin: 0 auto; padding: 0 20px; }
+  header { padding-top: 36px; display:grid; gap:10px; }
+  h1 { margin:0; font-size: clamp(30px, 4.4vw, 48px); letter-spacing:-.035em; line-height:1.08; background: linear-gradient(120deg,#fff 20%, #a5f3cf 60%, #7de8f5); -webkit-background-clip:text; background-clip:text; color:transparent; }
+  .lede { margin:0; color:var(--muted); font-size:17px; max-width: 760px; }
+  .steps { display:flex; gap:10px; flex-wrap:wrap; margin-top:6px; }
+  .step { padding:6px 12px; border:1px solid var(--line); border-radius:999px; font-size:13px; color:var(--muted); }
+  .step b { color: var(--mint); }
+  .panes { display:grid; grid-template-columns: 1fr 1fr; gap:16px; margin-top:22px; }
+  @media (max-width: 960px) { .panes { grid-template-columns: 1fr; } }
+  .pane { display:grid; gap:6px; }
+  .pane span { font-size:12px; font-weight:600; color:var(--muted); letter-spacing:.04em; text-transform:uppercase; }
+  iframe { width:100%; height: 780px; border:1px solid var(--line); border-radius:18px; background:#070a0d; }
+  .cta { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin: 22px auto 0; }
+  .btn { display:inline-flex; align-items:center; padding:11px 16px; border-radius:12px; border:1px solid var(--line); color:var(--text); text-decoration:none; font-weight:600; }
+  .btn.primary { border:0; color:#05140c; background: linear-gradient(135deg, var(--mint), var(--cyan)); }
+  pre { margin: 22px 0 48px; padding:18px; border-radius:16px; border:1px solid var(--line); background: rgba(0,0,0,.35); overflow-x:auto; font: 13px/1.6 "SF Mono", ui-monospace, Menlo, monospace; color:#d7e8f0; }
+  .toast { position:fixed; bottom:18px; left:50%; transform:translateX(-50%); padding:10px 16px; border-radius:12px; background:#0f1a14; border:1px solid rgba(0,237,100,.4); color:var(--mint); font-size:14px; opacity:0; transition:opacity .2s; }
+  .toast.on { opacity:1; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Player two has entered the game.</h1>
+  <p class="lede">Two real players, one window, no sign-up. A multiplayer Blackjack table written in plain browser JavaScript on m-dash: the deck lives on the server where nobody can peek, the dealer is a bot, and if a player's tab disappears another one takes over as host.</p>
+  <div class="steps">
+    <span class="step"><b>1</b> Player 1: <b>＋ Private room</b> (or Play solo)</span>
+    <span class="step"><b>2</b> Player 2 follows the invite automatically</span>
+    <span class="step"><b>3</b> Deal, Hit, Stand on either side</span>
+  </div>
+</header>
+<section>
+  <div class="panes">
+    <div class="pane"><span>Player 1</span><iframe id="p1" title="Player 1" allow="clipboard-write"></iframe></div>
+    <div class="pane"><span>Player 2</span><iframe id="p2" title="Player 2" allow="clipboard-write"></iframe></div>
+  </div>
+  <div class="cta">
+    <a class="btn primary" href="/studio">Build yours in m-dash Studio →</a>
+    <a class="btn" href="https://github.com/ranfysvalle02/m-dash" rel="noopener">Source on GitHub</a>
+    <a class="btn" id="solo" href="#">Open the table in a new tab ↗</a>
+  </div>
+  <pre>&lt;script src="__ORIGIN__/mdash-embed.js" data-app-key="pk_…"&gt;&lt;/script&gt;
+&lt;script type="module"&gt;
+  mDash.ui.lobby(document.getElementById("lobby"), {           // sign-in, profile, matchmaking, invites
+    mode: "blackjack", maxPlayers: 4, writePolicy: "host", solo: true,
+    onEnter(room) {
+      room.host(async ({ type }, { callerId }) =&gt; {           // your rules, in the host's tab
+        if (type === "deal") await room.vault.run([
+          { op: "shuffle", deck: "shoe" },                     // hidden from every browser
+          { op: "draw", deck: "shoe", count: 2, to: `players.${callerId}.cards` },
+          { op: "drawHidden", deck: "shoe", key: "dealerHole" },
+        ]);
+      });
+      room.sync(() =&gt; render(room.state));                     // live, ordered, reconnect-safe
+      dealButton.onclick = () =&gt; room.dispatch({ type: "deal" }); // queued; survives host takeover
+    },
+  });
+&lt;/script&gt;</pre>
+</section>
+<div class="toast" id="toast"></div>
+<script>
+  // Each pane is its own player (?mdash_player=N). When one opens a private
+  // room, the other follows the invite, as if a friend clicked the link.
+  const base = "/play/blackjack?app=__APP_KEY__";
+  const frames = [document.getElementById("p1"), document.getElementById("p2")];
+  frames.forEach((f, i) => (f.src = `${base}&mdash_player=demo${i + 1}`));
+  document.getElementById("solo").href = base;
+  const toast = (text) => {
+    const t = document.getElementById("toast");
+    t.textContent = text;
+    t.classList.add("on");
+    setTimeout(() => t.classList.remove("on"), 2600);
+  };
+  const roomIn = (frame) => {
+    try { return new URL(frame.contentWindow.location.href).searchParams.get("room"); } catch { return null; }
+  };
+  let paired = null;
+  setInterval(() => {
+    const codes = frames.map(roomIn);
+    for (const [from, to] of [[0, 1], [1, 0]]) {
+      if (codes[from] && codes[from] !== paired && codes[to] !== codes[from]) {
+        paired = codes[from];
+        frames[to].src = `${base}&mdash_player=demo${to + 1}&room=${encodeURIComponent(paired)}`;
+        toast(`Player ${to + 1} followed Player ${from + 1}'s invite to table ${paired}`);
+        return;
+      }
+    }
+  }, 700);
+</script>
+</body>
+</html>"##;
+
+/// `GET /demo`: the public two-player demo, when `MDASH_DEMO_APP_KEY` is set.
+pub async fn get_demo(State(state): State<AppState>) -> Response {
+    let Some(pk) = state
+        .cfg
+        .demo_app_key
+        .as_deref()
+        .filter(|pk| is_valid_app_key(pk))
+    else {
+        return html_page(
+            StatusCode::NOT_FOUND,
+            "The public demo is off on this m-dash. Set MDASH_DEMO_APP_KEY to a game key (see DEPLOY.md).",
+        );
+    };
+    let origin = state
+        .cfg
+        .public_url
+        .as_deref()
+        .filter(|o| !o.is_empty())
+        .unwrap_or("https://your-m-dash.example")
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    html_response(
+        StatusCode::OK,
+        DEMO_HTML
+            .replace("__APP_KEY__", pk)
+            .replace("__ORIGIN__", &origin),
+    )
 }
 
 fn html_page(status: StatusCode, message: &str) -> Response {

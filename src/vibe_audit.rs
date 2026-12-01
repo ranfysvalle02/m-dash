@@ -194,7 +194,8 @@ pub fn audit(html: &str) -> Vec<Finding> {
     }
 
     // Platform contract checks that would fail at runtime rather than at review.
-    let uses_rooms = body.contains("rooms.create") || body.contains("quickMatch");
+    let uses_rooms =
+        body.contains("rooms.create") || body.contains("quickMatch") || body.contains("ui.lobby");
     if uses_rooms
         && !["\"vibe-", "'vibe-", "`vibe-"]
             .iter()
@@ -341,6 +342,11 @@ mod tests {
             rules(&page("mDash.rooms.create({ mode: 'duel' })")),
             ["room-mode"]
         );
+        assert_eq!(
+            rules(&page("mDash.ui.lobby(el, { mode: 'duel' })")),
+            ["room-mode"]
+        );
+        assert!(rules(&page("mDash.ui.lobby(el, { mode: 'vibe-duel' })")).is_empty());
         assert_eq!(
             rules(&page("room.setState(next, { ifVersion: 1 })")),
             ["cas-conflicts"]
