@@ -11,6 +11,8 @@ A field guide to the patterns the starters use and the mistakes they avoid. Each
 | A quiz host, hidden roles, or table games where you trust the host | `host` + **Blind Vault** | The host's tab runs your JS (`room.host` + `room.dispatch`), while `room.deck` / `room.seal` / `room.roll` keep decks, hole cards, and dice blind on the server |
 | Logic aggregation expressions can't express | `wasm` | A sandboxed WASM referee (`room.act`); see [REFEREE.md](./REFEREE.md) |
 
+Logic that lives outside any room (daily rewards, a shop, inventories, checking a result before it reaches a leaderboard, paying a winner) goes in a **server function**: one JS file deployed in Studio → ⚡ Functions, called with `await mDash.fn("name", args)`. See [FUNCTIONS.md](./FUNCTIONS.md).
+
 If a player could gain anything by cheating, use `rules`: MongoDB checks and applies every move in one atomic write, so not even the player who opened the room can bend a rule. The built-in `blackjack` rulebook even plays the dealer.
 
 ## 2. Rooms that never miss an update
@@ -218,7 +220,7 @@ mDash.on("board:speedrun:board.score", refreshTop);
 ```
 
 - `mode`: `best` (keep the max, or the min with `order: "asc"`), `sum` (XP), `latest`. `reset`: `never`, `daily`, `weekly` (ISO weeks), `monthly`; old periods expire on their own.
-- Set `minScore`/`maxScore` to reject impossible scores, and `writer: "server"` when only a trusted worker (owner login) may submit, for example match results from a rules-checked game.
+- Set `minScore`/`maxScore` to reject impossible scores, and `writer: "server"` when players must not post directly. Then submit through a [server function](./FUNCTIONS.md) that checks the result first (`ctx.boards.submit`; the `submitRun` and `payWinner` templates show it), or from a trusted worker with an owner login.
 - `publicRead: true` enables `mDash.boards.publicTop` for signed-out visitors.
 
 ## 9. Errors worth handling
@@ -237,6 +239,8 @@ Every failure is an `Error` with `.status`, `.code`, and `.message` (and `.data`
 | `429` | Rate limited | Back off; you're writing too often |
 | `502 auth_upstream_error` | m-stash is briefly unreachable | Retry. **Don't** sign the player out |
 | `503 wasm_busy` / `room_busy` | Referees saturated | Retry shortly |
+| `422` from `mDash.fn` | Your function threw; `err.code` is the code it set (or `fn_error`, `fn_limit`) | Show `err.message` |
+| `504 fn_timeout` / `503 fn_busy` / `429 fn_quota` | A function ran out of time, the server's function slots are full, or the game used today's calls | Retry later; see [FUNCTIONS.md](./FUNCTIONS.md#errors) |
 
 ## 10. A security checklist for game code
 

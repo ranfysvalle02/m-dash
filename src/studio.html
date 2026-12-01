@@ -786,6 +786,10 @@
         wasmTemplates: [],
         rules: [],
         rulesTemplates: [],
+        functions: [],
+        fnTemplates: [],
+        fnLogs: [],
+        fnDraft: { name: "dailyReward", access: "player", source: "", argsText: "null", result: null },
         rulesDraft: {
           mode: "ttt",
           text: "",
@@ -939,15 +943,18 @@
 
       async function bootstrap() {
         try {
-          const [cfg, tplRes, startersRes, rulesTplRes] = await Promise.all([
+          const [cfg, tplRes, startersRes, rulesTplRes, fnTplRes] = await Promise.all([
             studioApi("GET", "/v1/studio/config"),
             studioApi("GET", "/v1/studio/wasm-templates").catch(() => ({ data: [] })),
             studioApi("GET", "/v1/studio/starters").catch(() => ({ data: [] })),
             studioApi("GET", "/v1/studio/rules-templates").catch(() => ({ data: [] })),
+            studioApi("GET", "/v1/studio/function-templates").catch(() => ({ data: [] })),
           ]);
           state.config = cfg;
           state.wasmTemplates = Array.isArray(tplRes.data) ? tplRes.data : [];
           state.rulesTemplates = Array.isArray(rulesTplRes.data) ? rulesTplRes.data : [];
+          state.fnTemplates = Array.isArray(fnTplRes.data) ? fnTplRes.data : [];
+          if (state.fnTemplates[0] && !state.fnDraft.source) applyFnTemplate(state.fnTemplates[0]);
           if (state.rulesTemplates[0] && !state.rulesDraft.text) {
             applyRulesTemplate(state.rulesTemplates[0]);
           }
@@ -970,6 +977,16 @@
           }
         }
         render();
+      }
+
+      function applyFnTemplate(tpl) {
+        Object.assign(state.fnDraft, {
+          name: tpl.name,
+          access: tpl.access || "player",
+          source: tpl.source,
+          argsText: tpl.sampleArgs || "null",
+          result: null,
+        });
       }
 
       // Loads a built-in rulebook into the Game Rules editor with a matching sample move.
@@ -1033,21 +1050,25 @@
           state.ownerEmails = [];
           state.hooks = [];
           state.rules = [];
+          state.functions = [];
+          state.fnLogs = [];
           state.sites = { list: [], limits: null };
         }
         try {
-          const [pulseRes, ownerRes, hooksRes, sitesRes, rulesRes] = await Promise.all([
+          const [pulseRes, ownerRes, hooksRes, sitesRes, rulesRes, fnRes] = await Promise.all([
             studioApi("GET", `/v1/studio/apps/${encodeURIComponent(appId)}/pulse`),
             studioApi("GET", `/v1/studio/apps/${encodeURIComponent(appId)}/owner`).catch(() => ({ data: { emails: [] } })),
             studioApi("GET", `/v1/studio/apps/${encodeURIComponent(appId)}/hooks`).catch(() => ({ data: [] })),
             studioApi("GET", `/v1/studio/apps/${encodeURIComponent(appId)}/sites`).catch(() => ({ data: [], limits: null })),
             studioApi("GET", `/v1/studio/apps/${encodeURIComponent(appId)}/rules`).catch(() => ({ data: [] })),
+            studioApi("GET", `/v1/studio/apps/${encodeURIComponent(appId)}/functions`).catch(() => ({ data: [] })),
           ]);
           if (state.selectedAppId === appId) {
             state.pulse = pulseRes.data || null;
             state.ownerEmails = (ownerRes.data && ownerRes.data.emails) || [];
             state.hooks = Array.isArray(hooksRes.data) ? hooksRes.data : [];
             state.rules = Array.isArray(rulesRes.data) ? rulesRes.data : [];
+            state.functions = Array.isArray(fnRes.data) ? fnRes.data : [];
             const hostingWasKnown = Boolean(state.sites.limits);
             state.sites = { list: Array.isArray(sitesRes.data) ? sitesRes.data : [], limits: sitesRes.limits || null };
             const hostingRoot = document.getElementById("hostingRoot");
@@ -2108,6 +2129,204 @@ mDash.ui.lobby(document.getElementById("lobby"), {
         `;
       }
 
+      function renderFunctionsTab() {
+        const d = state.fnDraft;
+        const mono = (t) => `<code style="font-family:var(--font-mono);color:var(--mint)">${esc(t)}</code>`;
+        const fnCfg = (state.config && state.config.functions) || {};
+        const deployed = state.functions.length
+          ? state.functions.map((f) => `
+              <span class="chip" style="border-color:rgba(0,237,100,0.28)">
+                <strong style="color:var(--mint)">${esc(f.name)}</strong>
+                <span style="color:var(--text-secondary)">· ${f.access === "admin" ? "admins only" : "players"} · ${esc(f.bytes)} B</span>
+                <button type="button" data-load-fn="${esc(f.name)}" title="Load into editor" style="color:var(--cyan);font-size:12px">Edit</button>
+                <button type="button" data-delete-fn="${esc(f.name)}" title="Delete function">×</button>
+              </span>`).join("")
+          : `<span class="hint">None deployed yet. Pick a template, press <strong>Run draft</strong>, then <strong>Deploy</strong>.</span>`;
+        const logs = state.fnLogs.length
+          ? state.fnLogs.map((l) => `
+              <div style="display:grid;grid-template-columns:auto 1fr auto;gap:10px;padding:6px 0;border-bottom:1px solid var(--line);font-size:12.5px">
+                <span style="color:${l.ok ? "var(--mint)" : "var(--coral)"}">${l.ok ? "✓" : "✕"} ${esc(l.name)}</span>
+                <span style="color:var(--text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(l.ok ? (l.logs || []).join(" · ") : `${l.code}: ${l.error}`)}</span>
+                <span class="hint">${esc(l.via)} · ${esc(l.ms)} ms · ${esc(new Date(l.at).toLocaleTimeString())}</span>
+              </div>`).join("")
+          : `<span class="hint">No calls yet. Every call (from players, admins, or Run here) shows up for 3 days.</span>`;
+        const result = d.result
+          ? d.result.ok
+            ? `<div class="code-box" style="border-color:rgba(0,237,100,0.35)"><div style="color:var(--mint);font-weight:620;font-size:12.5px;margin-bottom:6px">✓ RETURNED · ${esc(d.result.ms)} ms · ${esc(d.result.ops)} ctx calls</div><pre>${esc(JSON.stringify(d.result.result, null, 2))}</pre>${(d.result.logs || []).length ? `<pre class="hint">${esc(d.result.logs.join("\n"))}</pre>` : ""}</div>`
+            : `<div class="code-box" style="border-color:rgba(255,107,139,0.42)"><div style="color:var(--coral);font-weight:620;font-size:12.5px;margin-bottom:6px">✕ ${esc(d.result.code || d.result.kind)} · ${esc(d.result.ms)} ms</div><pre style="color:#ffd6df">${esc(d.result.error)}</pre>${(d.result.logs || []).length ? `<pre class="hint">${esc(d.result.logs.join("\n"))}</pre>` : ""}</div>`
+          : `<div class="code-box"><span class="hint">Run shows what the function returns, its logs, and its time.</span></div>`;
+        return `
+          <div style="display:flex;flex-direction:column;gap:18px">
+            <div class="banner banner-info">
+              <span><strong>Server code without a server.</strong> A function is one JavaScript file: ${mono("export default async function ({ user, args, db, rooms, boards, log }) { … }")}. Players call it with ${mono('await mDash.fn("dailyReward")')}; it runs on m-dash with ${mono("user")} already verified, and ${mono("db.collection(\"wallets\")")} is this game's own data in MongoDB (findOne, find, insertOne, updateOne, findOneAndUpdate, deleteOne, …). Use it for rewards, shops, inventories, and checking results before they reach a ${mono('writer: "server"')} leaderboard. Each call gets ${esc(fnCfg.timeoutMs || 2000)} ms, 32 MB, and 50 ctx calls, with no network.</span>
+            </div>
+            <div class="card">
+              <div class="section-title">
+                <h3>Deployed Functions (${state.functions.length})</h3>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  ${state.fnTemplates.map((t) => `<button type="button" class="btn btn-sm" data-fn-tpl="${esc(t.name)}" title="${esc(t.description)}">Template: ${esc(t.name)}</button>`).join("")}
+                </div>
+              </div>
+              <div class="chip-list" style="margin-bottom:0">${deployed}</div>
+            </div>
+            <div class="bench-grid">
+              <div class="card" style="display:flex;flex-direction:column;gap:12px;min-width:0">
+                <div class="section-title" style="margin:0">
+                  <h3>Function</h3>
+                  <button class="btn btn-sm btn-primary" id="btnDeployFn">Deploy</button>
+                </div>
+                <div style="display:grid;grid-template-columns:1fr 180px;gap:10px">
+                  <div class="field" style="margin:0">
+                    <label>Name (what ${mono("mDash.fn(name)")} calls)</label>
+                    <input class="input" id="fnNameInput" type="text" maxlength="48" value="${esc(d.name)}" placeholder="dailyReward" />
+                  </div>
+                  <div class="field" style="margin:0">
+                    <label>Who can call it</label>
+                    <select class="input" id="fnAccessInput">
+                      <option value="player" ${d.access !== "admin" ? "selected" : ""}>Players</option>
+                      <option value="admin" ${d.access === "admin" ? "selected" : ""}>Game admins only</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="field" style="margin:0">
+                  <label>Source (JavaScript module)</label>
+                  <textarea class="code-editor" id="fnSourceInput" rows="22" spellcheck="false" wrap="off" style="white-space:pre;overflow-x:auto">${esc(d.source)}</textarea>
+                </div>
+                <p class="hint" style="margin:0">Deploying compiles the module first, so syntax errors fail here. A function can't reach other games' data, the network, or room state except through ${mono("rooms.get")}. <a href="https://github.com/ranfysvalle02/m-dash/blob/main/FUNCTIONS.md" target="_blank" rel="noopener" style="color:var(--cyan)">Read the functions guide →</a></p>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:18px;min-width:0">
+                <div class="card" style="display:flex;flex-direction:column;gap:12px;min-width:0">
+                  <div class="section-title" style="margin:0">
+                    <h3>Run</h3>
+                    <div style="display:flex;gap:6px">
+                      <button class="btn btn-sm btn-cyan" id="btnRunFnDraft">Run draft</button>
+                      <button class="btn btn-sm" id="btnRunFnDeployed" title="Run the deployed version">Run deployed</button>
+                    </div>
+                  </div>
+                  <p class="hint" style="margin:0">Runs as the test player ${mono("studio-test")} against this game's real data, so writes stick.</p>
+                  <div class="field" style="margin:0">
+                    <label>args (JSON)</label>
+                    <textarea class="code-editor" id="fnArgsInput" rows="3" spellcheck="false">${esc(d.argsText)}</textarea>
+                  </div>
+                  <div>${result}</div>
+                  <div class="code-box"><pre>${esc(`// In your game\nconst out = await mDash.fn(${JSON.stringify(d.name || "name")}${d.argsText && d.argsText.trim() !== "null" ? `, ${d.argsText.trim()}` : ""});`)}</pre></div>
+                </div>
+                <div class="card">
+                  <div class="section-title" style="margin:0 0 8px">
+                    <h3>Recent Calls</h3>
+                    <button class="btn btn-sm" id="btnRefreshFnLogs">Refresh</button>
+                  </div>
+                  <div>${logs}</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      function syncFnDraftFromDom() {
+        const d = state.fnDraft;
+        const val = (id, fallback) => {
+          const el = document.getElementById(id);
+          return el ? el.value : fallback;
+        };
+        d.name = val("fnNameInput", d.name).trim();
+        d.access = val("fnAccessInput", d.access);
+        d.source = val("fnSourceInput", d.source);
+        d.argsText = val("fnArgsInput", d.argsText);
+      }
+
+      async function loadFnLogs(app) {
+        const res = await studioApi("GET", `/v1/studio/apps/${encodeURIComponent(app.id)}/functions/logs`).catch(() => ({ data: [] }));
+        state.fnLogs = Array.isArray(res.data) ? res.data : [];
+      }
+
+      function bindFunctionsEvents(app) {
+        document.querySelectorAll("[data-fn-tpl]").forEach((btn) => {
+          btn.onclick = () => {
+            const tpl = state.fnTemplates.find((t) => t.name === btn.getAttribute("data-fn-tpl"));
+            if (!tpl) return;
+            applyFnTemplate(tpl);
+            render();
+            toast(`Loaded ${tpl.name}: ${tpl.description}`);
+          };
+        });
+        document.querySelectorAll("[data-load-fn]").forEach((btn) => {
+          btn.onclick = () => {
+            const f = state.functions.find((x) => x.name === btn.getAttribute("data-load-fn"));
+            if (!f) return;
+            Object.assign(state.fnDraft, { name: f.name, access: f.access, source: f.source, result: null });
+            render();
+          };
+        });
+        document.querySelectorAll("[data-delete-fn]").forEach((btn) => {
+          btn.onclick = async () => {
+            const name = btn.getAttribute("data-delete-fn");
+            if (!confirm(`Delete the function "${name}"? Games calling it will get fn_not_found. Its data stays.`)) return;
+            try {
+              await studioApi("DELETE", `/v1/studio/apps/${encodeURIComponent(app.id)}/functions/${encodeURIComponent(name)}`);
+              await loadInspectorExtras(app.id);
+              render();
+              toast(`Deleted ${name}`);
+            } catch (err) {
+              toast(err.message, true);
+            }
+          };
+        });
+        const deployBtn = document.getElementById("btnDeployFn");
+        if (deployBtn) {
+          deployBtn.onclick = async () => {
+            syncFnDraftFromDom();
+            const d = state.fnDraft;
+            if (!d.name) return toast("Name is required", true);
+            deployBtn.disabled = true;
+            try {
+              await studioApi("PUT", `/v1/studio/apps/${encodeURIComponent(app.id)}/functions/${encodeURIComponent(d.name)}`, { source: d.source, access: d.access });
+              await loadInspectorExtras(app.id);
+              render();
+              toast(`Deployed ${d.name}: call it with mDash.fn("${d.name}")`);
+            } catch (err) {
+              toast(err.message, true);
+            } finally {
+              deployBtn.disabled = false;
+            }
+          };
+        }
+        const run = async (btn, useDraft) => {
+          syncFnDraftFromDom();
+          const d = state.fnDraft;
+          if (!d.name) return toast("Name is required", true);
+          let args = null;
+          try {
+            args = d.argsText.trim() ? JSON.parse(d.argsText) : null;
+          } catch (err) {
+            return toast(`args must be valid JSON (${err.message})`, true);
+          }
+          btn.disabled = true;
+          try {
+            const res = await studioApi("POST", `/v1/studio/apps/${encodeURIComponent(app.id)}/functions/${encodeURIComponent(d.name)}/run`, useDraft ? { args, source: d.source } : { args });
+            d.result = res.data;
+            await loadFnLogs(app);
+            render();
+          } catch (err) {
+            toast(err.message, true);
+          } finally {
+            btn.disabled = false;
+          }
+        };
+        const draftBtn = document.getElementById("btnRunFnDraft");
+        if (draftBtn) draftBtn.onclick = () => run(draftBtn, true);
+        const deployedBtn = document.getElementById("btnRunFnDeployed");
+        if (deployedBtn) deployedBtn.onclick = () => run(deployedBtn, false);
+        const refreshBtn = document.getElementById("btnRefreshFnLogs");
+        if (refreshBtn) {
+          refreshBtn.onclick = async () => {
+            await loadFnLogs(app);
+            render();
+          };
+        }
+      }
+
       function renderRulesTab() {
         const d = state.rulesDraft;
         const mono = (t) => `<code style="font-family:var(--font-mono);color:var(--mint)">${esc(t)}</code>`;
@@ -2599,6 +2818,7 @@ mDash.ui.lobby(document.getElementById("lobby"), {
                 <button type="button" class="tab-btn ${state.activeTab === "starters" ? "active" : ""}" data-tab="starters">Starter Games</button>
                 <button type="button" class="tab-btn ${state.activeTab === "hosting" ? "active" : ""}" data-tab="hosting">Hosting</button>
                 <button type="button" class="tab-btn ${state.activeTab === "rules" ? "active" : ""}" data-tab="rules">📜 Game Rules</button>
+                <button type="button" class="tab-btn ${state.activeTab === "functions" ? "active" : ""}" data-tab="functions">⚡ Functions</button>
                 <button type="button" class="tab-btn ${state.activeTab === "wasm" ? "active" : ""}" data-tab="wasm">Advanced: WASM</button>
                 <button type="button" class="tab-btn ${state.activeTab === "bench" ? "active" : ""}" data-tab="bench">Live Testbench</button>
                 <button type="button" class="tab-btn ${state.activeTab === "access" ? "active" : ""}" data-tab="access">Origins & Access</button>
@@ -2609,6 +2829,7 @@ mDash.ui.lobby(document.getElementById("lobby"), {
               ${state.activeTab === "starters" ? renderStartersTab(app) : ""}
               ${state.activeTab === "hosting" ? `<div id="hostingRoot">${renderHostingBody(app)}</div>` : ""}
               ${state.activeTab === "rules" ? renderRulesTab() : ""}
+              ${state.activeTab === "functions" ? renderFunctionsTab() : ""}
               ${state.activeTab === "wasm" ? renderWasmTab() : ""}
               ${state.activeTab === "bench" ? renderTestbenchTab(app) : ""}
               ${state.activeTab === "access" ? renderAccessTab(app) : ""}
@@ -2864,6 +3085,8 @@ mDash.ui.lobby(document.getElementById("lobby"), {
             syncWasmDraftFromDom();
             state.activeTab = btn.getAttribute("data-tab");
             render();
+            const current = selectedApp();
+            if (state.activeTab === "functions" && current) loadFnLogs(current).then(() => state.activeTab === "functions" && render());
           };
         });
 
@@ -3264,6 +3487,7 @@ mDash.ui.lobby(document.getElementById("lobby"), {
         }
 
         bindRulesEvents(app);
+        bindFunctionsEvents(app);
 
         // WASM Referees tab bindings
         bindHookChipEvents(app);

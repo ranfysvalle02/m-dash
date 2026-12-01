@@ -19,7 +19,11 @@ fn dockerfile_copies_every_embedded_directory() {
             }
         }
     }
-    assert!(embedded.contains("starters") && embedded.contains("rules"));
+    assert!(
+        embedded.contains("starters")
+            && embedded.contains("rules")
+            && embedded.contains("functions")
+    );
     for dir in embedded {
         assert!(
             dockerfile.contains(&format!("COPY {dir} ./{dir}")),

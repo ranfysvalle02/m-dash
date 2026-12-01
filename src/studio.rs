@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::{
     config::{AppState, bson_now},
     error::ApiError,
-    rules,
+    functions, rules,
     wasm::{self, SimulateHookReq, UpsertHookReq},
 };
 
@@ -96,6 +96,10 @@ pub async fn get_studio_config(State(state): State<AppState>) -> Result<Json<Val
             "enabled": state.cfg.gemini_api_key.is_some(),
             "model": state.cfg.ai_model,
             "appDailyCap": state.cfg.ai_app_daily_cap,
+        },
+        "functions": {
+            "timeoutMs": state.cfg.fn_timeout.as_millis() as u64,
+            "appDailyCap": state.cfg.fn_app_daily_cap,
         },
         "sdk": {
             "embed": "/mdash-embed.js",
@@ -448,6 +452,74 @@ pub(crate) async fn verify_builder_owns_app(
     Ok(())
 }
 
+pub async fn get_studio_functions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if let Err(resp) = verify_builder_owns_app(&state, &headers, &id).await {
+        return Ok(resp);
+    }
+    let list = functions::list(&state, &id).await?;
+    Ok((StatusCode::OK, Json(json!({ "data": list }))))
+}
+
+pub async fn put_studio_function(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, name)): Path<(String, String)>,
+    Json(req): Json<functions::DeployReq>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if let Err(resp) = verify_builder_owns_app(&state, &headers, &id).await {
+        return Ok(resp);
+    }
+    let saved = functions::deploy(&state, &id, &name, req.source, req.access).await?;
+    Ok((StatusCode::OK, Json(json!({ "data": saved }))))
+}
+
+pub async fn delete_studio_function(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if let Err(resp) = verify_builder_owns_app(&state, &headers, &id).await {
+        return Ok(resp);
+    }
+    let deleted = functions::remove(&state, &id, &name).await?;
+    Ok((StatusCode::OK, Json(json!({ "deleted": deleted }))))
+}
+
+pub async fn post_studio_run_function(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, name)): Path<(String, String)>,
+    Json(req): Json<functions::StudioRunReq>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if let Err(resp) = verify_builder_owns_app(&state, &headers, &id).await {
+        return Ok(resp);
+    }
+    let out = functions::studio_run(&state, &id, &name, req).await?;
+    Ok((StatusCode::OK, Json(json!({ "data": out }))))
+}
+
+#[derive(Deserialize)]
+pub struct FunctionLogsQuery {
+    name: Option<String>,
+}
+
+pub async fn get_studio_function_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<FunctionLogsQuery>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if let Err(resp) = verify_builder_owns_app(&state, &headers, &id).await {
+        return Ok(resp);
+    }
+    let logs = functions::recent_logs(&state, &id, q.name.as_deref()).await?;
+    Ok((StatusCode::OK, Json(json!({ "data": logs }))))
+}
+
 pub async fn get_studio_app_rules(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -743,6 +815,31 @@ Your own game: deploy a rulebook to a room mode in **m-dash Studio → 📜 Game
 - Expressions are MongoDB aggregation expressions over `$state` (and `$members`). Variables: `$$me` (uid), `$$seat` (your seat; seats never shift when someone leaves), `$$seats` (uid per seat), `$$players` (filled seats), `$$action` (validated params). In the page, `room.seats` and `room.mySeat` match them. Helpers: `$setAt`, `$setKey`, `$getKey`, `$roll`, `$shuffle` (MongoDB's `$rand`), `$lineWinner`, `$call` (your `define`s). `after` steps run after every action, and an optional `status` expression can mark the room `playing` or `closed`.
 - `state.secret` is never sent to any player; `state.private[uid]` only to that player. Rejected moves throw with the rule's message (`err.code === "rule_rejected"`).
 - In rules rooms, state writes, the vault, and host intents are refused: `room.act` is the only way in.
+
+### Server Functions (rewards, shops, inventories, result checks)
+
+Logic outside a room runs as a **server function**: one JavaScript file deployed in **m-dash Studio → ⚡ Functions** (or `PUT /v1/fn/{{name}}` with an admin token), called from the game with one line:
+
+```js
+// functions/dailyReward.js — runs on m-dash, sandboxed, with the caller verified
+export default async function ({{ user, args, db, rooms, boards, log }}) {{
+  const today = new Date().toISOString().slice(0, 10);
+  const wallet = await db.collection("wallets").findOneAndUpdate(
+    {{ _id: user.id, lastClaim: {{ $ne: today }} }},
+    {{ $inc: {{ coins: 50 }}, $set: {{ lastClaim: today }} }},
+    {{ upsert: true }},
+  );
+  return {{ coins: wallet.coins }};
+}}
+
+// In the game
+const {{ coins }} = await mDash.fn("dailyReward");   // a second claim the same day rejects: err.code === "duplicate_key"
+```
+
+- `db.collection(name)` is this game's own data: `findOne`, `find`, `countDocuments`, `insertOne`, `updateOne`, `updateMany`, `findOneAndUpdate`, `deleteOne`, `deleteMany` with ordinary MongoDB filters and update operators (no `$where`, `$expr`, or pipelines). Documents ≤ 16 KB; put conditions in the filter so each write is atomic.
+- `rooms.get(code)` reads a room in this game (including hidden state, so return only what the player should see); `boards.submit(board, score, {{ meta, for }})` posts as a trusted server write, so `writer: "server"` boards accept it.
+- Throw `new Error("message")` (optionally with `e.code = "…"`) to refuse a call: the game gets `err.message` and `err.code`. Limits per call: 2 s, 32 MB, 50 ctx calls, no network, timers, or imports.
+- Full guide: FUNCTIONS.md in the m-dash repo.
 
 ### Rooms, Matchmaking, Blind Vault & Host Authority (browser-JS games)
 ```js

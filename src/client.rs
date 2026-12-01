@@ -821,6 +821,22 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
     live,
     on,
     auth,
+    /**
+     * Calls a server function deployed in Studio → ⚡ Functions and resolves with
+     * what it returned. A function's own error code (e.code = "…") becomes err.code.
+     */
+    fn: async (name, args) => {
+      try {
+        const res = await request("POST", `/v1/fn/${encodeURIComponent(name)}`, { args: args === undefined ? null : args });
+        return res.result;
+      } catch (err) {
+        if (err.code === "fn_error" && err.data && err.data.code) {
+          err.kind = "fn_error";
+          err.code = err.data.code;
+        }
+        throw err;
+      }
+    },
     /** Server-proxied generative AI (no key in the page). Bots and dealers belong in rules or room.host. */
     ai: {
       ask: (prompt, opts = {}) => request("POST", "/v1/ai/ask", { ...opts, prompt }),
@@ -2078,6 +2094,12 @@ export interface DashClient {
     guest(opts?: { displayName?: string }): Promise<PlayerProfile>;
     signOut(): void;
   };
+  /**
+   * Calls a server function (Studio → ⚡ Functions) and resolves with its return value.
+   * Rejects with err.code set to the function's own code (e.code = "…"), or
+   * "fn_error", "fn_timeout", "fn_limit", "fn_not_found", "fn_quota", "fn_busy".
+   */
+  fn<TResult = unknown, TArgs = unknown>(name: string, args?: TArgs): Promise<TResult>;
   /** Server-proxied generative AI for language features (trivia, judges, NPCs). Bots and dealers belong in rules (`room.act`) or `room.host`. */
   ai: {
     ask<TJson = unknown>(prompt: string, opts?: AiAskOptions): Promise<AiAskResult<TJson>>;

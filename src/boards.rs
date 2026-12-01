@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    auth::AuthedUser,
+    auth::{AuthedUser, PlayerProfile},
     avatars,
     config::{AppState, MAX_BOARD_META_BYTES, bson_after, bson_now, now_unix_secs},
     db::sanitize_doc_for_wire,
@@ -247,11 +247,11 @@ pub async fn get_board_config(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubmitScoreReq {
-    score: f64,
-    meta: Option<Value>,
-    user_id: Option<String>,
-    username: Option<String>,
-    display_name: Option<String>,
+    pub(crate) score: f64,
+    pub(crate) meta: Option<Value>,
+    pub(crate) user_id: Option<String>,
+    pub(crate) username: Option<String>,
+    pub(crate) display_name: Option<String>,
 }
 
 pub async fn post_board_score(
@@ -260,6 +260,30 @@ pub async fn post_board_score(
     Path(board): Path<String>,
     Json(req): Json<SubmitScoreReq>,
 ) -> Result<Json<Value>, ApiError> {
+    let out = submit_score(
+        &state,
+        &player.app_id,
+        player.is_privileged(),
+        &player.uid,
+        &profile,
+        &board,
+        req,
+    )
+    .await?;
+    Ok(Json(out))
+}
+
+/// Records a score as `self_uid`. On `writer: "server"` boards only a privileged
+/// caller may write, and it names the player in `req.user_id`.
+pub(crate) async fn submit_score(
+    state: &AppState,
+    app_id: &str,
+    privileged: bool,
+    self_uid: &str,
+    self_profile: &PlayerProfile,
+    board: &str,
+    req: SubmitScoreReq,
+) -> Result<Value, ApiError> {
     if !req.score.is_finite() {
         return Err(ApiError::bad_request("Score must be a finite number"));
     }
@@ -269,7 +293,7 @@ pub async fn post_board_score(
         return Err(ApiError::bad_request("Score meta exceeds 512 bytes"));
     }
 
-    let cfg = load_board_config(&state, &player.app_id, &board).await?;
+    let cfg = load_board_config(state, app_id, board).await?;
     if let Some(min) = cfg.min_score
         && req.score < min
     {
@@ -286,7 +310,7 @@ pub async fn post_board_score(
     }
 
     let (target_uid, target_username, target_display, target_avatar) = if cfg.writer == "server" {
-        if !player.is_privileged() {
+        if !privileged {
             return Err(ApiError::forbidden(
                 "This leaderboard requires server/admin writes",
             ));
@@ -296,7 +320,7 @@ pub async fn post_board_score(
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| ApiError::bad_request("userId required for server-written board"))?;
         // The player's own profile wins over names the server passes along.
-        let card = profiles::lookup(&state, &player.app_id, &uid).await;
+        let card = profiles::lookup(state, app_id, &uid).await;
         let uname = card
             .as_ref()
             .map(|c| c.username.clone())
@@ -312,16 +336,16 @@ pub async fn post_board_score(
     } else {
         // Strictly ignore client-supplied userId
         (
-            player.uid.clone(),
-            profile.username.clone(),
-            profile.display_name.clone(),
-            profile.avatar.clone(),
+            self_uid.to_string(),
+            self_profile.username.clone(),
+            self_profile.display_name.clone(),
+            self_profile.avatar.clone(),
         )
     };
 
     let (period, expires_at) = resolve_period_and_expiry(&cfg.reset, cfg.retain_periods, None);
     let scores: Collection<Document> = state.db.collection(routing::SCORES);
-    let filter = doc! { "_id": routing::score_id(&player.app_id, &board, &period, &target_uid) };
+    let filter = doc! { "_id": routing::score_id(app_id, board, &period, &target_uid) };
 
     let now = bson_now();
     let mut set_doc = doc! {
@@ -340,8 +364,8 @@ pub async fn post_board_score(
     let mut update = doc! {
         "$set": set_doc,
         "$setOnInsert": {
-            "appId": &player.app_id,
-            "board": &board,
+            "appId": app_id,
+            "board": board,
             "period": &period,
             "userId": &target_uid,
         }
@@ -388,13 +412,7 @@ pub async fn post_board_score(
     let new_score = updated.get_f64("score").unwrap_or(req.score);
     let updated_at = updated.get_datetime("updatedAt").copied().unwrap_or(now);
     let rank = compute_rank(
-        &scores,
-        &player.app_id,
-        &board,
-        &period,
-        &cfg.order,
-        new_score,
-        updated_at,
+        &scores, app_id, board, &period, &cfg.order, new_score, updated_at,
     )
     .await?;
 
@@ -404,11 +422,11 @@ pub async fn post_board_score(
         Some(old) => new_score > old,
     };
 
-    Ok(Json(json!({
+    Ok(json!({
         "entry": sanitize_doc_for_wire(&updated),
         "rank": rank,
         "improved": improved,
-    })))
+    }))
 }
 
 async fn compute_rank(

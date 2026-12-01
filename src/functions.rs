@@ -1,0 +1,1664 @@
+//! Server functions: small JavaScript functions a game's creator deploys in
+//! Studio and players call with `mDash.fn(name, args)`.
+//!
+//! Each call gets a brand-new QuickJS runtime on a blocking thread, with a memory
+//! cap, a stack cap, and an interrupt deadline, and nothing in it but standard
+//! JavaScript plus the `ctx` the function receives. There is no `fetch`, no
+//! filesystem, no timers, and no raw database handle: every `ctx.db` call is a
+//! JSON message to the host, which validates it and runs it against the game's
+//! own slice of one shared collection (`fn_data`), adding the game id to every
+//! filter itself. Calls are budgeted (wall time, database operations, result size)
+//! and every invocation is logged for Studio.
+
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use bson::{Bson, Document, doc, oid::ObjectId};
+use futures_util::TryStreamExt;
+use mongodb::{
+    Collection,
+    options::{FindOneAndUpdateOptions, ReturnDocument},
+};
+use rquickjs::{CatchResultExt, CaughtError, Context, Function, Module, Promise, Runtime};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    auth::{AuthedUser, PlayerProfile},
+    avatars, boards,
+    config::{AppState, bson_after, bson_now},
+    error::ApiError,
+    profiles, routing,
+    rules::json_to_bson,
+    vibe::take_daily_quota,
+};
+
+pub const FUNCTIONS: &str = "functions";
+pub const DATA: &str = "fn_data";
+pub const LOGS: &str = "function_logs";
+const QUOTA: &str = "fn_quota";
+
+const MAX_SOURCE_BYTES: usize = 64 * 1024;
+const MAX_FUNCTIONS: u64 = 50;
+const MAX_ARGS_BYTES: usize = 8 * 1024;
+const MAX_RESULT_BYTES: usize = 256 * 1024;
+pub const MAX_DOC_BYTES: i64 = 16 * 1024;
+const MAX_DOCS_PER_GAME: i64 = 25_000;
+const MAX_OPS: u32 = 50;
+const MAX_FIND: i64 = 100;
+const MAX_SKIP: u64 = 10_000;
+const MAX_LOG_LINES: usize = 50;
+const MAX_LOG_LINE: usize = 500;
+const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
+const STACK_LIMIT: usize = 512 * 1024;
+const LOG_TTL: Duration = Duration::from_secs(3 * 86_400);
+const MAX_FILTER_DEPTH: usize = 12;
+const DEPLOY_CHECK_TIME: Duration = Duration::from_secs(1);
+
+/// Operators that would run code or escape the document being matched.
+const FORBIDDEN_OPS: [&str; 6] = [
+    "$where",
+    "$function",
+    "$accumulator",
+    "$expr",
+    "$jsonSchema",
+    "$text",
+];
+const UPDATE_OPS: [&str; 14] = [
+    "$set",
+    "$unset",
+    "$inc",
+    "$mul",
+    "$min",
+    "$max",
+    "$push",
+    "$addToSet",
+    "$pull",
+    "$pullAll",
+    "$pop",
+    "$rename",
+    "$setOnInsert",
+    "$currentDate",
+];
+
+/// Starter functions Studio offers: (name, access, what it shows, sample args, source).
+pub const TEMPLATES: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        "dailyReward",
+        "player",
+        "50 coins once a day per player, in one atomic write",
+        "null",
+        include_str!("../functions/daily-reward.js"),
+    ),
+    (
+        "buyItem",
+        "player",
+        "Spend coins on an item; coins can never go negative",
+        r#"{ "item": "sword" }"#,
+        include_str!("../functions/buy-item.js"),
+    ),
+    (
+        "submitRun",
+        "player",
+        "Validate a result before it reaches a writer: \"server\" leaderboard",
+        r#"{ "ms": 312 }"#,
+        include_str!("../functions/submit-run.js"),
+    ),
+    (
+        "payWinner",
+        "player",
+        "Read a finished rules room and pay its winner exactly once",
+        r#"{ "code": "ABCDE" }"#,
+        include_str!("../functions/pay-winner.js"),
+    ),
+];
+
+pub async fn get_templates() -> Json<Value> {
+    let data: Vec<Value> = TEMPLATES
+        .iter()
+        .map(|(name, access, description, args, source)| {
+            json!({ "name": name, "access": access, "description": description, "sampleArgs": args, "source": source })
+        })
+        .collect();
+    Json(json!({ "data": data }))
+}
+
+const PRELUDE: &str = r#"
+"use strict";
+(() => {
+  const host = globalThis.__mdash_host;
+  const writeLog = globalThis.__mdash_log;
+  delete globalThis.__mdash_host;
+  delete globalThis.__mdash_log;
+  const call = (op, body) => {
+    const res = JSON.parse(host(JSON.stringify({ ...body, op })));
+    if (res.ok) return res.value;
+    const err = new Error(res.error);
+    err.code = res.code;
+    throw err;
+  };
+  const collection = (name) => {
+    if (typeof name !== "string") throw new TypeError("db.collection(name) takes a string");
+    const coll = name;
+    return Object.freeze({
+      findOne: (filter = {}, options = {}) => call("findOne", { coll, filter, options }),
+      find: (filter = {}, options = {}) => call("find", { coll, filter, options }),
+      countDocuments: (filter = {}, options = {}) => call("countDocuments", { coll, filter, options }),
+      insertOne: (doc) => call("insertOne", { coll, doc }),
+      updateOne: (filter, update, options = {}) => call("updateOne", { coll, filter, update, options }),
+      updateMany: (filter, update, options = {}) => call("updateMany", { coll, filter, update, options }),
+      findOneAndUpdate: (filter, update, options = {}) => call("findOneAndUpdate", { coll, filter, update, options }),
+      deleteOne: (filter) => call("deleteOne", { coll, filter }),
+      deleteMany: (filter) => call("deleteMany", { coll, filter }),
+    });
+  };
+  const text = (v) => {
+    if (typeof v === "string") return v;
+    if (v instanceof Error) return `${v.name}: ${v.message}`;
+    try { return JSON.stringify(v); } catch { return String(v); }
+  };
+  const log = (...parts) => writeLog(parts.map(text).join(" "));
+  globalThis.console = Object.freeze({ log, info: log, warn: log, error: log, debug: log });
+  globalThis.__mdash_run = async (fn, input) => {
+    const { user, args, game } = JSON.parse(input);
+    const ctx = Object.freeze({
+      user,
+      args,
+      game,
+      log,
+      db: Object.freeze({ collection }),
+      rooms: Object.freeze({ get: (code) => call("rooms.get", { code: String(code ?? "") }) }),
+      boards: Object.freeze({
+        submit: (board, score, opts = {}) => call("boards.submit", { board, score, meta: opts.meta, for: opts.for }),
+      }),
+    });
+    const out = await fn(ctx);
+    return JSON.stringify(out === undefined ? null : out);
+  };
+})();
+"#;
+
+// ---------------------------------------------------------------------------
+// Names and validation
+// ---------------------------------------------------------------------------
+
+fn valid_name(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+pub fn validate_fn_name(name: &str) -> Result<String, ApiError> {
+    let name = name.trim();
+    if !valid_name(name, 48) {
+        return Err(ApiError::bad_request(
+            "Function names are 1..48 letters, digits, '_' or '-', starting with a letter",
+        ));
+    }
+    Ok(name.to_string())
+}
+
+fn check_path(path: &str, update: bool) -> Result<(), String> {
+    if path.is_empty() || path.len() > 200 {
+        return Err(format!("Field path '{path}' is empty or too long"));
+    }
+    for seg in path.split('.') {
+        let positional = update && (seg == "$" || seg == "$[]");
+        if seg.is_empty() || seg.contains('\0') || (seg.starts_with('$') && !positional) {
+            return Err(format!("'{path}' isn't a field path"));
+        }
+    }
+    Ok(())
+}
+
+fn reject_forbidden(v: &Value, depth: usize) -> Result<(), String> {
+    if depth > MAX_FILTER_DEPTH {
+        return Err("Query nests too deeply".into());
+    }
+    match v {
+        Value::Object(map) => {
+            for (k, child) in map {
+                if FORBIDDEN_OPS.contains(&k.as_str()) {
+                    return Err(format!("{k} isn't allowed in functions"));
+                }
+                reject_forbidden(child, depth + 1)?;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                reject_forbidden(item, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// A function's filter with every field moved under `d.`. Values are matched as
+/// data (query values never evaluate field paths), and code-running operators
+/// are refused.
+pub(crate) fn translate_filter(v: &Value, depth: usize) -> Result<Document, String> {
+    if depth > MAX_FILTER_DEPTH {
+        return Err("Query nests too deeply".into());
+    }
+    let obj = v
+        .as_object()
+        .ok_or("A filter is an object like { coins: { $gte: 10 } }")?;
+    let mut out = Document::new();
+    for (k, val) in obj {
+        if k.starts_with('$') {
+            match k.as_str() {
+                "$and" | "$or" | "$nor" => {
+                    let list = val
+                        .as_array()
+                        .filter(|l| !l.is_empty() && l.len() <= 50)
+                        .ok_or_else(|| format!("{k} takes a list of 1..50 filters"))?;
+                    let parts = list
+                        .iter()
+                        .map(|f| translate_filter(f, depth + 1).map(Bson::Document))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    out.insert(k.clone(), parts);
+                }
+                "$comment" => {}
+                _ => return Err(format!("{k} isn't allowed at the top of a filter")),
+            }
+        } else {
+            check_path(k, false)?;
+            reject_forbidden(val, depth + 1)?;
+            out.insert(format!("d.{k}"), json_to_bson(val));
+        }
+    }
+    Ok(out)
+}
+
+/// The full filter for one game's collection: the game and collection are fixed
+/// at the top; the function's own conditions can only narrow them.
+pub(crate) fn scope_filter(app_id: &str, coll: &str, filter: &Value) -> Result<Document, String> {
+    let mut out = doc! { "a": app_id, "c": coll };
+    if !filter.is_null() {
+        let inner = translate_filter(filter, 0)?;
+        if !inner.is_empty() {
+            out.insert("$and", vec![Bson::Document(inner)]);
+        }
+    }
+    Ok(out)
+}
+
+/// Update operators only (no replacements or pipelines), every path under `d.`.
+pub(crate) fn translate_update(v: &Value) -> Result<Document, String> {
+    let obj = v.as_object().filter(|o| !o.is_empty()).ok_or(
+        "An update is an object of operators like { $inc: { coins: 1 } } (replacements and pipelines aren't supported)",
+    )?;
+    let mut out = Document::new();
+    for (op, fields) in obj {
+        if !UPDATE_OPS.contains(&op.as_str()) {
+            return Err(format!(
+                "'{op}' isn't a supported update operator (use {})",
+                UPDATE_OPS.join(", ")
+            ));
+        }
+        let fields = fields
+            .as_object()
+            .filter(|f| !f.is_empty())
+            .ok_or_else(|| format!("{op} takes an object of field paths"))?;
+        let mut inner = Document::new();
+        for (path, val) in fields {
+            check_path(path, true)?;
+            if path == "_id" || path.starts_with("_id.") {
+                return Err("_id can't change; to upsert by id, put _id in the filter".into());
+            }
+            reject_forbidden(val, 0)?;
+            let val = if op == "$rename" {
+                let to = val.as_str().ok_or("$rename values are field paths")?;
+                check_path(to, false)?;
+                if to == "_id" || to.starts_with("_id.") {
+                    return Err("_id can't change".into());
+                }
+                Bson::String(format!("d.{to}"))
+            } else {
+                json_to_bson(val)
+            };
+            inner.insert(format!("d.{path}"), val);
+        }
+        out.insert(op.clone(), inner);
+    }
+    Ok(out)
+}
+
+fn check_doc_keys(v: &Value, depth: usize) -> Result<(), String> {
+    if depth > 16 {
+        return Err("Documents nest at most 16 levels".into());
+    }
+    match v {
+        Value::Object(map) => {
+            for (k, child) in map {
+                if k.is_empty() || k.starts_with('$') || k.contains('.') || k.contains('\0') {
+                    return Err(format!(
+                        "Field name '{k}' can't be empty, start with '$', or contain '.'"
+                    ));
+                }
+                check_doc_keys(child, depth + 1)?;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                check_doc_keys(item, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// A new document's body and id. Missing ids become ObjectId hex strings.
+pub(crate) fn prepare_insert(v: &Value) -> Result<(Bson, Document), String> {
+    let obj = v
+        .as_object()
+        .ok_or("insertOne takes an object like { name: \"sword\" }")?;
+    check_doc_keys(v, 0)?;
+    let mut d = Document::new();
+    let id = match obj.get("_id") {
+        None | Some(Value::Null) => Bson::String(ObjectId::new().to_hex()),
+        Some(Value::String(s)) if !s.is_empty() && s.len() <= 200 => Bson::String(s.clone()),
+        Some(Value::Number(n)) => json_to_bson(&Value::Number(n.clone())),
+        Some(_) => return Err("_id must be a string or a number".into()),
+    };
+    d.insert("_id", id.clone());
+    for (k, val) in obj {
+        if k != "_id" {
+            d.insert(k.clone(), json_to_bson(val));
+        }
+    }
+    Ok((id, d))
+}
+
+fn translate_projection(v: &Value) -> Result<Option<Document>, String> {
+    let Some(obj) = v.as_object().filter(|o| !o.is_empty()) else {
+        return Ok(None);
+    };
+    let mut out = doc! { "_id": 0 };
+    let mut includes = false;
+    for (k, val) in obj {
+        check_path(k, false)?;
+        let on = match val {
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_f64() != Some(0.0),
+            _ => return Err("Projection values are 1 or 0".into()),
+        };
+        includes |= on;
+        out.insert(format!("d.{k}"), if on { 1 } else { 0 });
+    }
+    if includes && !obj.contains_key("_id") {
+        out.insert("d._id", 1);
+    }
+    Ok(Some(out))
+}
+
+fn translate_sort(v: &Value) -> Result<Option<Document>, String> {
+    let Some(obj) = v.as_object().filter(|o| !o.is_empty()) else {
+        return Ok(None);
+    };
+    let mut out = Document::new();
+    for (k, val) in obj {
+        check_path(k, false)?;
+        let dir = match val.as_i64() {
+            Some(1) => 1,
+            Some(-1) => -1,
+            _ => return Err("Sort values are 1 or -1".into()),
+        };
+        out.insert(format!("d.{k}"), dir);
+    }
+    Ok(Some(out))
+}
+
+/// BSON as plain JSON for JavaScript: dates become ISO strings, ids hex strings.
+pub(crate) fn bson_to_json(b: &Bson) -> Value {
+    match b {
+        Bson::Null | Bson::Undefined => Value::Null,
+        Bson::Boolean(v) => json!(v),
+        Bson::Int32(v) => json!(v),
+        Bson::Int64(v) => json!(v),
+        Bson::Double(v) => json!(v),
+        Bson::String(v) => json!(v),
+        Bson::DateTime(v) => json!(v.try_to_rfc3339_string().unwrap_or_default()),
+        Bson::ObjectId(v) => json!(v.to_hex()),
+        Bson::Decimal128(v) => json!(v.to_string()),
+        Bson::Array(items) => Value::Array(items.iter().map(bson_to_json).collect()),
+        Bson::Document(d) => Value::Object(
+            d.iter()
+                .map(|(k, v)| (k.clone(), bson_to_json(v)))
+                .collect(),
+        ),
+        other => json!(other.to_string()),
+    }
+}
+
+fn unwrap_data(doc: Option<Document>) -> Value {
+    doc.and_then(|d| d.get("d").cloned())
+        .map(|d| bson_to_json(&d))
+        .unwrap_or(Value::Null)
+}
+
+// ---------------------------------------------------------------------------
+// The host side of ctx: database, rooms, and boards
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct Caller {
+    pub uid: String,
+    pub username: String,
+    pub display_name: String,
+    pub avatar: String,
+    pub admin: bool,
+    /// "player", "admin", or "studio" (for logs).
+    pub via: &'static str,
+}
+
+impl Caller {
+    pub fn player(uid: &str, profile: &PlayerProfile, admin: bool) -> Self {
+        Self {
+            uid: uid.to_string(),
+            username: profile.username.clone(),
+            display_name: profile.display_name.clone(),
+            avatar: profile.avatar.clone(),
+            admin,
+            via: if admin { "admin" } else { "player" },
+        }
+    }
+
+    pub fn studio() -> Self {
+        Self {
+            uid: "studio-test".into(),
+            username: "studio-test".into(),
+            display_name: "Studio test".into(),
+            avatar: avatars::default_for("studio-test"),
+            admin: true,
+            via: "studio",
+        }
+    }
+
+    fn profile(&self) -> PlayerProfile {
+        PlayerProfile {
+            username: self.username.clone(),
+            display_name: self.display_name.clone(),
+            avatar: self.avatar.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct HostError {
+    code: &'static str,
+    message: String,
+}
+
+fn host_err(code: &'static str, message: impl Into<String>) -> HostError {
+    HostError {
+        code,
+        message: message.into(),
+    }
+}
+
+fn bad(message: impl Into<String>) -> HostError {
+    host_err("bad_request", message)
+}
+
+fn mongo_err(e: mongodb::error::Error) -> HostError {
+    use mongodb::error::{ErrorKind, WriteFailure};
+    let code = match e.kind.as_ref() {
+        ErrorKind::Write(WriteFailure::WriteError(w)) => Some(w.code),
+        ErrorKind::Command(c) => Some(c.code),
+        ErrorKind::InsertMany(m) => m
+            .write_errors
+            .as_ref()
+            .and_then(|w| w.first())
+            .map(|w| w.code),
+        _ => None,
+    };
+    match code {
+        Some(11000) => host_err(
+            "duplicate_key",
+            "A document with this _id already exists in this collection",
+        ),
+        Some(121) => host_err(
+            "doc_too_large",
+            format!("Documents are limited to {} KB", MAX_DOC_BYTES / 1024),
+        ),
+        _ => {
+            let msg = match e.kind.as_ref() {
+                ErrorKind::Command(c) => c.message.clone(),
+                ErrorKind::Write(WriteFailure::WriteError(w)) => w.message.clone(),
+                _ => "Database error".into(),
+            };
+            host_err("db_error", msg)
+        }
+    }
+}
+
+struct Host {
+    state: AppState,
+    app_id: String,
+    caller: Caller,
+}
+
+impl Host {
+    fn data(&self) -> Collection<Document> {
+        self.state.db.collection(DATA)
+    }
+
+    fn quota(&self) -> Collection<Document> {
+        self.state.db.collection(QUOTA)
+    }
+
+    async fn check_storage(&self) -> Result<(), HostError> {
+        let used = self
+            .quota()
+            .find_one(doc! { "_id": &self.app_id })
+            .await
+            .map_err(mongo_err)?
+            .and_then(|d| d.get_i64("docs").ok())
+            .unwrap_or(0);
+        if used >= MAX_DOCS_PER_GAME {
+            return Err(host_err(
+                "storage_full",
+                format!(
+                    "This game stores the maximum of {MAX_DOCS_PER_GAME} documents; delete some first"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn count_docs(&self, delta: i64) {
+        if delta != 0 {
+            let _ = self
+                .quota()
+                .update_one(
+                    doc! { "_id": &self.app_id },
+                    doc! { "$inc": { "docs": delta } },
+                )
+                .upsert(true)
+                .await;
+        }
+    }
+
+    async fn run(&self, req: Value) -> Result<Value, HostError> {
+        let op = req
+            .get("op")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        match op.as_str() {
+            "rooms.get" => self.room(&req).await,
+            "boards.submit" => self.submit_score(&req).await,
+            _ => self.collection_op(&op, &req).await,
+        }
+    }
+
+    async fn collection_op(&self, op: &str, req: &Value) -> Result<Value, HostError> {
+        let coll = req.get("coll").and_then(Value::as_str).unwrap_or_default();
+        if !valid_name(coll, 64) {
+            return Err(bad(
+                "Collection names are 1..64 letters, digits, '_' or '-', starting with a letter",
+            ));
+        }
+        let empty = json!({});
+        let filter_src = req.get("filter").unwrap_or(&empty);
+        let options = req
+            .get("options")
+            .filter(|o| o.is_object())
+            .unwrap_or(&empty);
+        let filter = scope_filter(&self.app_id, coll, filter_src).map_err(bad)?;
+        let projection =
+            translate_projection(options.get("projection").unwrap_or(&Value::Null)).map_err(bad)?;
+        let sort = translate_sort(options.get("sort").unwrap_or(&Value::Null)).map_err(bad)?;
+        let upsert = options
+            .get("upsert")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let data = self.data();
+
+        match op {
+            "findOne" => {
+                let found = data
+                    .find_one(filter)
+                    .projection(projection.unwrap_or_else(|| doc! { "d": 1 }))
+                    .sort(sort.unwrap_or_default())
+                    .await
+                    .map_err(mongo_err)?;
+                Ok(unwrap_data(found))
+            }
+            "find" => {
+                let limit = options
+                    .get("limit")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(MAX_FIND)
+                    .clamp(1, MAX_FIND);
+                let skip = options
+                    .get("skip")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(MAX_SKIP);
+                let mut cursor = data
+                    .find(filter)
+                    .projection(projection.unwrap_or_else(|| doc! { "d": 1 }))
+                    .sort(sort.unwrap_or_default())
+                    .limit(limit)
+                    .skip(skip)
+                    .await
+                    .map_err(mongo_err)?;
+                let mut out = Vec::new();
+                while let Some(d) = cursor.try_next().await.map_err(mongo_err)? {
+                    out.push(unwrap_data(Some(d)));
+                }
+                Ok(Value::Array(out))
+            }
+            "countDocuments" => {
+                let limit = options
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(10_000)
+                    .clamp(1, 10_000);
+                let n = data
+                    .count_documents(filter)
+                    .limit(limit)
+                    .await
+                    .map_err(mongo_err)?;
+                Ok(json!(n))
+            }
+            "insertOne" => {
+                let (id, body) =
+                    prepare_insert(req.get("doc").unwrap_or(&Value::Null)).map_err(bad)?;
+                self.check_storage().await?;
+                data.insert_one(doc! {
+                    "a": &self.app_id,
+                    "c": coll,
+                    "d": body,
+                    "at": bson_now(),
+                })
+                .await
+                .map_err(mongo_err)?;
+                self.count_docs(1).await;
+                Ok(json!({ "insertedId": bson_to_json(&id) }))
+            }
+            "updateOne" | "updateMany" | "findOneAndUpdate" => {
+                let mut update =
+                    translate_update(req.get("update").unwrap_or(&Value::Null)).map_err(bad)?;
+                if upsert {
+                    self.check_storage().await?;
+                    // An upsert without an _id in the filter would create a document
+                    // with no id; give it one, as insertOne does.
+                    if filter_src.get("_id").is_none() {
+                        let mut on_insert = update
+                            .get_document("$setOnInsert")
+                            .cloned()
+                            .unwrap_or_default();
+                        on_insert.insert("d._id", ObjectId::new().to_hex());
+                        update.insert("$setOnInsert", on_insert);
+                    }
+                }
+                if op == "findOneAndUpdate" {
+                    let before =
+                        options.get("returnDocument").and_then(Value::as_str) == Some("before");
+                    let existed = if upsert {
+                        data.count_documents(filter.clone())
+                            .limit(1)
+                            .await
+                            .map_err(mongo_err)?
+                            > 0
+                    } else {
+                        true
+                    };
+                    let found = data
+                        .find_one_and_update(filter, update)
+                        .with_options(
+                            FindOneAndUpdateOptions::builder()
+                                .upsert(upsert)
+                                .sort(sort)
+                                .projection(projection.unwrap_or_else(|| doc! { "d": 1 }))
+                                .return_document(if before {
+                                    ReturnDocument::Before
+                                } else {
+                                    ReturnDocument::After
+                                })
+                                .build(),
+                        )
+                        .await
+                        .map_err(mongo_err)?;
+                    if !existed {
+                        self.count_docs(1).await;
+                    }
+                    return Ok(unwrap_data(found));
+                }
+                let res = if op == "updateOne" {
+                    data.update_one(filter, update).upsert(upsert).await
+                } else {
+                    data.update_many(filter, update).upsert(upsert).await
+                }
+                .map_err(mongo_err)?;
+                if res.upserted_id.is_some() {
+                    self.count_docs(1).await;
+                }
+                Ok(json!({
+                    "matchedCount": res.matched_count,
+                    "modifiedCount": res.modified_count,
+                    "upserted": res.upserted_id.is_some(),
+                }))
+            }
+            "deleteOne" | "deleteMany" => {
+                let res = if op == "deleteOne" {
+                    data.delete_one(filter).await
+                } else {
+                    data.delete_many(filter).await
+                }
+                .map_err(mongo_err)?;
+                self.count_docs(-(res.deleted_count as i64)).await;
+                Ok(json!({ "deletedCount": res.deleted_count }))
+            }
+            other => Err(bad(format!("Unknown database operation '{other}'"))),
+        }
+    }
+
+    /// A room in this game, with its full state (functions are the game's own code).
+    async fn room(&self, req: &Value) -> Result<Value, HostError> {
+        let code = req
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_uppercase();
+        if code.is_empty() || code.len() > 16 {
+            return Err(bad("rooms.get(code) takes a room code"));
+        }
+        let found = self
+            .state
+            .db
+            .collection::<Document>(routing::ROOMS)
+            .find_one(doc! { "_id": routing::room_id(&self.app_id, &code) })
+            .await
+            .map_err(mongo_err)?;
+        Ok(found.map_or(Value::Null, |mut d| {
+            for key in ["_id", "vault", "expiresAt", "appPk", "instanceId"] {
+                d.remove(key);
+            }
+            bson_to_json(&Bson::Document(d))
+        }))
+    }
+
+    /// Records a score as a trusted server write, so `writer: "server"` boards
+    /// accept it. Defaults to the caller; `for` names another player.
+    async fn submit_score(&self, req: &Value) -> Result<Value, HostError> {
+        let board = req.get("board").and_then(Value::as_str).unwrap_or_default();
+        if !valid_name(board, 64) {
+            return Err(bad(
+                "boards.submit(board, score) takes a board name of letters, digits, '_' or '-'",
+            ));
+        }
+        let score = req
+            .get("score")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| bad("Score must be a number"))?;
+        let target = match req.get("for").and_then(Value::as_str) {
+            Some(uid) if !uid.trim().is_empty() => uid.trim().to_string(),
+            _ if self.caller.via == "studio" => {
+                return Err(bad(
+                    "Studio test runs have no player: pass { for: userId } to boards.submit",
+                ));
+            }
+            _ => self.caller.uid.clone(),
+        };
+        let profile = if target == self.caller.uid {
+            self.caller.profile()
+        } else {
+            let card = profiles::lookup(&self.state, &self.app_id, &target)
+                .await
+                .ok_or_else(|| bad(format!("No player '{target}' in this game")))?;
+            PlayerProfile {
+                username: card.username,
+                display_name: card.display_name,
+                avatar: card.avatar,
+            }
+        };
+        let out = boards::submit_score(
+            &self.state,
+            &self.app_id,
+            true,
+            &target,
+            &profile,
+            board,
+            boards::SubmitScoreReq {
+                score,
+                meta: req.get("meta").filter(|m| !m.is_null()).cloned(),
+                user_id: Some(target.clone()),
+                username: None,
+                display_name: None,
+            },
+        )
+        .await
+        .map_err(|e| host_err("board_error", e.message))?;
+        Ok(json!({
+            "rank": out["rank"],
+            "improved": out["improved"],
+            "score": out["entry"]["score"],
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The JavaScript sandbox
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Failure {
+    /// The function threw (or a ctx call failed and it didn't catch it).
+    Thrown {
+        message: String,
+        code: Option<String>,
+    },
+    Timeout,
+    Limit(String),
+    /// The source doesn't compile or doesn't export a function.
+    Invalid(String),
+}
+
+pub struct Outcome {
+    pub result: Result<Value, Failure>,
+    pub logs: Vec<String>,
+    pub ops: u32,
+    pub ms: u64,
+}
+
+/// What `ctx.db` and friends call into; `None` while not armed (module top level).
+type HostFn = Box<dyn FnMut(&str) -> String>;
+
+fn caught_to_failure(e: CaughtError<'_>, timed_out: bool) -> Failure {
+    if timed_out {
+        return Failure::Timeout;
+    }
+    let (message, code) = match &e {
+        CaughtError::Exception(ex) => (
+            ex.message().unwrap_or_else(|| "Error".into()),
+            ex.as_object()
+                .get::<_, Option<String>>("code")
+                .ok()
+                .flatten(),
+        ),
+        CaughtError::Value(v) => (
+            v.as_string()
+                .and_then(|s| s.to_string().ok())
+                .unwrap_or_else(|| "The function threw a non-Error value".into()),
+            None,
+        ),
+        CaughtError::Error(rquickjs::Error::WouldBlock) => {
+            return Failure::Invalid(
+                "The function's promise never settled (functions have no timers or network to wait on)"
+                    .into(),
+            );
+        }
+        CaughtError::Error(err) => (err.to_string(), None),
+    };
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("out of memory") {
+        return Failure::Limit(format!(
+            "The function ran out of memory ({} MB)",
+            MEMORY_LIMIT / (1024 * 1024)
+        ));
+    }
+    if lower.contains("interrupted") {
+        return Failure::Timeout;
+    }
+    if lower.contains("stack overflow") || lower.contains("maximum call stack") {
+        return Failure::Limit("The function recursed too deeply".into());
+    }
+    Failure::Thrown { message, code }
+}
+
+/// Runs `source`'s default export with `input` (JSON) in a fresh sandbox.
+/// `host` is None for deploy checks, which only evaluate the module.
+fn run_js(
+    source: &str,
+    input: &str,
+    deadline: Instant,
+    host: Option<HostFn>,
+) -> (Result<Value, Failure>, Vec<String>) {
+    let logs = Rc::new(RefCell::new(Vec::<String>::new()));
+    let result = run_js_inner(source, input, deadline, host, logs.clone());
+    let logs = logs.borrow().clone();
+    (result, logs)
+}
+
+fn run_js_inner(
+    source: &str,
+    input: &str,
+    deadline: Instant,
+    host: Option<HostFn>,
+    logs: Rc<RefCell<Vec<String>>>,
+) -> Result<Value, Failure> {
+    let internal = |e: rquickjs::Error| Failure::Invalid(format!("Sandbox error: {e}"));
+    let rt = Runtime::new().map_err(internal)?;
+    rt.set_memory_limit(MEMORY_LIMIT);
+    rt.set_max_stack_size(STACK_LIMIT);
+    let timed_out = Rc::new(Cell::new(false));
+    let flag = timed_out.clone();
+    rt.set_interrupt_handler(Some(Box::new(move || {
+        let over = Instant::now() >= deadline;
+        if over {
+            flag.set(true);
+        }
+        over
+    })));
+    let context = Context::full(&rt).map_err(internal)?;
+    let run_host = host.is_some();
+    let host = Rc::new(RefCell::new(host));
+    let armed = Rc::new(Cell::new(false));
+
+    context.with(|ctx| -> Result<Value, Failure> {
+        let globals = ctx.globals();
+        let (h, a) = (host.clone(), armed.clone());
+        let host_fn = Function::new(ctx.clone(), move |req: String| -> String {
+            if !a.get() {
+                return json!({ "ok": false, "code": "not_ready", "error": "ctx is only usable inside the function" }).to_string();
+            }
+            match h.borrow_mut().as_mut() {
+                Some(f) => f(&req),
+                None => json!({ "ok": false, "code": "not_ready", "error": "No host" }).to_string(),
+            }
+        })
+        .map_err(internal)?;
+        let sink = logs.clone();
+        let log_fn = Function::new(ctx.clone(), move |line: String| {
+            let mut logs = sink.borrow_mut();
+            if logs.len() < MAX_LOG_LINES {
+                logs.push(line.chars().take(MAX_LOG_LINE).collect());
+            }
+        })
+        .map_err(internal)?;
+        globals.set("__mdash_host", host_fn).map_err(internal)?;
+        globals.set("__mdash_log", log_fn).map_err(internal)?;
+        ctx.eval::<(), _>(PRELUDE).map_err(internal)?;
+        let runner: Function = globals.get("__mdash_run").map_err(internal)?;
+        globals.remove("__mdash_run").map_err(internal)?;
+
+        let failed = |e: CaughtError<'_>| caught_to_failure(e, timed_out.get());
+        let declared = Module::declare(ctx.clone(), "function.js", source)
+            .catch(&ctx)
+            .map_err(|e| match failed(e) {
+                Failure::Thrown { message, .. } => Failure::Invalid(message),
+                other => other,
+            })?;
+        let (module, done) = declared.eval().catch(&ctx).map_err(failed)?;
+        done.finish::<()>().catch(&ctx).map_err(failed)?;
+        let main: Option<Function> = module.get("default").catch(&ctx).map_err(failed)?;
+        let main = main.ok_or_else(|| {
+            Failure::Invalid(
+                "Export your function: export default async function ({ user, args, db }) { … }"
+                    .into(),
+            )
+        })?;
+        if !run_host {
+            return Ok(Value::Null);
+        }
+
+        armed.set(true);
+        let promise: Promise = runner
+            .call((main, input.to_string()))
+            .catch(&ctx)
+            .map_err(failed)?;
+        let out: String = promise.finish().catch(&ctx).map_err(failed)?;
+        armed.set(false);
+        if out.len() > MAX_RESULT_BYTES {
+            return Err(Failure::Limit(format!(
+                "The function's result is larger than {} KB",
+                MAX_RESULT_BYTES / 1024
+            )));
+        }
+        serde_json::from_str(&out).map_err(|e| Failure::Invalid(format!("Bad result: {e}")))
+    })
+}
+
+/// Compiles and evaluates a function's module (without calling it) so syntax
+/// errors and a missing default export fail at deploy time.
+pub async fn check_source(source: String) -> Result<(), String> {
+    let checked = tokio::task::spawn_blocking(move || {
+        run_js(&source, "null", Instant::now() + DEPLOY_CHECK_TIME, None).0
+    })
+    .await
+    .map_err(|e| format!("Check failed: {e}"))?;
+    match checked {
+        Ok(_) => Ok(()),
+        Err(Failure::Invalid(m)) | Err(Failure::Limit(m)) => Err(m),
+        Err(Failure::Thrown { message, .. }) => {
+            Err(format!("The module threw while loading: {message}"))
+        }
+        Err(Failure::Timeout) => Err("The module's top-level code never finished".into()),
+    }
+}
+
+/// Runs `source` for `caller` with the game's ctx. Budget, deadline, and the
+/// database bridge are enforced here, on a blocking thread.
+pub async fn execute(
+    state: &AppState,
+    app_id: &str,
+    source: String,
+    caller: Caller,
+    args: Value,
+) -> Result<Outcome, ApiError> {
+    if serde_json::to_vec(&args).map(|b| b.len()).unwrap_or(0) > MAX_ARGS_BYTES {
+        return Err(ApiError::bad_request("Function args exceed 8 KB"));
+    }
+    let permit = tokio::time::timeout(
+        Duration::from_secs(3),
+        state.fn_permits.clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "fn_busy",
+            "Server functions are busy; retry shortly",
+        )
+    })?
+    .map_err(|_| ApiError::internal("Function executor unavailable"))?;
+
+    let input = json!({
+        "user": {
+            "id": caller.uid,
+            "username": caller.username,
+            "displayName": caller.display_name,
+            "avatar": caller.avatar,
+        },
+        "args": args,
+        "game": { "id": app_id },
+    })
+    .to_string();
+    let started = Instant::now();
+    let deadline = started + state.cfg.fn_timeout;
+    let handle = tokio::runtime::Handle::current();
+    let host = Host {
+        state: state.clone(),
+        app_id: app_id.to_string(),
+        caller,
+    };
+    let ops = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counter = ops.clone();
+
+    let (result, logs) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let bridge: HostFn = Box::new(move |req: &str| {
+            let reply = |r: Result<Value, HostError>| match r {
+                Ok(value) => json!({ "ok": true, "value": value }).to_string(),
+                Err(e) => json!({ "ok": false, "code": e.code, "error": e.message }).to_string(),
+            };
+            let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n > MAX_OPS {
+                return reply(Err(host_err(
+                    "fn_limit",
+                    format!("A function call can make at most {MAX_OPS} ctx calls"),
+                )));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return reply(Err(host_err("fn_timeout", "Out of time")));
+            }
+            let parsed: Value = match serde_json::from_str(req) {
+                Ok(v) => v,
+                Err(_) => return reply(Err(bad("Malformed request"))),
+            };
+            let out = handle
+                .block_on(tokio::time::timeout(remaining, host.run(parsed)))
+                .unwrap_or_else(|_| Err(host_err("fn_timeout", "Out of time")));
+            reply(out)
+        });
+        run_js(&source, &input, deadline, Some(bridge))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("Function executor failed: {e}")))?;
+
+    Ok(Outcome {
+        result,
+        logs,
+        ops: ops.load(std::sync::atomic::Ordering::Relaxed).min(MAX_OPS),
+        ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Storage, logs, and invocation
+// ---------------------------------------------------------------------------
+
+fn functions(state: &AppState) -> Collection<Document> {
+    state.db.collection(FUNCTIONS)
+}
+
+fn fn_wire(d: &Document, with_source: bool) -> Value {
+    let mut out = json!({
+        "name": d.get_str("name").unwrap_or_default(),
+        "access": d.get_str("access").unwrap_or("player"),
+        "sha256": d.get_str("sha256").unwrap_or_default(),
+        "bytes": d.get_str("source").map(str::len).unwrap_or(0),
+        "updatedAt": d.get_datetime("updatedAt").ok().and_then(|t| t.try_to_rfc3339_string().ok()),
+    });
+    if with_source {
+        out["source"] = json!(d.get_str("source").unwrap_or_default());
+    }
+    out
+}
+
+pub async fn deploy(
+    state: &AppState,
+    app_id: &str,
+    name: &str,
+    source: String,
+    access: Option<String>,
+) -> Result<Value, ApiError> {
+    let name = validate_fn_name(name)?;
+    let access = access.unwrap_or_else(|| "player".into());
+    if !matches!(access.as_str(), "player" | "admin") {
+        return Err(ApiError::bad_request(
+            "access must be 'player' (players can call it) or 'admin'",
+        ));
+    }
+    if source.trim().is_empty() || source.len() > MAX_SOURCE_BYTES {
+        return Err(ApiError::bad_request(
+            "Function source must be 1 byte to 64 KB",
+        ));
+    }
+    check_source(source.clone())
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_function", e))?;
+    let coll = functions(state);
+    let exists = coll
+        .count_documents(doc! { "appId": app_id, "name": &name })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        > 0;
+    if !exists
+        && coll
+            .count_documents(doc! { "appId": app_id })
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            >= MAX_FUNCTIONS
+    {
+        return Err(ApiError::bad_request(format!(
+            "A game can have at most {MAX_FUNCTIONS} functions"
+        )));
+    }
+    let now = bson_now();
+    let sha = hex::encode(Sha256::digest(source.as_bytes()));
+    let saved = coll
+        .find_one_and_update(
+            doc! { "appId": app_id, "name": &name },
+            doc! {
+                "$set": { "source": &source, "access": &access, "sha256": &sha, "updatedAt": now },
+                "$setOnInsert": { "createdAt": now },
+            },
+        )
+        .upsert(true)
+        .return_document(ReturnDocument::After)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .ok_or_else(|| ApiError::internal("Function was not saved"))?;
+    Ok(fn_wire(&saved, true))
+}
+
+pub async fn list(state: &AppState, app_id: &str) -> Result<Vec<Value>, ApiError> {
+    let mut cursor = functions(state)
+        .find(doc! { "appId": app_id })
+        .sort(doc! { "name": 1 })
+        .limit(MAX_FUNCTIONS as i64)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let mut out = Vec::new();
+    while let Some(d) = cursor
+        .try_next()
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        out.push(fn_wire(&d, true));
+    }
+    Ok(out)
+}
+
+pub async fn remove(state: &AppState, app_id: &str, name: &str) -> Result<bool, ApiError> {
+    let name = validate_fn_name(name)?;
+    let res = functions(state)
+        .delete_one(doc! { "appId": app_id, "name": &name })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(res.deleted_count > 0)
+}
+
+async fn load(state: &AppState, app_id: &str, name: &str) -> Result<(String, String), ApiError> {
+    let name = validate_fn_name(name)?;
+    let found = functions(state)
+        .find_one(doc! { "appId": app_id, "name": &name })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "fn_not_found",
+                format!("No function named '{name}' (deploy it in Studio → ⚡ Functions)"),
+            )
+        })?;
+    Ok((
+        found.get_str("source").unwrap_or_default().to_string(),
+        found.get_str("access").unwrap_or("player").to_string(),
+    ))
+}
+
+fn failure_wire(f: &Failure) -> (&'static str, String, Option<String>) {
+    match f {
+        Failure::Thrown { message, code } => ("fn_error", message.clone(), code.clone()),
+        Failure::Timeout => ("fn_timeout", "The function ran out of time".into(), None),
+        Failure::Limit(m) => ("fn_limit", m.clone(), None),
+        Failure::Invalid(m) => ("fn_invalid", m.clone(), None),
+    }
+}
+
+/// The outcome as Studio shows it.
+pub fn outcome_wire(o: &Outcome) -> Value {
+    match &o.result {
+        Ok(v) => json!({ "ok": true, "result": v, "logs": o.logs, "ops": o.ops, "ms": o.ms }),
+        Err(f) => {
+            let (kind, message, code) = failure_wire(f);
+            json!({ "ok": false, "kind": kind, "error": message, "code": code, "logs": o.logs, "ops": o.ops, "ms": o.ms })
+        }
+    }
+}
+
+pub fn record(state: &AppState, app_id: &str, name: &str, caller: &Caller, o: &Outcome) {
+    let (ok, error, code) = match &o.result {
+        Ok(_) => (true, None, None),
+        Err(f) => {
+            let (kind, message, code) = failure_wire(f);
+            (
+                false,
+                Some(message),
+                Some(code.unwrap_or_else(|| kind.into())),
+            )
+        }
+    };
+    let entry = doc! {
+        "appId": app_id,
+        "name": name,
+        "at": bson_now(),
+        "ms": o.ms as i64,
+        "ops": o.ops as i32,
+        "ok": ok,
+        "error": error,
+        "code": code,
+        "logs": o.logs.clone(),
+        "caller": &caller.uid,
+        "via": caller.via,
+        "expiresAt": bson_after(LOG_TTL),
+    };
+    let coll: Collection<Document> = state.db.collection(LOGS);
+    tokio::spawn(async move {
+        let _ = coll.insert_one(entry).await;
+    });
+}
+
+pub async fn recent_logs(
+    state: &AppState,
+    app_id: &str,
+    name: Option<&str>,
+) -> Result<Vec<Value>, ApiError> {
+    let mut filter = doc! { "appId": app_id };
+    if let Some(n) = name.filter(|n| !n.is_empty()) {
+        filter.insert("name", validate_fn_name(n)?);
+    }
+    let mut cursor = state
+        .db
+        .collection::<Document>(LOGS)
+        .find(filter)
+        .sort(doc! { "at": -1 })
+        .limit(50)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let mut out = Vec::new();
+    while let Some(mut d) = cursor
+        .try_next()
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        for key in ["_id", "appId", "expiresAt"] {
+            d.remove(key);
+        }
+        out.push(bson_to_json(&Bson::Document(d)));
+    }
+    Ok(out)
+}
+
+/// A player (or game admin) calling a deployed function.
+pub async fn invoke(
+    state: &AppState,
+    app_id: &str,
+    name: &str,
+    caller: Caller,
+    args: Value,
+) -> Result<Value, ApiError> {
+    if !state
+        .limiter
+        .allow(&format!("fn:{app_id}:{}", caller.uid), 20.0, 5.0)
+    {
+        return Err(ApiError::too_many("Function rate limit exceeded"));
+    }
+    let (source, access) = load(state, app_id, name).await?;
+    if access == "admin" && !caller.admin {
+        return Err(ApiError::forbidden(format!(
+            "'{name}' is admin-only; players can't call it"
+        )));
+    }
+    if take_daily_quota(state, &format!("fn:{app_id}"), state.cfg.fn_app_daily_cap)
+        .await?
+        .is_none()
+    {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "fn_quota",
+            "This game has used today's server function calls",
+        ));
+    }
+    let outcome = execute(state, app_id, source, caller.clone(), args).await?;
+    record(state, app_id, name, &caller, &outcome);
+    match outcome.result {
+        Ok(result) => Ok(result),
+        Err(f) => {
+            let (kind, message, code) = failure_wire(&f);
+            let status = match f {
+                Failure::Thrown { .. } | Failure::Limit(_) => StatusCode::UNPROCESSABLE_ENTITY,
+                Failure::Timeout => StatusCode::GATEWAY_TIMEOUT,
+                Failure::Invalid(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            Err(ApiError::new(status, kind, message).with_data(json!({ "code": code })))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct InvokeReq {
+    #[serde(default)]
+    pub args: Value,
+}
+
+pub async fn post_invoke(
+    State(state): State<AppState>,
+    AuthedUser { player, profile }: AuthedUser,
+    Path(name): Path<String>,
+    Json(req): Json<InvokeReq>,
+) -> Result<Json<Value>, ApiError> {
+    let caller = Caller::player(&player.uid, &profile, player.is_privileged());
+    let result = invoke(&state, &player.app_id, &name, caller, req.args).await?;
+    Ok(Json(json!({ "result": result })))
+}
+
+fn require_admin(admin: bool) -> Result<(), ApiError> {
+    if admin {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(
+            "Only game admin/owner roles can manage functions",
+        ))
+    }
+}
+
+pub async fn put_function(
+    State(state): State<AppState>,
+    AuthedUser { player, .. }: AuthedUser,
+    Path(name): Path<String>,
+    Json(req): Json<DeployReq>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(player.is_privileged())?;
+    Ok(Json(
+        deploy(&state, &player.app_id, &name, req.source, req.access).await?,
+    ))
+}
+
+pub async fn get_function(
+    State(state): State<AppState>,
+    AuthedUser { player, .. }: AuthedUser,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(player.is_privileged())?;
+    let name = validate_fn_name(&name)?;
+    let found = functions(&state)
+        .find_one(doc! { "appId": &player.app_id, "name": &name })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .ok_or_else(|| ApiError::not_found(format!("No function named '{name}'")))?;
+    Ok(Json(fn_wire(&found, true)))
+}
+
+pub async fn delete_function(
+    State(state): State<AppState>,
+    AuthedUser { player, .. }: AuthedUser,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(player.is_privileged())?;
+    let deleted = remove(&state, &player.app_id, &name).await?;
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
+#[derive(Deserialize)]
+pub struct DeployReq {
+    pub source: String,
+    pub access: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct StudioRunReq {
+    #[serde(default)]
+    pub args: Value,
+    /// Run this draft instead of the deployed source.
+    pub source: Option<String>,
+}
+
+/// Studio's Run button: the deployed function or an unsaved draft, as a test
+/// player, against the game's real data. Returns the outcome with its logs.
+pub async fn studio_run(
+    state: &AppState,
+    app_id: &str,
+    name: &str,
+    req: StudioRunReq,
+) -> Result<Value, ApiError> {
+    let name = validate_fn_name(name)?;
+    let source = match req.source {
+        Some(s) if !s.trim().is_empty() => {
+            if s.len() > MAX_SOURCE_BYTES {
+                return Err(ApiError::bad_request("Function source exceeds 64 KB"));
+            }
+            s
+        }
+        _ => load(state, app_id, &name).await?.0,
+    };
+    let caller = Caller::studio();
+    let outcome = execute(state, app_id, source, caller.clone(), req.args).await?;
+    record(state, app_id, &name, &caller, &outcome);
+    Ok(outcome_wire(&outcome))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(source: &str, ms: u64) -> Result<Value, Failure> {
+        let host: HostFn = Box::new(|req: &str| {
+            let v: Value = serde_json::from_str(req).unwrap();
+            json!({ "ok": true, "value": { "echo": v } }).to_string()
+        });
+        run_js(
+            source,
+            r#"{"user":{"id":"u1"},"args":{"n":2},"game":{"id":"g"}}"#,
+            Instant::now() + Duration::from_millis(ms),
+            Some(host),
+        )
+        .0
+    }
+
+    #[test]
+    fn runs_the_default_export_with_ctx() {
+        let out = run(
+            "export default async function ({ user, args, db, log }) {
+               log('hi', { n: args.n });
+               const r = await db.collection('wallets').findOne({ _id: user.id });
+               return { who: user.id, twice: args.n * 2, op: r.echo.op, coll: r.echo.coll };
+             }",
+            1000,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            json!({ "who": "u1", "twice": 4, "op": "findOne", "coll": "wallets" })
+        );
+    }
+
+    #[test]
+    fn thrown_errors_keep_their_message_and_code() {
+        let err = run(
+            "export default () => { const e = new Error('Already claimed today'); e.code = 'claimed'; throw e; }",
+            1000,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            Failure::Thrown {
+                message: "Already claimed today".into(),
+                code: Some("claimed".into())
+            }
+        );
+    }
+
+    #[test]
+    fn infinite_loops_and_memory_bombs_are_stopped() {
+        let started = Instant::now();
+        assert_eq!(
+            run("export default () => { while (true) {} }", 200).unwrap_err(),
+            Failure::Timeout
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let err = run(
+            "export default () => { const a = []; while (true) a.push('x'.repeat(1 << 20)); }",
+            5000,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Failure::Limit(_)), "{err:?}");
+        let err = run("const f = () => f(); export default () => f();", 2000).unwrap_err();
+        assert!(matches!(err, Failure::Limit(_)), "{err:?}");
+    }
+
+    #[test]
+    fn no_escape_hatches_exist() {
+        let out = run(
+            "export default () => ({
+               fetch: typeof fetch, require: typeof require, process: typeof process,
+               timer: typeof setTimeout, host: typeof __mdash_host, run: typeof __mdash_run,
+             })",
+            1000,
+        )
+        .unwrap();
+        for v in out.as_object().unwrap().values() {
+            assert_eq!(v, "undefined", "{out}");
+        }
+        let err = run("export default () => new Promise(() => {})", 1000).unwrap_err();
+        assert!(matches!(err, Failure::Invalid(_)), "{err:?}");
+    }
+
+    #[test]
+    fn deploy_check_catches_syntax_errors_and_missing_exports() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for (name, .., source) in TEMPLATES {
+            assert!(
+                rt.block_on(check_source(source.to_string())).is_ok(),
+                "{name}"
+            );
+        }
+        assert!(
+            rt.block_on(check_source("export default async () => 1".into()))
+                .is_ok()
+        );
+        assert!(
+            rt.block_on(check_source("export default (".into()))
+                .is_err()
+        );
+        let err = rt
+            .block_on(check_source("function main() {}".into()))
+            .unwrap_err();
+        assert!(err.contains("export default"), "{err}");
+    }
+
+    #[test]
+    fn filters_are_scoped_and_code_is_refused() {
+        let f = scope_filter(
+            "app",
+            "wallets",
+            &json!({ "coins": { "$gte": 10 }, "$or": [{ "_id": "u1" }, { "a": "other" }] }),
+        )
+        .unwrap();
+        assert_eq!(f.get_str("a").unwrap(), "app");
+        assert_eq!(f.get_str("c").unwrap(), "wallets");
+        let inner = f.get_array("$and").unwrap()[0].as_document().unwrap();
+        assert!(inner.contains_key("d.coins"));
+        let ors = inner.get_array("$or").unwrap();
+        assert!(ors[0].as_document().unwrap().contains_key("d._id"));
+        assert!(ors[1].as_document().unwrap().contains_key("d.a"));
+
+        for bad in [
+            json!({ "$where": "true" }),
+            json!({ "$expr": { "$eq": ["$a", "x"] } }),
+            json!({ "x": { "$elemMatch": { "$where": "1" } } }),
+            json!({ "$set": 1 }),
+            json!({ "x.$y": 1 }),
+            json!([1]),
+        ] {
+            assert!(scope_filter("app", "c", &bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn updates_only_touch_the_document_body() {
+        let u = translate_update(&json!({
+            "$inc": { "coins": -5, "items.sword": 1 },
+            "$rename": { "old": "new" },
+            "$push": { "log": { "$each": [1], "$slice": -10 } },
+        }))
+        .unwrap();
+        let inc = u.get_document("$inc").unwrap();
+        assert!(inc.contains_key("d.coins") && inc.contains_key("d.items.sword"));
+        assert_eq!(
+            u.get_document("$rename").unwrap().get_str("d.old").unwrap(),
+            "d.new"
+        );
+        for bad in [
+            json!({ "coins": 5 }),
+            json!([{ "$set": { "x": 1 } }]),
+            json!({ "$set": { "_id": "x" } }),
+            json!({ "$rename": { "x": "_id" } }),
+            json!({ "$set": { "$where": 1 } }),
+            json!({ "$out": "x" }),
+        ] {
+            assert!(translate_update(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn inserts_get_ids_and_clean_keys() {
+        let (id, d) = prepare_insert(&json!({ "coins": 1 })).unwrap();
+        assert_eq!(id.as_str().unwrap().len(), 24);
+        assert_eq!(d.get_str("_id").unwrap(), id.as_str().unwrap());
+        assert!(prepare_insert(&json!({ "$set": 1 })).is_err());
+        assert!(prepare_insert(&json!({ "a.b": 1 })).is_err());
+        assert!(prepare_insert(&json!({ "_id": { "x": 1 } })).is_err());
+    }
+}

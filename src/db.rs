@@ -194,6 +194,52 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
         )
         .await?;
 
+    // Server functions: their source, their logs, and the data they keep. Every
+    // fn_data document is one game's (`a`) collection (`c`) entry (`d`); MongoDB
+    // itself rejects any write that grows one past the size cap.
+    db.collection::<Document>(crate::functions::FUNCTIONS)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "appId": 1, "name": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    let logs = db.collection::<Document>(crate::functions::LOGS);
+    logs.create_index(
+        IndexModel::builder()
+            .keys(doc! { "appId": 1, "at": -1 })
+            .build(),
+    )
+    .await?;
+    logs.create_index(
+        IndexModel::builder()
+            .keys(doc! { "expiresAt": 1 })
+            .options(
+                IndexOptions::builder()
+                    .expire_after(std::time::Duration::from_secs(0))
+                    .build(),
+            )
+            .build(),
+    )
+    .await?;
+    let _ = db.create_collection(crate::functions::DATA).await;
+    db.run_command(doc! {
+        "collMod": crate::functions::DATA,
+        "validator": { "$expr": { "$lte": [{ "$bsonSize": "$$ROOT" }, crate::functions::MAX_DOC_BYTES + 1024] } },
+        "validationLevel": "strict",
+        "validationAction": "error",
+    })
+    .await?;
+    db.collection::<Document>(crate::functions::DATA)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "a": 1, "c": 1, "d._id": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+
     // sites: hosted game HTML, one per (app, name), deleted 5 days after the last deploy
     let sites = db.collection::<Document>("sites");
     sites

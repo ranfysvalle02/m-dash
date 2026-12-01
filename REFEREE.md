@@ -7,6 +7,7 @@ Pick by how much you need to trust the players:
 | Competitive: turns, cards, dice, sealed picks, a dealer, ranked play with strangers | **Inside MongoDB**, from a JSON rulebook. Every `room.act(...)` is one atomic update; no player, not even whoever opened the room, can bend a rule | **[RULES.md](./RULES.md)** (Option 1) |
 | Casual, co-op, party; you trust the table | **In the browser**: `room.update()`, or a host tab with `room.host()` + the Blind Vault for hidden cards | Option 2 below |
 | Logic aggregation expressions can't express (deep search, long simulations) | **A sandboxed WebAssembly referee** on the server | Option 3 below |
+| Logic outside any room: rewards, shops, inventories, result checks, payouts | **A server function**: one JS file, called with `mDash.fn(name, args)`, with the game's own MongoDB collections | **[FUNCTIONS.md](./FUNCTIONS.md)** |
 
 ---
 

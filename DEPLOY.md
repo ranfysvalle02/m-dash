@@ -50,7 +50,7 @@ Recommended:
 | `GEMINI_API_KEY` | from Google AI Studio (secret) | Enables Studio → ✨ Vibe Code and in-game `mDash.ai.ask`. Never sent to browsers |
 | `RUST_LOG` | `info` | Request logs are JSON lines |
 
-Optional (defaults are fine): `MSTASH_PUBLIC_URL` (the m-stash URL browsers use, if different from `MSTASH_API_URL`), `MDASH_ALLOWED_ORIGINS` (CORS, default `*`; per-game origins are still enforced by m-stash), `MDASH_WASM_CONCURRENCY`, `MDASH_WASM_FUEL`, `MDASH_VIBE_MODEL`, `MDASH_VIBE_JUDGE_MODEL`, `MDASH_AI_MODEL`, `MDASH_AI_APP_DAILY_CAP` / `MDASH_AI_DAILY_CAP` (in-game AI quotas, default 300 per game and 5,000 overall per day), `MDASH_HOST_STALE` (host takeover, default 15 s), `MDASH_WS_PING` (WebSocket pings that keep background-tab hosts alive, default 15 s), `MDASH_DEMO_APP_KEY` (see *The public demo*), `MDASH_STREAM_*`, TTLs. The full list is in the README's *Configuration & Safety Caps* table and [`.env.example`](./.env.example).
+Optional (defaults are fine): `MSTASH_PUBLIC_URL` (the m-stash URL browsers use, if different from `MSTASH_API_URL`), `MDASH_ALLOWED_ORIGINS` (CORS, default `*`; per-game origins are still enforced by m-stash), `MDASH_WASM_CONCURRENCY`, `MDASH_WASM_FUEL`, `MDASH_VIBE_MODEL`, `MDASH_VIBE_JUDGE_MODEL`, `MDASH_AI_MODEL`, `MDASH_AI_APP_DAILY_CAP` / `MDASH_AI_DAILY_CAP` (in-game AI quotas, default 300 per game and 5,000 overall per day), `MDASH_HOST_STALE` (host takeover, default 15 s), `MDASH_WS_PING` (WebSocket pings that keep background-tab hosts alive, default 15 s), `MDASH_FN_TIMEOUT` / `MDASH_FN_CONCURRENCY` / `MDASH_FN_APP_DAILY_CAP` (server functions: 2 s per call, 2 × CPU calls at once, 20,000 calls per game per day), `MDASH_DEMO_APP_KEY` (see *The public demo*), `MDASH_STREAM_*`, TTLs. The full list is in the README's *Configuration & Safety Caps* table and [`.env.example`](./.env.example).
 
 `.env` is for local runs only. It is git-ignored; never commit it. In Docker, Render injects the environment and `.env` is not read.
 
@@ -82,7 +82,7 @@ Why `*.play.m-dash.dev` and not `*.m-dash.dev`: the sites zone serves hosted gam
 ## 3. MongoDB Atlas
 
 - **Network access:** allow Render's outbound IPs (service → **Connect → Outbound**) or `0.0.0.0/0`.
-- **User role:** `readWrite` **and** `dbAdmin` on `m_dash`, or `atlasAdmin`. At startup m-dash creates indexes and runs `collMod` on `rooms` to enable change-stream pre- and post-images. `readWrite` alone can't, and the process exits with `fatal: …` before it listens.
+- **User role:** `readWrite` **and** `dbAdmin` on `m_dash`, or `atlasAdmin`. At startup m-dash creates indexes and runs `collMod` on `rooms` (to enable change-stream pre- and post-images) and on `fn_data` (to add the document-size validator for server functions). `readWrite` alone can't, and the process exits with `fatal: …` before it listens.
 - **Version:** 6.0 or newer (change-stream pre- and post-images; game rules use `$sortArray` and `$documents`); 8 recommended, and CI tests on 8.
 
 There are no migrations to run: indexes, TTLs, and collection options are created idempotently on every boot.
@@ -148,7 +148,7 @@ Startup log lines worth knowing:
 
 ## Sizing and scaling
 
-- **One instance** (0.5 CPU, 512 MB) comfortably serves hobby traffic. Game rules run inside MongoDB, so they cost m-dash almost nothing; WASM referees run on a bounded blocking pool sized to the CPU count. Set `MDASH_WASM_CONCURRENCY=2` if the container sees more cores than its quota.
+- **One instance** (0.5 CPU, 512 MB) comfortably serves hobby traffic. Game rules run inside MongoDB, so they cost m-dash almost nothing; WASM referees run on a bounded blocking pool sized to the CPU count, and server functions on one twice that size (each call holds a thread for at most `MDASH_FN_TIMEOUT`). Set `MDASH_WASM_CONCURRENCY=2` if the container sees more cores than its quota.
 - **More instances** need no extra infrastructure: every node is stateless and MongoDB is the backplane. Raise the instance count in Render; no sticky sessions required. Rooms, chat, and presence work across nodes.
 - **Room affinity** (routing a room's players to the same node, e.g. by room code at a proxy) halves the change events each node reads in the [load test](./README.md#multi-node-load-test). It is an optimization, never a requirement for correctness.
 - **When one replica set's writes are the limit**, shard `rooms`, `presence`, and `scores` on `_id`. The ids are already channel-addressed (`{appId}:r:{code}`, …), so no code changes are needed.

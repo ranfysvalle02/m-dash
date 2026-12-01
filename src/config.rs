@@ -73,6 +73,12 @@ pub struct Config {
     /// In-game AI calls per day across all games / per game.
     pub ai_daily_cap: u32,
     pub ai_app_daily_cap: u32,
+    /// Wall-clock limit for one server function call.
+    pub fn_timeout: Duration,
+    /// Server function calls running at once per process.
+    pub fn_concurrency: usize,
+    /// Server function calls per game per day.
+    pub fn_app_daily_cap: u32,
     /// Publishable key of the game behind the public `/demo` page (off when unset).
     pub demo_app_key: Option<String>,
     pub instance_id: String,
@@ -198,6 +204,15 @@ impl Config {
             .unwrap_or_else(|| vibe_model.clone());
         let ai_daily_cap = cap("MDASH_AI_DAILY_CAP", 5_000);
         let ai_app_daily_cap = cap("MDASH_AI_APP_DAILY_CAP", 300);
+        let fn_timeout = parse_duration_env("MDASH_FN_TIMEOUT", 2)
+            .clamp(Duration::from_millis(100), Duration::from_secs(30));
+        let fn_concurrency = std::env::var("MDASH_FN_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or_else(|| crate::wasm::default_wasm_concurrency() * 2)
+            .clamp(1, 256);
+        let fn_app_daily_cap = cap("MDASH_FN_APP_DAILY_CAP", 20_000);
         let demo_app_key = std::env::var("MDASH_DEMO_APP_KEY")
             .ok()
             .map(|v| v.trim().to_string())
@@ -236,6 +251,9 @@ impl Config {
             ai_model,
             ai_daily_cap,
             ai_app_daily_cap,
+            fn_timeout,
+            fn_concurrency,
+            fn_app_daily_cap,
             demo_app_key,
             instance_id,
         }
@@ -403,6 +421,8 @@ pub struct AppState {
     pub hub: Arc<Hub>,
     pub room_lanes: Arc<RoomLanes>,
     pub wasm: Arc<WasmRuntime>,
+    /// Caps server function calls running at once (each holds a blocking thread).
+    pub fn_permits: Arc<tokio::sync::Semaphore>,
     /// Deployed MongoDB rulebooks by `(appId, mode)`, kept fresh by the change stream.
     pub rules: Arc<crate::rules::RulesCache>,
     pub limiter: Arc<RateLimiter>,

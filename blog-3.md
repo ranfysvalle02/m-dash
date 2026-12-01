@@ -121,6 +121,7 @@ Deployed rulebooks live in a `room_rules` collection. Every node caches them and
 | Anything a player would cheat at: turns, cards, dice, sealed picks, a dealer | Inside MongoDB, from a rulebook |
 | Co-op, party, casual, among friends | In the browser, with `room.update()` or a host tab and the Blind Vault |
 | Logic expressions can't express | A sandboxed WASM referee |
+| Logic outside a room: rewards, shops, paying the winner | A [server function](./FUNCTIONS.md): one JS file, sandboxed, with the game's own collections |
 
 Four rulebooks ship built in, so the most common games need no deploy at all:
 

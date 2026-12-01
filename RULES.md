@@ -258,5 +258,6 @@ A rules room has `writePolicy: "rules"`. In it, `PUT /state` (`room.update` / `s
 | Co-op, party, drawing, casual; you trust the players | Browser JS with `room.update()` ([BEST-PRACTICES.md](./BEST-PRACTICES.md)) |
 | 30–60 Hz movement and physics | WebRTC via `room.signal`, with rules or `room.update` for checkpoints |
 | Logic aggregation expressions can't express (deep search, long simulations) | A [WASM referee](./REFEREE.md) |
+| Rewards, shops, inventories, or paying the winner after a game | A [server function](./FUNCTIONS.md) (`payWinner` reads a finished rules room and pays out once) |
 
 Rules have no timers: nothing happens until someone acts. For turn clocks, store a deadline in state (`{ "$add": [{ "$toLong": "$$NOW" }, 30000] }`) and let a `require` allow any player to skip a seat whose deadline passed, exactly as `blackjack` does; the page just sends that move when its own clock says the time is up.

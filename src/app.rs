@@ -26,7 +26,7 @@ use crate::{
     config::{AppState, Config},
     db,
     error::ApiError,
-    host,
+    functions, host,
     hub::Hub,
     limits::RateLimiter,
     metrics::Metrics,
@@ -165,6 +165,7 @@ pub async fn init_state(
         room_lanes: Arc::new(RoomLanes::default()),
         wasm: Arc::new(WasmRuntime::with_concurrency(cfg.wasm_concurrency)?),
         rules: Default::default(),
+        fn_permits: Arc::new(tokio::sync::Semaphore::new(cfg.fn_concurrency)),
         limiter: Arc::new(RateLimiter::new()),
         metrics: Arc::new(Metrics::new()),
         stream_healthy: Arc::new(Default::default()),
@@ -231,6 +232,26 @@ pub fn build_router(state: AppState) -> Router {
             get(studio::get_studio_wasm_templates),
         )
         .route("/v1/studio/rules-templates", get(rules::get_templates))
+        .route(
+            "/v1/studio/function-templates",
+            get(functions::get_templates),
+        )
+        .route(
+            "/v1/studio/apps/{id}/functions",
+            get(studio::get_studio_functions),
+        )
+        .route(
+            "/v1/studio/apps/{id}/functions/logs",
+            get(studio::get_studio_function_logs),
+        )
+        .route(
+            "/v1/studio/apps/{id}/functions/{name}",
+            put(studio::put_studio_function).delete(studio::delete_studio_function),
+        )
+        .route(
+            "/v1/studio/apps/{id}/functions/{name}/run",
+            post(studio::post_studio_run_function),
+        )
         .route(
             "/v1/studio/apps/{id}/rules",
             get(studio::get_studio_app_rules),
@@ -325,6 +346,14 @@ pub fn build_router(state: AppState) -> Router {
         )
         // In-game generative AI (server-held model key, per-game quotas)
         .route("/v1/ai/ask", post(ai::post_ai_ask))
+        // Server functions
+        .route(
+            "/v1/fn/{name}",
+            post(functions::post_invoke)
+                .put(functions::put_function)
+                .get(functions::get_function)
+                .delete(functions::delete_function),
+        )
         .route("/v1/live/ticket", post(sse::post_live_ticket))
         .route("/v1/live", get(sse::get_live_sse))
         .route("/v1/ws", get(ws::get_ws))

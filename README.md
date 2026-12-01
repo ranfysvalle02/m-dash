@@ -1,6 +1,6 @@
 # m-dash
 
-**Player two has entered the game.** *Paste one `<script>` tag and your browser game gets players, a lobby with invite links, game rules that MongoDB enforces so nobody can cheat, hidden cards and fair dice, leaderboards, chat, and optional AI. No backend to write, no Redis, no game server to babysit.*
+**Player two has entered the game.** *Paste one `<script>` tag and your browser game gets players, a lobby with invite links, game rules that MongoDB enforces so nobody can cheat, server functions for rewards and shops, hidden cards and fair dice, leaderboards, chat, and optional AI. No backend to write, no Redis, no game server to babysit.*
 
 [![Two players at one Blackjack table, side by side](./docs/demo.jpg)](https://m-dash.dev/demo)
 
@@ -26,6 +26,8 @@ That is a complete multiplayer Blackjack table minus your `render()`: guest sign
 
 **Your own game is a JSON rulebook away.** Each action lists its parameters, the checks that must pass (with the message players see), and what changes, written as MongoDB expressions. m-dash turns every `room.act(...)` into one atomic MongoDB update: the checks in the filter, the changes in an update pipeline. No host to trust, no game server, nothing to cheat. **[RULES.md](./RULES.md)** walks through it, and Studio → **📜 Game Rules** lets you run moves in MongoDB before you deploy. Casual and co-op games can skip rules entirely and write state from the browser with `room.update()`.
 
+**Need server code outside a room?** Daily rewards, shops, inventories, and checking a score before it hits the leaderboard are one JavaScript file each. Deploy it in Studio → **⚡ Functions**, call it with `await mDash.fn("dailyReward")`, and it runs on m-dash with the player already verified and the game's own MongoDB collections at hand, in a sandbox with no network and a 2-second budget. **[FUNCTIONS.md](./FUNCTIONS.md)** has the guide and four templates.
+
 ### What you get
 
 | You want | You write | m-dash does |
@@ -38,6 +40,7 @@ That is a complete multiplayer Blackjack table minus your `render()`: guest sign
 | Cards, dice, secret picks | `state.secret` / `state.private` in your rules, `$shuffle`, `$roll` | Shuffles and rolls with MongoDB's `$rand`; `secret` never reaches a browser, `private[uid]` only that player |
 | A bot or dealer to play against | Rules (the [Blackjack](./starters/blackjack.html) dealer is the database) or plain JS | Nothing extra. Bots are free and instant |
 | Game logic in the browser instead | `room.update(fn)`, or `room.host(rules)` + `room.dispatch(action)` with the **Blind Vault** (`room.deck`, `room.seal`, `room.roll`) | Conflict-free writes; a queued action survives the host's tab closing, and the vault hides cards even from the host |
+| Server code: rewards, shops, inventories, result checks | One JS file in Studio → **⚡ Functions**, then `await mDash.fn("buyItem", { item })` | Runs it sandboxed (no network, 2 s, 32 MB) with the caller verified and `db.collection(…)` scoped to the game; logs every call ([guide](./FUNCTIONS.md)) |
 | Language AI (trivia host, judge, NPCs) | `await mDash.ai.ask(prompt, { schema })` | Holds the model key, caps usage per player and per game |
 | Leaderboards, chat, presence | `mDash.boards.*`, `room.chat()`, `mDash.presence.*` | Ranked, periodic boards; channels; 45 s presence leases |
 | Somewhere to put it | Studio → **🚀 Host** or **✨ Vibe Code** | A public link on its own sandboxed origin, or a game written for you |
@@ -45,7 +48,7 @@ That is a complete multiplayer Blackjack table minus your `render()`: guest sign
 
 Under the hood it is one Rust binary on the MongoDB replica set you already run. `m-dash` is the live companion to [`m-stash`](https://github.com/ranfysvalle02/m-stash): `m-stash` owns *who you are and what you keep* (accounts, saves), `m-dash` owns *what happens between players right now*. Rooms use compare-and-swap state, fan-out rides MongoDB change streams that each node filters to its own players, and `m-dash` stores **zero `m-stash` secrets**. The same binary serves **m-dash Studio** (`/studio`), the one-tag embed (`/mdash-embed.js`, typed via `/mdash.d.ts` for TypeScript, React, and Vue), 5-day **game hosting** on per-game origins, and **vibe coding** that turns a description into a reviewed, hosted multiplayer game.
 
-**Guides:** [Game rules in MongoDB](./RULES.md) · [Best practices](./BEST-PRACTICES.md) · [Where game logic runs](./REFEREE.md) · [Hosting](./HOSTING.md) · [Vibe coding](./VIBES.md) · [Deploying](./DEPLOY.md)
+**Guides:** [Game rules in MongoDB](./RULES.md) · [Server functions](./FUNCTIONS.md) · [Best practices](./BEST-PRACTICES.md) · [Where game logic runs](./REFEREE.md) · [Hosting](./HOSTING.md) · [Vibe coding](./VIBES.md) · [Deploying](./DEPLOY.md)
 
 ---
 
@@ -257,6 +260,7 @@ const dash = createDash({ url: "https://m-dash.example", app: "pk_…", stash })
 
 - **Leaderboards (`board_configs`, `scores`):** Atomic `$max`, `$min`, `$inc`, or `$set` score upserts; `never`, `daily`, `weekly` (true ISO-8601 week), and `monthly` periods with automatic TTL expiration; `client` vs. privileged `server` (`role: "admin"`) write policies; index-backed `top`, `me`, `around`, and opt-in `publicTop` queries.
 - **Rules That Run Inside MongoDB (`room_rules`):** JSON rulebooks compiled into one `findOneAndUpdate` per move: `require` checks become the filter's `$expr`, `set` steps become an update pipeline, client parameters are schema-checked and bound only through `$literal`, shuffles and dice use `$rand`, and a deploy is parsed by MongoDB (`$documents`) before it is saved. Exactly one of any set of racing moves applies, across nodes. See [RULES.md](./RULES.md).
+- **Server Functions (`functions`, `fn_data`, `function_logs`):** One JavaScript module per function, run in a fresh QuickJS-NG sandbox per call (memory, stack, and wall-clock interrupt limits; no network, timers, or imports) on a bounded blocking pool (`MDASH_FN_CONCURRENCY`). `ctx.db` is a validated JSON bridge into one shared collection where m-dash pins every filter to the game and collection and moves every field under the document body; code-running operators are refused, and a collection validator caps documents at 16 KB. Per-call ctx budgets, per-player rate limits, per-game daily quotas, and 3-day call logs. See [FUNCTIONS.md](./FUNCTIONS.md).
 - **Rooms, Matchmaking, & Sandboxed WASM Referees (`rooms`, `room_hooks`):** Unambiguous room codes, capacity-safe `$expr` atomic joins, FIFO `quick-match`, aggregation-pipeline host migration on leave, host kick with automatic channel eviction via `rooms` collection pre-images (`changeStreamPreAndPostImages`), optimistic `stateVersion` CAS updates (`409 version_conflict`), the **Blind Vault** (`rooms.vault`, stripped from every wire path; each player's own cards and sealed picks projected only to them as `myVault`), and **server-authoritative WebAssembly room referees (`wasmtime`)** with zero WASI, `2 MB` memory ceilings, instruction fuel metering, and execution on Tokio's blocking pool behind a bounded executor (`MDASH_WASM_CONCURRENCY`, `503 wasm_busy` when saturated).
 - **In-game AI (`/v1/ai/ask`):** Server-held model key, platform rules ahead of each game's instructions, JSON-schema replies, a per-player rate limit, and per-game and global daily quotas (`vibe_usage` counters).
 - **Chat & Presence (`messages`, `presence`):** Global, `lobby:{mode}`, `room:{code}`, and canonical `dm:{minUid}:{maxUid}` channels with strict subscribe/read/write authorization, rate limits, cursor history, and 45-second presence leases.
@@ -376,12 +380,13 @@ How to read it:
 - `GET /demo[?app=pk_…]` — Two-player Blackjack demo for a game (without `?app=`, the operator's `MDASH_DEMO_APP_KEY`)
 - `GET /v1/studio/apps/{id}/sites`, `PUT|DELETE /v1/studio/apps/{id}/sites/{name}`, `GET /` on `{id}.<sites zone>` — 5-day game hosting
 - `POST /v1/studio/apps/{id}/vibe`, `GET /v1/studio/apps/{id}/vibe/jobs/{job}` — Vibe coding jobs (generate → audit → AI review → repair → deploy)
-- `/v1/studio/auth/{signup,login}`, `/v1/studio/me`, `/v1/studio/apps`, `/v1/studio/apps/claim`, `/v1/studio/apps/{id}`, `/v1/studio/apps/{id}/{owner,rotate-secret,pulse}`, `/v1/studio/rules-templates`, `/v1/studio/apps/{id}/rules[/{mode}]`, `/v1/studio/apps/{id}/rules/simulate`, `/v1/studio/wasm-templates`, `/v1/studio/apps/{id}/hooks[/{mode}[/simulate]]` — Stateless Studio control-plane bridge, Game Rules editor & MongoDB simulator, WASM referee editor & simulator
+- `/v1/studio/auth/{signup,login}`, `/v1/studio/me`, `/v1/studio/apps`, `/v1/studio/apps/claim`, `/v1/studio/apps/{id}`, `/v1/studio/apps/{id}/{owner,rotate-secret,pulse}`, `/v1/studio/rules-templates`, `/v1/studio/apps/{id}/rules[/{mode}]`, `/v1/studio/apps/{id}/rules/simulate`, `/v1/studio/function-templates`, `/v1/studio/apps/{id}/functions[/{name}[/run]]`, `/v1/studio/apps/{id}/functions/logs`, `/v1/studio/wasm-templates`, `/v1/studio/apps/{id}/hooks[/{mode}[/simulate]]` — Stateless Studio control-plane bridge, Game Rules editor & MongoDB simulator, Functions editor, runner & logs, WASM referee editor & simulator
 
 ### Gameplay Runtime (`X-M-Stash-App: pk_…` + `Authorization: Bearer <jwt>`)
 - **Leaderboards:** `PUT|GET /v1/boards/{board}/config`, `POST /v1/boards/{board}/scores`, `GET /v1/boards/{board}/{top,me,around}`, `GET /v1/public/boards/{board}/top?app=pk_…`
 - **Rooms, Rules, Blind Vault & WASM Referees:** `POST|GET /v1/rooms`, `POST /v1/rooms/quick-match`, `PUT|GET|DELETE /v1/rooms/modes/{mode}/rules`, `PUT|GET|DELETE /v1/rooms/modes/{mode}/hook`, `GET /v1/rooms/{code}` (`mDash.rooms.get`), `POST /v1/rooms/{code}/{join,leave,kick,action,status,vault}`, `PUT /v1/rooms/{code}/state`
 - **Host authority (`room.host` / `room.dispatch`):** `POST /v1/rooms/{code}/pulse` or WebSocket `room.pulse` (host heartbeat; other members' takeover check; over the socket, the server keeps beating for the host while the socket answers pings), `POST /v1/rooms/{code}/intents` (queue an action), `POST /v1/rooms/{code}/intents/next` (host claims the oldest), `POST /v1/rooms/{code}/intents/{id}/done`, `GET /v1/rooms/{code}/intents/{id}` (sender reads the outcome)
+- **Server functions:** `POST /v1/fn/{name}` (`mDash.fn`): `{ args }` → `{ result }`; game admins `PUT|GET|DELETE /v1/fn/{name}` to deploy
 - **In-game AI:** `POST /v1/ai/ask` (`mDash.ai.ask`): `{ prompt, system?, schema?, json?, temperature?, maxTokens? }` → `{ text, json?, usage }`
 - **Chat & Presence:** `GET|POST /v1/chat/{channel}/messages`, `PUT|GET /v1/presence`
 - **Profiles & Avatars:** `GET|PATCH /v1/profiles/me`, `GET /v1/profiles?ids=…&usernames=…`, `GET /v1/avatars` (styles and code format); live `profile.updated` events on the `profiles` channel
@@ -432,12 +437,15 @@ How to read it:
 | `MDASH_AI_APP_DAILY_CAP` / `MDASH_AI_DAILY_CAP` | No | `300` / `5000` | In-game AI calls per game per day / across all games per day (plus 6-call bursts per player, refilling one every 5 s) |
 | `MDASH_HOST_STALE` | No | `15s` | A room host whose heartbeat is older than this is replaced by the next player (only hosts that have been pulsing, i.e. using `room.host` / `room.sync` in host rooms) |
 | `MDASH_WS_PING` | No | `15s` | WebSocket ping cadence. Browsers answer pings even in throttled background tabs, so a host's live socket keeps its heartbeat fresh; a socket silent for two pings plus 5 s counts as gone |
+| `MDASH_FN_TIMEOUT` | No | `2s` | Wall-clock limit per server function call, including time waiting on MongoDB (whole seconds, up to 30) |
+| `MDASH_FN_CONCURRENCY` | No | 2 × CPU count | Server function calls running at once per process; more wait up to 3 s, then get `503 fn_busy` |
+| `MDASH_FN_APP_DAILY_CAP` | No | `20000` | Server function calls per game per day |
 | `MDASH_DEMO_APP_KEY` | No | unset | Game key (`pk_…`) behind `/demo` when no `?app=` is given; its game must allow this m-dash's origin |
 | `MDASH_STREAM_FILTER` | No | `interest` | `interest` filters each node's change streams to what its players watch; `all` watches everything |
 | `MDASH_STREAM_REBUILD_MS` | No | `150` | Minimum time between change-stream filter rebuilds |
 | `MDASH_STREAM_FILTER_MAX_KEYS` | No | `5000` | Exact rooms/boards/channels per filter before it widens to whole apps |
 
-**Hard runtime bounds:** HTTP body `<= 512 KB`, WASM module `<= 256 KB` (`<= 2 MB` linear memory, `<= 256 KB` stack), WS frame `<= 64 KB`, room `state` `<= 32 KB`, room `action` `<= 8 KB`, rulebook `<= 64 KB`, WebRTC signal `<= 16 KB`, chat `<= 500` chars, board `meta` `<= 512 B`, presence `meta` `<= 256 B`, profile `displayName` `<= 24` chars and `bio` `<= 140` chars (6 updates/min), max `64` players/room, max `5` concurrent WS connections per `(appId, uid)`, max `20` subscriptions per socket.
+**Hard runtime bounds:** HTTP body `<= 512 KB`, WASM module `<= 256 KB` (`<= 2 MB` linear memory, `<= 256 KB` stack), WS frame `<= 64 KB`, room `state` `<= 32 KB`, room `action` `<= 8 KB`, rulebook `<= 64 KB`, server function source `<= 64 KB` (50 per game; per call `<= 32 MB` memory, 50 ctx calls, 8 KB args, 256 KB result; documents `<= 16 KB`, 25,000 per game), WebRTC signal `<= 16 KB`, chat `<= 500` chars, board `meta` `<= 512 B`, presence `meta` `<= 256 B`, profile `displayName` `<= 24` chars and `bio` `<= 140` chars (6 updates/min), max `64` players/room, max `5` concurrent WS connections per `(appId, uid)`, max `20` subscriptions per socket.
 
 ---
 
@@ -467,6 +475,7 @@ CI ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml)) enforces `cargo fm
 
 - **[BEST-PRACTICES.md](./BEST-PRACTICES.md)** — Write policies, rooms that never miss an update, shareable invite links, CAS retries, hidden information, profiles and avatars, sessions, fast-moving data, leaderboards, and error handling.
 - **[RULES.md](./RULES.md)** — Game rules that run inside MongoDB: built-in rulebooks, writing your own, how a move becomes one atomic update, the full reference, deploying, and errors.
+- **[FUNCTIONS.md](./FUNCTIONS.md)** — Server functions: one JS file per function, `mDash.fn`, the scoped `db`, errors, limits, the sandbox, templates, and deploying from CI.
 - **[REFEREE.md](./REFEREE.md)** — Where game logic runs (rules, browser JS, or WASM), and writing sandboxed WebAssembly referees: the host API, limits, hidden state, the simulator, and a complete Rust example.
 - **[HOSTING.md](./HOSTING.md)** — 5-day game hosting on per-game origins: the CSP, the upload audit, the API, and setup.
 - **[VIBES.md](./VIBES.md)** — Vibe coding: the generate → audit → review → repair pipeline, the prompt contract, limits, and PWA export.
