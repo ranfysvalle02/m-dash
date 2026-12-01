@@ -197,6 +197,7 @@ try {
 ```
 
 - **Keep rules deterministic.** Let the model write words and judge answers; let your code shuffle, score, and decide turns.
+- **Keep answers off the page.** `mDash.ai.ask` in the browser means the player can read the reply, answer included. Call `ctx.ai.ask` from a [server function](./FUNCTIONS.md) instead, store the answer in `db`, and return only the question; the `trivia` template does exactly that and checks the answer later.
 - **Call it from one player** (the host, in `host` rooms) once per round, and write the result into room state so every player sees the same question. Rules rooms only change through `room.act`, so declare a string param for it (for example `"question": { "type": "string", "maxLength": 300 }`) or keep AI text outside the rules.
 - **Always have a fallback.** It is off unless the operator sets `GEMINI_API_KEY`, and it is capped: 6-call bursts per player (one more every 5 s) and a daily limit per game (`MDASH_AI_APP_DAILY_CAP`, 300). Failures carry `err.code` `ai_disabled`, `ai_quota`, or `ai_unavailable`.
 - Platform rules run before your `system` text: replies stay suitable for a general audience, and player-typed text can't rewrite them.

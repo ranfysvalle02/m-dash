@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
+    boards,
     config::{AppState, bson_now},
     error::ApiError,
     functions, rules,
@@ -452,6 +453,24 @@ pub(crate) async fn verify_builder_owns_app(
     Ok(())
 }
 
+#[derive(Deserialize)]
+pub struct BoardWriterReq {
+    writer: String,
+}
+
+pub async fn put_studio_board_writer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, board)): Path<(String, String)>,
+    Json(req): Json<BoardWriterReq>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if let Err(resp) = verify_builder_owns_app(&state, &headers, &id).await {
+        return Ok(resp);
+    }
+    let cfg = boards::set_board_writer(&state, &id, &board, &req.writer).await?;
+    Ok((StatusCode::OK, Json(json!({ "data": cfg }))))
+}
+
 pub async fn get_studio_functions(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -822,7 +841,7 @@ Logic outside a room runs as a **server function**: one JavaScript file deployed
 
 ```js
 // functions/dailyReward.js — runs on m-dash, sandboxed, with the caller verified
-export default async function ({{ user, args, db, rooms, boards, log }}) {{
+export default async function ({{ user, args, db, rooms, boards, ai, log }}) {{
   const today = new Date().toISOString().slice(0, 10);
   const wallet = await db.collection("wallets").findOneAndUpdate(
     {{ _id: user.id, lastClaim: {{ $ne: today }} }},
@@ -838,6 +857,7 @@ const {{ coins }} = await mDash.fn("dailyReward");   // a second claim the same 
 
 - `db.collection(name)` is this game's own data: `findOne`, `find`, `countDocuments`, `insertOne`, `updateOne`, `updateMany`, `findOneAndUpdate`, `deleteOne`, `deleteMany` with ordinary MongoDB filters and update operators (no `$where`, `$expr`, or pipelines). Documents ≤ 16 KB; put conditions in the filter so each write is atomic.
 - `rooms.get(code)` reads a room in this game (including hidden state, so return only what the player should see); `boards.submit(board, score, {{ meta, for }})` posts as a trusted server write, so `writer: "server"` boards accept it.
+- `ai.ask(prompt, {{ system, schema }})` is `mDash.ai.ask` on the server: keep answers (trivia, a judge's verdict) in `db` and return only what the player may see. At most 2 per call; the wait doesn't count against the time limit; throws `ai_disabled` without a model key, so keep a fallback.
 - Throw `new Error("message")` (optionally with `e.code = "…"`) to refuse a call: the game gets `err.message` and `err.code`. Limits per call: 2 s, 32 MB, 50 ctx calls, no network, timers, or imports.
 - Full guide: FUNCTIONS.md in the m-dash repo.
 

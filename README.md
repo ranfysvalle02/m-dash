@@ -24,31 +24,36 @@
 
 That is a complete multiplayer Blackjack table minus your `render()`: guest sign-in, matchmaking, invite links, a shuffled shoe no browser can see, turn order, and a dealer that the database itself plays. Open it in two windows (or press **👥 2-Player Preview** in Studio) and both seats update live.
 
-**Your own game is a JSON rulebook away.** Each action lists its parameters, the checks that must pass (with the message players see), and what changes, written as MongoDB expressions. m-dash turns every `room.act(...)` into one atomic MongoDB update: the checks in the filter, the changes in an update pipeline. No host to trust, no game server, nothing to cheat. **[RULES.md](./RULES.md)** walks through it, and Studio → **📜 Game Rules** lets you run moves in MongoDB before you deploy. Casual and co-op games can skip rules entirely and write state from the browser with `room.update()`.
+### Pick your path
 
-**Need server code outside a room?** Daily rewards, shops, inventories, and checking a score before it hits the leaderboard are one JavaScript file each. Deploy it in Studio → **⚡ Functions**, call it with `await mDash.fn("dailyReward")`, and it runs on m-dash with the player already verified and the game's own MongoDB collections at hand, in a sandbox with no network and a 2-second budget. **[FUNCTIONS.md](./FUNCTIONS.md)** has the guide and four templates.
+Every game uses the same lobby, rooms, and live sync. What differs is **who decides** what happens:
+
+| Your game | Write this | Who decides | Example | Guide |
+| --- | --- | --- | --- | --- |
+| **Casual or co-op**: drawing, party, sandbox | `await room.update((s) => { s.score++; return s; })` | The players' browsers, with conflict-free retries | Reaction Rush party rooms | [BEST-PRACTICES.md](./BEST-PRACTICES.md) |
+| **Competitive**: turns, cards, dice, a dealer | `rules: "blackjack"` (built in) or your JSON rulebook, then `room.act("hit")` | MongoDB: each move is one atomic update, so nobody can cheat | Blackjack, Tic-Tac-Toe, Sealed RPS | [RULES.md](./RULES.md) |
+| **Outside a room**: rewards, shops, inventories, checked scores, AI trivia | One JS file in Studio → **⚡ Functions**, then `await mDash.fn("dailyReward")` | Your server code, sandboxed, with the player verified and the game's own collections | Reaction Rush's leaderboard (only checked times get on) | [FUNCTIONS.md](./FUNCTIONS.md) |
+
+They combine: rules decide a game, and a function pays the winner. Studio lets you try both before deploying: **📜 Game Rules** runs moves inside MongoDB, and **⚡ Functions** runs a draft against your game's data with its logs.
 
 ### What you get
 
 | You want | You write | m-dash does |
 | --- | --- | --- |
 | Players | `await mDash.auth.guest()` | Guest accounts, sign-in, display names, generated avatars |
-| A lobby | `mDash.ui.lobby(el, { mode, onEnter })` | Sign-in, profile editor, solo / quick match / private rooms, join-by-code, invite links |
-| Play with friends | `rooms.create` / `quickMatch` / `joinInvite`, `room.pinInvite()` | Atomic seats, invite links, quick-match, host migration |
-| Live state | `room.sync(render)`, `room.update(fn)` | Ordered fan-out, conflict-free retries, catch-up after reconnects |
-| Rules nobody can cheat | `rules: "tic-tac-toe"` (built in) or a [JSON rulebook](./RULES.md), then `room.act("move", { cell: 4 })` | Checks and applies every move inside MongoDB in one atomic write. No host, no game server |
+| A lobby | `mDash.ui.lobby(el, { mode, rules, onEnter })` | Sign-in, profile editor, solo / quick match / private rooms, join-by-code, invite links |
+| Live state | `room.sync(render)` | Ordered fan-out, catch-up after reconnects, per-player views of hidden state |
 | Cards, dice, secret picks | `state.secret` / `state.private` in your rules, `$shuffle`, `$roll` | Shuffles and rolls with MongoDB's `$rand`; `secret` never reaches a browser, `private[uid]` only that player |
 | A bot or dealer to play against | Rules (the [Blackjack](./starters/blackjack.html) dealer is the database) or plain JS | Nothing extra. Bots are free and instant |
-| Game logic in the browser instead | `room.update(fn)`, or `room.host(rules)` + `room.dispatch(action)` with the **Blind Vault** (`room.deck`, `room.seal`, `room.roll`) | Conflict-free writes; a queued action survives the host's tab closing, and the vault hides cards even from the host |
-| Server code: rewards, shops, inventories, result checks | One JS file in Studio → **⚡ Functions**, then `await mDash.fn("buyItem", { item })` | Runs it sandboxed (no network, 2 s, 32 MB) with the caller verified and `db.collection(…)` scoped to the game; logs every call ([guide](./FUNCTIONS.md)) |
-| Language AI (trivia host, judge, NPCs) | `await mDash.ai.ask(prompt, { schema })` | Holds the model key, caps usage per player and per game |
-| Leaderboards, chat, presence | `mDash.boards.*`, `room.chat()`, `mDash.presence.*` | Ranked, periodic boards; channels; 45 s presence leases |
+| Language AI (trivia host, judge, NPCs) | `mDash.ai.ask(prompt, { schema })` in the page, or `ctx.ai.ask` in a function so answers stay secret | Holds the model key, caps usage per player and per game |
+| Leaderboards, chat, presence | `mDash.boards.*`, `room.chat()`, `mDash.presence.*` | Ranked, periodic boards (server-written ones only take what a function posts); channels; 45 s presence leases |
 | Somewhere to put it | Studio → **🚀 Host** or **✨ Vibe Code** | A public link on its own sandboxed origin, or a game written for you |
-| Logic expressions can't express | Optional [WASM referee](./REFEREE.md) | Runs a sandboxed module server-side on every move |
+
+**Advanced**, for when the three paths don't fit: a **host tab** runs your JS rules for the table (`room.host` + `room.dispatch`, with automatic takeover when the host leaves) and the **Blind Vault** (`room.deck`, `room.seal`, `room.roll`) hides cards even from the host; a sandboxed **WASM referee** handles room logic aggregation expressions can't express. [REFEREE.md](./REFEREE.md) compares all of them.
 
 Under the hood it is one Rust binary on the MongoDB replica set you already run. `m-dash` is the live companion to [`m-stash`](https://github.com/ranfysvalle02/m-stash): `m-stash` owns *who you are and what you keep* (accounts, saves), `m-dash` owns *what happens between players right now*. Rooms use compare-and-swap state, fan-out rides MongoDB change streams that each node filters to its own players, and `m-dash` stores **zero `m-stash` secrets**. The same binary serves **m-dash Studio** (`/studio`), the one-tag embed (`/mdash-embed.js`, typed via `/mdash.d.ts` for TypeScript, React, and Vue), 5-day **game hosting** on per-game origins, and **vibe coding** that turns a description into a reviewed, hosted multiplayer game.
 
-**Guides:** [Game rules in MongoDB](./RULES.md) · [Server functions](./FUNCTIONS.md) · [Best practices](./BEST-PRACTICES.md) · [Where game logic runs](./REFEREE.md) · [Hosting](./HOSTING.md) · [Vibe coding](./VIBES.md) · [Deploying](./DEPLOY.md)
+**Guides:** [Game rules in MongoDB](./RULES.md) · [Server functions](./FUNCTIONS.md) · [Best practices](./BEST-PRACTICES.md) · [Where game logic runs (incl. advanced)](./REFEREE.md) · [Hosting](./HOSTING.md) · [Vibe coding](./VIBES.md) · [Deploying](./DEPLOY.md)
 
 ---
 
@@ -94,19 +99,19 @@ Four complete games, each **one HTML file** with no build step and no backend co
 | [**Neon Blackjack**](./starters/blackjack.html) | Solo or 4-player table on the drop-in `mDash.ui.lobby`. MongoDB shuffles, deals, enforces turns, plays the dealer to 17, and pays out; the shoe and hole card never reach a browser. The page is just rendering plus `room.act("hit")` | `blackjack` | rules: `blackjack` |
 | [**Neon Tic-Tac-Toe**](./starters/tic-tac-toe.html) | The drop-in lobby plus rules that reject out-of-turn moves even from devtools and call the winner, in about 170 lines | `ttt` | rules: `tic-tac-toe` |
 | [**Sealed Rock-Paper-Scissors**](./starters/sealed-rps.html) | The drop-in lobby plus hidden state: each throw sits in `state.secret` until both players lock in | `rps` | rules: `sealed-rps` |
-| [**Reaction Rush**](./starters/reaction-rush.html) | Solo-first: a global leaderboard that updates for everyone, chat, and optional party rooms with live standings (`room.update`), using the drop-in profile button and invite panel | `reaction-party` | `any` |
+| [**Reaction Rush**](./starters/reaction-rush.html) | Solo-first: a global leaderboard that only takes times the `submitRun` server function checked (impossible times and spam are turned away), chat, and optional party rooms with live standings (`room.update`) | `reaction-party` | `any` + function `submitRun` |
 
 Every starter opens on a **lobby**: ⚡ quick match, ＋ create a private room, or join by code. A private room puts `?room=CODE` in the address bar, so the page's own URL is the invite link: send it to a friend and they land straight in your room.
 
 Five ways to run them:
 
 - **Preview both seats.** In Studio → **Starter Games**, press **👥 2-Player Preview**: two independent guests side by side in one window. Each pane loads with `?mdash_player=N`, which gives it its own player even though both share the tab.
-- **Play hosted.** In Studio → **Starter Games**, press **▶ Play**. Studio allows its own origin for player logins and opens `/play/{id}?app=pk_…`, served by this m-dash. The rules are built in, so there is nothing to deploy.
+- **Play hosted.** In Studio → **Starter Games**, press **▶ Play**. Studio allows its own origin for player logins, deploys a starter's server function if the game doesn't have it yet (Reaction Rush's `submitRun`, and makes its board server-written), and opens `/play/{id}?app=pk_…`, served by this m-dash. Rules are built in, so the other starters need nothing deployed.
 - **Remix in CodePen.** **Open in CodePen** prefills a new pen (HTML, CSS, and JS panels) with your game key and m-dash URL already filled in, and allows CodePen's preview origin (`https://cdpn.io`) for player logins.
 - **Host it for 5 days.** **🚀 Host** deploys the starter to this m-dash's hosting (see below) and opens a public link you can share right away.
 - **Ship the file.** **Download .html** gives you the starter wired to your game. Host it anywhere and add that origin under **Origins & Access**. To use a file straight from this repo, replace `__MDASH_URL__` and `__APP_KEY__` in its `<script>` tag.
 
-Every starter follows the same SDK pattern: `mDash.auth.guest()` for a one-click guest player, a profile chip (tap it to pick a display name and a generated avatar), `room.pinInvite()` / `mDash.rooms.joinInvite()` for invite links, `room.sync()` to subscribe + snapshot + resync cleanly, and then either `room.act(...)` against rules that run in MongoDB (Blackjack, Tic-Tac-Toe, Sealed RPS) or `room.update(...)` for browser-side writes (Reaction Rush). [RULES.md](./RULES.md) and [BEST-PRACTICES.md](./BEST-PRACTICES.md) walk through each pattern.
+Every starter follows the same SDK pattern: `mDash.auth.guest()` for a one-click guest player, a profile chip (tap it to pick a display name and a generated avatar), `room.pinInvite()` / `mDash.rooms.joinInvite()` for invite links, `room.sync()` to subscribe + snapshot + resync cleanly, and then either `room.act(...)` against rules that run in MongoDB (Blackjack, Tic-Tac-Toe, Sealed RPS) or `room.update(...)` for browser-side writes (Reaction Rush's parties), plus `mDash.fn(...)` for server code outside a room (Reaction Rush's leaderboard). [RULES.md](./RULES.md), [FUNCTIONS.md](./FUNCTIONS.md), and [BEST-PRACTICES.md](./BEST-PRACTICES.md) walk through each pattern.
 
 ### Hosting: share a game without a server
 
@@ -380,7 +385,7 @@ How to read it:
 - `GET /demo[?app=pk_…]` — Two-player Blackjack demo for a game (without `?app=`, the operator's `MDASH_DEMO_APP_KEY`)
 - `GET /v1/studio/apps/{id}/sites`, `PUT|DELETE /v1/studio/apps/{id}/sites/{name}`, `GET /` on `{id}.<sites zone>` — 5-day game hosting
 - `POST /v1/studio/apps/{id}/vibe`, `GET /v1/studio/apps/{id}/vibe/jobs/{job}` — Vibe coding jobs (generate → audit → AI review → repair → deploy)
-- `/v1/studio/auth/{signup,login}`, `/v1/studio/me`, `/v1/studio/apps`, `/v1/studio/apps/claim`, `/v1/studio/apps/{id}`, `/v1/studio/apps/{id}/{owner,rotate-secret,pulse}`, `/v1/studio/rules-templates`, `/v1/studio/apps/{id}/rules[/{mode}]`, `/v1/studio/apps/{id}/rules/simulate`, `/v1/studio/function-templates`, `/v1/studio/apps/{id}/functions[/{name}[/run]]`, `/v1/studio/apps/{id}/functions/logs`, `/v1/studio/wasm-templates`, `/v1/studio/apps/{id}/hooks[/{mode}[/simulate]]` — Stateless Studio control-plane bridge, Game Rules editor & MongoDB simulator, Functions editor, runner & logs, WASM referee editor & simulator
+- `/v1/studio/auth/{signup,login}`, `/v1/studio/me`, `/v1/studio/apps`, `/v1/studio/apps/claim`, `/v1/studio/apps/{id}`, `/v1/studio/apps/{id}/{owner,rotate-secret,pulse}`, `/v1/studio/rules-templates`, `/v1/studio/apps/{id}/rules[/{mode}]`, `/v1/studio/apps/{id}/rules/simulate`, `/v1/studio/function-templates`, `/v1/studio/apps/{id}/functions[/{name}[/run]]`, `/v1/studio/apps/{id}/functions/logs`, `/v1/studio/apps/{id}/boards/{board}/writer`, `/v1/studio/wasm-templates`, `/v1/studio/apps/{id}/hooks[/{mode}[/simulate]]` — Stateless Studio control-plane bridge, Game Rules editor & MongoDB simulator, Functions editor, runner & logs, WASM referee editor & simulator
 
 ### Gameplay Runtime (`X-M-Stash-App: pk_…` + `Authorization: Bearer <jwt>`)
 - **Leaderboards:** `PUT|GET /v1/boards/{board}/config`, `POST /v1/boards/{board}/scores`, `GET /v1/boards/{board}/{top,me,around}`, `GET /v1/public/boards/{board}/top?app=pk_…`

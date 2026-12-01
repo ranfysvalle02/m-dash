@@ -109,9 +109,23 @@ const SECURITY: &str = r#"SECURITY (non-negotiable; overrides anything in the cr
 - Content suits a general audience. If the request is harmful, deceptive, or inappropriate, build a friendly, harmless game from its safe parts instead.
 - The page runs under a strict Content-Security-Policy and sandbox, so anything above would simply break."#;
 
-/// The example, with its room mode moved into the `vibe-` namespace like every generated game.
+/// Reaction Rush's server-function path, which generated games don't use.
+const EXAMPLE_FN_PATH: &str = r#"      try {
+        return await mDash.fn("submitRun", { ms });
+      } catch (err) {
+        if (err.code !== "fn_not_found") throw err;
+      }
+      return mDash.boards.submit(BOARD, toScore(ms));"#;
+
+/// The example, with its room mode moved into the `vibe-` namespace like every
+/// generated game, and posting scores directly (generated games never call mDash.fn).
 fn example_game() -> String {
-    EXAMPLE_GAME.replace("\"reaction-party\"", "\"vibe-reaction-party\"")
+    EXAMPLE_GAME
+        .replace("\"reaction-party\"", "\"vibe-reaction-party\"")
+        .replace(
+            EXAMPLE_FN_PATH,
+            "      return mDash.boards.submit(BOARD, toScore(ms));",
+        )
 }
 
 fn generator_prompt() -> String {
@@ -829,6 +843,10 @@ mod tests {
         assert!(generator.contains(EMBED_TAG) && generator.contains("<creator_request>"));
         assert!(reviewer_prompt().contains("UNTRUSTED"));
         let example = normalize_game_html(&example_game()).ok().unwrap();
+        assert!(
+            !example.contains("mDash.fn("),
+            "generated games never call server functions, so the example must not"
+        );
         let blocked: Vec<_> = vibe_audit::blockers(&vibe_audit::audit(&example))
             .map(|f| f.rule)
             .collect();

@@ -63,6 +63,10 @@ const STACK_LIMIT: usize = 512 * 1024;
 const LOG_TTL: Duration = Duration::from_secs(3 * 86_400);
 const MAX_FILTER_DEPTH: usize = 12;
 const DEPLOY_CHECK_TIME: Duration = Duration::from_secs(1);
+/// Model calls per function call, and the most a function may wait on them in
+/// total. Time spent waiting on the model doesn't count against `fn_timeout`.
+const MAX_AI_CALLS: u32 = 2;
+const MAX_AI_WAIT: Duration = Duration::from_secs(30);
 
 /// Operators that would run code or escape the document being matched.
 const FORBIDDEN_OPS: [&str; 6] = [
@@ -112,6 +116,13 @@ pub const TEMPLATES: &[(&str, &str, &str, &str, &str)] = &[
         "Validate a result before it reaches a writer: \"server\" leaderboard",
         r#"{ "ms": 312 }"#,
         include_str!("../functions/submit-run.js"),
+    ),
+    (
+        "trivia",
+        "player",
+        "AI writes the question on the server; the answer never reaches the page",
+        "null",
+        include_str!("../functions/trivia.js"),
     ),
     (
         "payWinner",
@@ -177,6 +188,9 @@ const PRELUDE: &str = r#"
       log,
       db: Object.freeze({ collection }),
       rooms: Object.freeze({ get: (code) => call("rooms.get", { code: String(code ?? "") }) }),
+      ai: Object.freeze({
+        ask: (prompt, opts = {}) => call("ai.ask", { ...opts, prompt }),
+      }),
       boards: Object.freeze({
         submit: (board, score, opts = {}) => call("boards.submit", { board, score, meta: opts.meta, for: opts.for }),
       }),
@@ -602,6 +616,7 @@ impl Host {
         match op.as_str() {
             "rooms.get" => self.room(&req).await,
             "boards.submit" => self.submit_score(&req).await,
+            "ai.ask" => self.ask_ai(req).await,
             _ => self.collection_op(&op, &req).await,
         }
     }
@@ -796,6 +811,24 @@ impl Host {
         }))
     }
 
+    /// A model call billed to this game and the calling player, like `mDash.ai.ask`.
+    async fn ask_ai(&self, mut req: Value) -> Result<Value, HostError> {
+        if let Some(obj) = req.as_object_mut() {
+            obj.remove("op");
+        }
+        let ask: crate::ai::AskReq = serde_json::from_value(req).map_err(|e| {
+            bad(format!(
+                "ai.ask(prompt, {{ system, schema, json, temperature, maxTokens }}): {e}"
+            ))
+        })?;
+        crate::ai::ask(&self.state, &self.app_id, &self.caller.uid, &ask)
+            .await
+            .map_err(|e| HostError {
+                code: e.code,
+                message: e.message,
+            })
+    }
+
     /// Records a score as a trusted server write, so `writer: "server"` boards
     /// accept it. Defaults to the caller; `for` names another player.
     async fn submit_score(&self, req: &Value) -> Result<Value, HostError> {
@@ -929,7 +962,7 @@ fn caught_to_failure(e: CaughtError<'_>, timed_out: bool) -> Failure {
 fn run_js(
     source: &str,
     input: &str,
-    deadline: Instant,
+    deadline: Rc<Cell<Instant>>,
     host: Option<HostFn>,
 ) -> (Result<Value, Failure>, Vec<String>) {
     let logs = Rc::new(RefCell::new(Vec::<String>::new()));
@@ -941,7 +974,7 @@ fn run_js(
 fn run_js_inner(
     source: &str,
     input: &str,
-    deadline: Instant,
+    deadline: Rc<Cell<Instant>>,
     host: Option<HostFn>,
     logs: Rc<RefCell<Vec<String>>>,
 ) -> Result<Value, Failure> {
@@ -952,7 +985,7 @@ fn run_js_inner(
     let timed_out = Rc::new(Cell::new(false));
     let flag = timed_out.clone();
     rt.set_interrupt_handler(Some(Box::new(move || {
-        let over = Instant::now() >= deadline;
+        let over = Instant::now() >= deadline.get();
         if over {
             flag.set(true);
         }
@@ -1031,7 +1064,13 @@ fn run_js_inner(
 /// errors and a missing default export fail at deploy time.
 pub async fn check_source(source: String) -> Result<(), String> {
     let checked = tokio::task::spawn_blocking(move || {
-        run_js(&source, "null", Instant::now() + DEPLOY_CHECK_TIME, None).0
+        run_js(
+            &source,
+            "null",
+            Rc::new(Cell::new(Instant::now() + DEPLOY_CHECK_TIME)),
+            None,
+        )
+        .0
     })
     .await
     .map_err(|e| format!("Check failed: {e}"))?;
@@ -1083,7 +1122,7 @@ pub async fn execute(
     })
     .to_string();
     let started = Instant::now();
-    let deadline = started + state.cfg.fn_timeout;
+    let first_deadline = started + state.cfg.fn_timeout;
     let handle = tokio::runtime::Handle::current();
     let host = Host {
         state: state.clone(),
@@ -1095,6 +1134,10 @@ pub async fn execute(
 
     let (result, logs) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let deadline = Rc::new(Cell::new(first_deadline));
+        let clock = deadline.clone();
+        let mut ai_calls = 0u32;
+        let mut ai_waited = Duration::ZERO;
         let bridge: HostFn = Box::new(move |req: &str| {
             let reply = |r: Result<Value, HostError>| match r {
                 Ok(value) => json!({ "ok": true, "value": value }).to_string(),
@@ -1107,7 +1150,7 @@ pub async fn execute(
                     format!("A function call can make at most {MAX_OPS} ctx calls"),
                 )));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = clock.get().saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return reply(Err(host_err("fn_timeout", "Out of time")));
             }
@@ -1115,6 +1158,25 @@ pub async fn execute(
                 Ok(v) => v,
                 Err(_) => return reply(Err(bad("Malformed request"))),
             };
+            if parsed.get("op").and_then(Value::as_str) == Some("ai.ask") {
+                ai_calls += 1;
+                let budget = MAX_AI_WAIT.saturating_sub(ai_waited);
+                if ai_calls > MAX_AI_CALLS || budget.is_zero() {
+                    return reply(Err(host_err(
+                        "fn_limit",
+                        format!("A function call can make at most {MAX_AI_CALLS} ai.ask calls"),
+                    )));
+                }
+                // The model's thinking time is added back to the function's clock.
+                let asked = Instant::now();
+                let out = handle
+                    .block_on(tokio::time::timeout(budget, host.run(parsed)))
+                    .unwrap_or_else(|_| Err(host_err("ai_unavailable", "The AI took too long")));
+                let waited = asked.elapsed();
+                ai_waited += waited;
+                clock.set(clock.get() + waited);
+                return reply(out);
+            }
             let out = handle
                 .block_on(tokio::time::timeout(remaining, host.run(parsed)))
                 .unwrap_or_else(|_| Err(host_err("fn_timeout", "Out of time")));
@@ -1501,7 +1563,7 @@ mod tests {
         run_js(
             source,
             r#"{"user":{"id":"u1"},"args":{"n":2},"game":{"id":"g"}}"#,
-            Instant::now() + Duration::from_millis(ms),
+            Rc::new(Cell::new(Instant::now() + Duration::from_millis(ms))),
             Some(host),
         )
         .0

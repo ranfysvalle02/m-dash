@@ -1473,7 +1473,11 @@ mDash.ui.lobby(document.getElementById("lobby"), {
         }
         const cards = state.starters.map((s) => {
           const mono = (t) => `<code style="font-family:var(--font-mono)">${esc(t)}</code>`;
-          const refereeNote = !s.rules
+          const refereeNote = s.function
+            ? state.functions.some((f) => f.name === s.function)
+              ? `Uses your ${mono(s.function)} function; its ${mono(s.serverBoard)} board only takes times it checked.`
+              : `Play deploys the ${mono(s.function)} function and makes the ${mono(s.serverBoard)} board server-written, so only checked times get on.`
+            : !s.rules
             ? "No server rules needed."
             : state.rules.some((r) => r.mode === s.mode)
               ? `Your deployed rules on ${mono(s.mode)} govern these rooms.`
@@ -1523,10 +1527,29 @@ mDash.ui.lobby(document.getElementById("lobby"), {
         toast(`Allowed ${origin} for player logins`);
       }
 
-      // Makes a starter playable from `origin`. Starters ask for built-in rules
-      // that run inside MongoDB, so only the browser origin needs allowing.
+      // Makes a starter playable from `origin`: allows that browser origin for player
+      // logins and sets up the server function the starter calls, if it has one.
+      // (Starters that use rules ask for built-in ones, which need no setup.)
       async function prepareStarter(app, starter, origin) {
         await allowOrigin(app, origin);
+        await ensureStarterFunction(app, starter);
+      }
+
+      // Deploys the starter's function from its template unless the game already has
+      // one by that name (yours wins), then makes its leaderboard server-written so
+      // the function is the only way onto it.
+      async function ensureStarterFunction(app, starter) {
+        if (!starter.function) return;
+        if (!state.functions.some((f) => f.name === starter.function)) {
+          const tpl = state.fnTemplates.find((t) => t.name === starter.function);
+          if (!tpl) throw new Error(`Function template '${starter.function}' is unavailable`);
+          await studioApi("PUT", `/v1/studio/apps/${encodeURIComponent(app.id)}/functions/${encodeURIComponent(tpl.name)}`, { source: tpl.source, access: tpl.access });
+          await loadInspectorExtras(app.id);
+          toast(`Deployed the ${tpl.name} function for ${starter.name}`);
+        }
+        if (starter.serverBoard) {
+          await studioApi("PUT", `/v1/studio/apps/${encodeURIComponent(app.id)}/boards/${encodeURIComponent(starter.serverBoard)}/writer`, { writer: "server" });
+        }
       }
 
       const hostingEnabled = () => Boolean(state.sites.limits && state.sites.limits.enabled);
@@ -2158,7 +2181,7 @@ mDash.ui.lobby(document.getElementById("lobby"), {
         return `
           <div style="display:flex;flex-direction:column;gap:18px">
             <div class="banner banner-info">
-              <span><strong>Server code without a server.</strong> A function is one JavaScript file: ${mono("export default async function ({ user, args, db, rooms, boards, log }) { … }")}. Players call it with ${mono('await mDash.fn("dailyReward")')}; it runs on m-dash with ${mono("user")} already verified, and ${mono("db.collection(\"wallets\")")} is this game's own data in MongoDB (findOne, find, insertOne, updateOne, findOneAndUpdate, deleteOne, …). Use it for rewards, shops, inventories, and checking results before they reach a ${mono('writer: "server"')} leaderboard. Each call gets ${esc(fnCfg.timeoutMs || 2000)} ms, 32 MB, and 50 ctx calls, with no network.</span>
+              <span><strong>Server code without a server.</strong> A function is one JavaScript file: ${mono("export default async function ({ user, args, db, rooms, boards, ai, log }) { … }")}. Players call it with ${mono('await mDash.fn("dailyReward")')}; it runs on m-dash with ${mono("user")} already verified, and ${mono("db.collection(\"wallets\")")} is this game's own data in MongoDB (findOne, find, insertOne, updateOne, findOneAndUpdate, deleteOne, …). Use it for rewards, shops, inventories, AI trivia whose answers stay on the server, and checking results before they reach a ${mono('writer: "server"')} leaderboard. Each call gets ${esc(fnCfg.timeoutMs || 2000)} ms, 32 MB, and 50 ctx calls, with no network.</span>
             </div>
             <div class="card">
               <div class="section-title">
@@ -3241,6 +3264,7 @@ mDash.ui.lobby(document.getElementById("lobby"), {
             const starter = starterById(btn.getAttribute("data-starter-host"));
             const win = window.open("", "_blank");
             try {
+              await ensureStarterFunction(app, starter);
               const site = await deploySite(app, starter.id, starterHtml(starter, app));
               win.location.href = site.url;
               toast(`Hosted for ${hostingDays()} days: ${site.url}`);

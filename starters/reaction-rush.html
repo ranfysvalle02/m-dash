@@ -332,9 +332,22 @@
       }
     }
 
+    // Times go through the submitRun server function (Studio's ▶ Play deploys it and
+    // makes this board server-written), which turns away impossible times and spam
+    // before anything reaches the leaderboard. A copy of this page on an m-dash
+    // without the function posts directly instead.
+    async function postTime(ms) {
+      try {
+        return await mDash.fn("submitRun", { ms });
+      } catch (err) {
+        if (err.code !== "fn_not_found") throw err;
+      }
+      return mDash.boards.submit(BOARD, toScore(ms));
+    }
+
     async function submit(ms) {
       try {
-        const { improved, rank } = await mDash.boards.submit(BOARD, toScore(ms));
+        const { improved, rank } = await postTime(ms);
         if (improved) {
           $("#best").textContent = `${ms} ms`;
           say(`New personal best! You're #${rank}.`, "good");

@@ -4,6 +4,7 @@
 
 mod common;
 
+use axum::{Json, Router, routing::post};
 use bson::{Document, doc};
 use common::{req, setup_with};
 use reqwest::Method;
@@ -551,7 +552,7 @@ async fn studio_deploys_runs_drafts_and_shows_logs() {
     };
 
     let (_, templates) = studio(Method::GET, "/v1/studio/function-templates".into(), None).await;
-    assert_eq!(templates["data"].as_array().unwrap().len(), 4);
+    assert_eq!(templates["data"].as_array().unwrap().len(), 5);
 
     let (status, saved) = studio(
         Method::PUT,
@@ -602,6 +603,64 @@ async fn studio_deploys_runs_drafts_and_shows_logs() {
     assert_eq!(logs[0]["ok"], false);
     assert_eq!(logs[0]["via"], "studio");
 
+    // Studio's starter setup: make a board server-written without touching its other settings.
+    let pk = created["data"]["publishableKey"].as_str().unwrap();
+    let (status, _) = call(
+        &client,
+        base,
+        Method::PUT,
+        "/v1/boards/reaction/config",
+        pk,
+        "admin:ops",
+        Some(json!({ "reset": "weekly" })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, cfg) = studio(
+        Method::PUT,
+        format!("/v1/studio/apps/{id}/boards/reaction/writer"),
+        Some(json!({ "writer": "server" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{cfg}");
+    assert_eq!(cfg["data"]["writer"], "server");
+    assert_eq!(cfg["data"]["reset"], "weekly", "other settings are kept");
+    let (status, _) = studio(
+        Method::PUT,
+        format!("/v1/studio/apps/{id}/boards/bad.name/writer"),
+        Some(json!({ "writer": "server" })),
+    )
+    .await;
+    assert_eq!(status, 400);
+    let (status, _) = call(
+        &client,
+        base,
+        Method::POST,
+        "/v1/boards/reaction/scores",
+        pk,
+        "alice",
+        Some(json!({ "score": 900 })),
+    )
+    .await;
+    assert_eq!(status, 403, "players can't post to a server-written board");
+    studio(
+        Method::PUT,
+        format!("/v1/studio/apps/{id}/functions/submitRun"),
+        Some(json!({ "source": template("submitRun") })),
+    )
+    .await;
+    let (status, body) = invoke(
+        &client,
+        base,
+        pk,
+        "alice",
+        "submitRun",
+        json!({ "ms": 210 }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["score"], 790.0);
+
     let (status, del) = studio(
         Method::DELETE,
         format!("/v1/studio/apps/{id}/functions/hello"),
@@ -609,4 +668,111 @@ async fn studio_deploys_runs_drafts_and_shows_logs() {
     )
     .await;
     assert_eq!((status, del["deleted"].as_bool()), (200, Some(true)));
+}
+
+#[tokio::test]
+async fn functions_ask_ai_on_the_server_and_keep_answers_hidden() {
+    // AI off: the trivia template falls back to its built-in questions.
+    let ctx = ctx_or_skip!();
+    let client = reqwest::Client::new();
+    deploy(&client, &ctx.base, APP, "trivia", template("trivia")).await;
+    let (status, body) = invoke(&client, &ctx.base, APP, "alice", "trivia", Value::Null).await;
+    assert_eq!(status, 200, "{body}");
+    let q = &body["result"];
+    assert_eq!(q["options"].as_array().unwrap().len(), 4);
+    assert!(
+        q.get("answer").is_none(),
+        "the answer stays on the server: {q}"
+    );
+
+    // A fake model that takes longer than the function's whole 800 ms budget.
+    let gemini = Router::new().route(
+        "/models/{call}",
+        post(|| async {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            Json(json!({ "candidates": [{ "finishReason": "STOP", "content": { "parts": [{ "text":
+                "{\"question\":\"Deepest ocean trench?\",\"options\":[\"Mariana\",\"Tonga\",\"Java\",\"Puerto Rico\"],\"answer\":0}"
+            }] } }] }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gemini_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, gemini).await.unwrap() });
+    let Some(ctx) = setup_with(|cfg| {
+        cfg.fn_timeout = std::time::Duration::from_millis(800);
+        cfg.gemini_api_key = Some(m_dash::config::SecretString("test-gemini-key".into()));
+        cfg.gemini_api_url = gemini_url;
+    })
+    .await
+    else {
+        return;
+    };
+    let base = ctx.base.as_str();
+    deploy(&client, base, APP, "trivia", template("trivia")).await;
+
+    let (status, body) = invoke(&client, base, APP, "alice", "trivia", Value::Null).await;
+    assert_eq!(
+        status, 200,
+        "the model's time doesn't count against the budget: {body}"
+    );
+    let q = body["result"].clone();
+    assert_eq!(q["question"], "Deepest ocean trench?");
+    assert!(q.get("answer").is_none());
+    let id = q["id"].as_str().unwrap();
+
+    // Bob can't answer Alice's question; Alice answers once.
+    let (status, _) = invoke(
+        &client,
+        base,
+        APP,
+        "bob",
+        "trivia",
+        json!({ "id": id, "pick": 0 }),
+    )
+    .await;
+    assert_eq!(status, 422);
+    let (status, body) = invoke(
+        &client,
+        base,
+        APP,
+        "alice",
+        "trivia",
+        json!({ "id": id, "pick": 0 }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["result"],
+        json!({ "correct": true, "answer": 0, "score": 1 })
+    );
+    let (status, _) = invoke(
+        &client,
+        base,
+        APP,
+        "alice",
+        "trivia",
+        json!({ "id": id, "pick": 0 }),
+    )
+    .await;
+    assert_eq!(status, 422);
+
+    // At most two model calls per function call.
+    deploy(
+        &client,
+        base,
+        APP,
+        "greedy",
+        "export default async ({ ai }) => {
+           for (let i = 0; i < 3; i++) {
+             try { await ai.ask('hi'); } catch (e) { return { stoppedAt: i, code: e.code }; }
+           }
+         }",
+    )
+    .await;
+    let (status, body) = invoke(&client, base, APP, "carol", "greedy", Value::Null).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["result"],
+        json!({ "stoppedAt": 2, "code": "fn_limit" })
+    );
 }

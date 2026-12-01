@@ -32,6 +32,11 @@ pub struct Starter {
     /// Built-in rulebook (`rules/*.json`) the game asks for; it runs inside MongoDB,
     /// so there is nothing to deploy.
     pub rules: Option<&'static str>,
+    /// Server function template (`functions/*.js`) Studio deploys when the game
+    /// doesn't have it yet.
+    pub function: Option<&'static str>,
+    /// Leaderboard Studio makes server-written, so only the function can post to it.
+    pub server_board: Option<&'static str>,
     pub html: &'static str,
 }
 
@@ -43,6 +48,8 @@ pub const STARTERS: &[Starter] = &[
         features: &["rules in MongoDB", "hidden cards", "invite links"],
         mode: Some("blackjack"),
         rules: Some("blackjack"),
+        function: None,
+        server_board: None,
         html: include_str!("../starters/blackjack.html"),
     },
     Starter {
@@ -52,6 +59,8 @@ pub const STARTERS: &[Starter] = &[
         features: &["invite links", "quick-match", "rules in MongoDB"],
         mode: Some("ttt"),
         rules: Some("tic-tac-toe"),
+        function: None,
+        server_board: None,
         html: include_str!("../starters/tic-tac-toe.html"),
     },
     Starter {
@@ -61,15 +70,19 @@ pub const STARTERS: &[Starter] = &[
         features: &["hidden state", "invite links", "rules in MongoDB"],
         mode: Some("rps"),
         rules: Some("sealed-rps"),
+        function: None,
+        server_board: None,
         html: include_str!("../starters/sealed-rps.html"),
     },
     Starter {
         id: "reaction-rush",
         name: "Reaction Rush",
-        tagline: "Tap on green. Race friends in a party room, climb a global leaderboard that updates live, and chat.",
-        features: &["party rooms", "live leaderboard", "global chat"],
+        tagline: "Tap on green. Race friends in a party room and chat. The global leaderboard only takes times a server function has checked.",
+        features: &["server function", "live leaderboard", "party rooms"],
         mode: None,
         rules: None,
+        function: Some("submitRun"),
+        server_board: Some("reaction"),
         html: include_str!("../starters/reaction-rush.html"),
     },
 ];
@@ -307,6 +320,27 @@ mod tests {
                     starter.id
                 );
             }
+        }
+    }
+
+    #[test]
+    fn starter_functions_are_templates_the_page_calls() {
+        for starter in STARTERS.iter().filter(|s| s.function.is_some()) {
+            let name = starter.function.unwrap();
+            assert!(
+                crate::functions::TEMPLATES.iter().any(|t| t.0 == name),
+                "{}",
+                starter.id
+            );
+            assert!(
+                starter.html.contains(&format!("mDash.fn(\"{name}\"")),
+                "{} must call {name}",
+                starter.id
+            );
+            let board = starter
+                .server_board
+                .expect("a function starter names its board");
+            assert!(starter.html.contains(&format!("const BOARD = \"{board}\"")));
         }
     }
 

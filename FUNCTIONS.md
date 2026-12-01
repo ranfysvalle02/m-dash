@@ -46,7 +46,7 @@ A player who opens devtools can call `mDash.fn("dailyReward")` as often as they 
 A function is an ES module whose default export takes one argument, `ctx`:
 
 ```js
-export default async function ({ user, args, game, db, rooms, boards, log }) { … }
+export default async function ({ user, args, game, db, rooms, boards, ai, log }) { … }
 ```
 
 | `ctx` | What it is |
@@ -57,6 +57,7 @@ export default async function ({ user, args, game, db, rooms, boards, log }) { �
 | `db` | This game's data. `db.collection(name)` returns a collection; see [The database](#the-database). |
 | `rooms.get(code)` | A room in this game, with its full `state` (including `state.secret`), `members`, `rulesSeats`, `status`, and `rules`. `null` when there's no such room. Read-only. |
 | `boards.submit(board, score, { meta, for })` | Posts a score as a trusted server write, so it works on `writer: "server"` boards that players can't post to. It posts for the caller, or for the player `for` names. Returns `{ rank, improved, score }`. |
+| `ai.ask(prompt, { system, schema, json, temperature, maxTokens })` | A language-model call, like `mDash.ai.ask` but on the server, so its answer can stay secret (the `trivia` template keeps the right answer in `db` and sends only the question). Returns `{ text, json?, usage }`. Counts against the game's AI quota and the caller's AI rate limit; at most 2 per function call, and the time spent waiting on the model is added to the function's time limit (up to 30 s). Throws `ai_disabled` when the m-dash has no model key, so keep a fallback. |
 | `log(...)` | Adds a line to this call's log in Studio (50 lines, 500 characters each). `console.log` does the same. |
 
 What you return becomes the result of `mDash.fn` in the game (JSON, up to 256 KB). Return nothing and the game gets `null`.
@@ -145,7 +146,8 @@ When a `ctx` call fails, it throws an `Error` with a `code` the function can cat
 | `doc_too_large` | The write would make a document larger than 16 KB |
 | `storage_full` | The game already stores 25,000 documents |
 | `bad_request` | A filter, update, or name the host refused (the message says why) |
-| `fn_limit` | The call used up its 50 `ctx` calls |
+| `fn_limit` | The call used up its 50 `ctx` calls, or its 2 `ai.ask` calls |
+| `ai_disabled`, `ai_quota`, `rate_limited`, `ai_unavailable`, `ai_bad_output` | `ai.ask` couldn't answer: no model key, the game's daily AI quota, the caller's AI rate limit, or a model error |
 | `fn_timeout` | Out of time |
 | `board_error` | `boards.submit` refused the score (for example, below `minScore`) |
 | `db_error` | MongoDB rejected the operation (the message is MongoDB's) |
@@ -167,9 +169,9 @@ What `mDash.fn` rejects with in the game:
 
 | | Limit |
 | --- | --- |
-| Time per call | 2 s (`MDASH_FN_TIMEOUT`), including time spent waiting on MongoDB |
+| Time per call | 2 s (`MDASH_FN_TIMEOUT`), including time spent waiting on MongoDB, plus up to 30 s waiting on `ai.ask` |
 | Memory per call | 32 MB |
-| `ctx` calls per call | 50 |
+| `ctx` calls per call | 50, at most 2 of them `ai.ask` |
 | `args` / result | 8 KB / 256 KB |
 | Source | 64 KB per function, 50 functions per game |
 | Documents | 16 KB each, 25,000 per game |
@@ -191,16 +193,17 @@ QuickJS-NG runs inside the m-dash process. The memory, stack, and time limits bo
 
 ## Templates
 
-Studio's ⚡ Functions tab has four templates. The sources are in [`functions/`](./functions):
+Studio's ⚡ Functions tab has five templates. The sources are in [`functions/`](./functions):
 
 | Template | Shows |
 | --- | --- |
 | [`dailyReward`](./functions/daily-reward.js) | 50 coins once per player per day, in one atomic write. A second claim fails with `already_claimed`. |
 | [`buyItem`](./functions/buy-item.js) | A shop: spend coins on an item. The filter only matches a wallet that can afford it, so coins never go negative. |
 | [`submitRun`](./functions/submit-run.js) | Checking a result before it reaches a `writer: "server"` leaderboard: plausible times only, at most 10 runs a minute. |
+| [`trivia`](./functions/trivia.js) | `ctx.ai` writes a multiple-choice question on the server, the answer is stored in `db`, and only the question reaches the player. Answering checks it, once. Falls back to built-in questions when AI is off. |
 | [`payWinner`](./functions/pay-winner.js) | Reading a finished [rules](./RULES.md) room and paying its winner exactly once. The room's state comes from MongoDB, so a player can't fake a win. |
 
-`submitRun` needs a server-written board: `await mDash.boards.configure("reaction", { writer: "server" })` from a game admin login (or `PUT /v1/boards/reaction/config`). Then players can't post to it directly, and the function is the only way in.
+`submitRun` needs a server-written board, so players can't post to it directly and the function is the only way in. The [Reaction Rush](./starters/reaction-rush.html) starter uses it: Studio's ▶ Play (and 👥 2-Player Preview, CodePen, 🚀 Host) deploys `submitRun` if the game doesn't have it yet and makes the `reaction` board server-written. To set a board up yourself: `await mDash.boards.configure("reaction", { writer: "server" })` from a game admin login, or `PUT /v1/studio/apps/{id}/boards/{board}/writer` with `{ "writer": "server" }` from Studio (that one changes only `writer`).
 
 ## Deploying without Studio
 
@@ -213,7 +216,7 @@ Game admins (owner logins) can manage functions over HTTP, for example from CI:
 | `DELETE` | `/v1/fn/{name}` | Removes it. Its data stays. |
 | `POST` | `/v1/fn/{name}` | Calls it, body `{ "args": … }` → `{ "result": … }`. This is what `mDash.fn` sends; any signed-in player can call player functions. |
 
-Studio uses `GET /v1/studio/function-templates`, `GET /v1/studio/apps/{id}/functions`, `PUT|DELETE /v1/studio/apps/{id}/functions/{name}`, `POST /v1/studio/apps/{id}/functions/{name}/run` (body `{ args, source? }`; a `source` runs that draft without deploying), and `GET /v1/studio/apps/{id}/functions/logs?name=…`.
+Studio uses `GET /v1/studio/function-templates`, `PUT /v1/studio/apps/{id}/boards/{board}/writer`, `GET /v1/studio/apps/{id}/functions`, `PUT|DELETE /v1/studio/apps/{id}/functions/{name}`, `POST /v1/studio/apps/{id}/functions/{name}/run` (body `{ args, source? }`; a `source` runs that draft without deploying), and `GET /v1/studio/apps/{id}/functions/logs?name=…`.
 
 Functions live in the `functions` collection (unique per game and name), their data in `fn_data`, per-game document counts in `fn_quota`, and call logs in `function_logs` (a TTL index deletes them after 3 days). Each call reads the function's current source, so a deploy takes effect on the next call on every server.
 
@@ -228,4 +231,4 @@ Functions live in the `functions` collection (unique per game and name), their d
 
 They combine: rules decide a game of Tic-Tac-Toe, and `payWinner` reads the result and pays out.
 
-Not yet: scheduled functions (timers, daily resets), functions triggered by room or leaderboard events, outbound `fetch`, and `mDash.ai` from inside a function. They're the next steps.
+Not yet: scheduled functions (timers, daily resets), functions triggered by room or leaderboard events, and outbound `fetch`. They're the next steps.

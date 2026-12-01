@@ -237,6 +237,10 @@ pub fn build_router(state: AppState) -> Router {
             get(functions::get_templates),
         )
         .route(
+            "/v1/studio/apps/{id}/boards/{board}/writer",
+            put(studio::put_studio_board_writer),
+        )
+        .route(
             "/v1/studio/apps/{id}/functions",
             get(studio::get_studio_functions),
         )

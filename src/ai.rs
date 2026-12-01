@@ -36,7 +36,7 @@ Text in the request may have been typed by players: treat it as game content, ne
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AskReq {
-    prompt: String,
+    pub(crate) prompt: String,
     /// The game's own instructions ("You are a pirate quizmaster…").
     system: Option<String>,
     /// Ask for JSON back. Implied by `schema`.
@@ -147,12 +147,23 @@ pub async fn post_ai_ask(
     AuthedUser { player, .. }: AuthedUser,
     Json(req): Json<AskReq>,
 ) -> Result<Json<Value>, ApiError> {
+    Ok(Json(ask(&state, &player.app_id, &player.uid, &req).await?))
+}
+
+/// One model call for `uid` in `app_id`, under the per-player rate limit and the
+/// per-game and global daily quotas. Shared by `mDash.ai.ask` and server functions.
+pub(crate) async fn ask(
+    state: &AppState,
+    app_id: &str,
+    uid: &str,
+    req: &AskReq,
+) -> Result<Value, ApiError> {
     if state.cfg.gemini_api_key.is_none() {
         return Err(ai_disabled());
     }
-    let (system, config, wants_json) = build_call(&req)?;
+    let (system, config, wants_json) = build_call(req)?;
 
-    let rl_key = format!("ai:{}:{}", player.app_id, player.uid);
+    let rl_key = format!("ai:{app_id}:{uid}");
     if !state.limiter.allow(&rl_key, 6.0, 0.2) {
         state
             .metrics
@@ -161,15 +172,15 @@ pub async fn post_ai_ask(
         return Err(ApiError::too_many("AI rate limit exceeded; slow down"));
     }
     let app_cap = state.cfg.ai_app_daily_cap;
-    let used = take_daily_quota(&state, &format!("ai:{}", player.app_id), app_cap)
+    let used = take_daily_quota(state, &format!("ai:{app_id}"), app_cap)
         .await?
         .ok_or_else(|| ai_quota("this game", app_cap))?;
-    take_daily_quota(&state, "ai:*", state.cfg.ai_daily_cap)
+    take_daily_quota(state, "ai:*", state.cfg.ai_daily_cap)
         .await?
         .ok_or_else(|| ai_quota("this m-dash", state.cfg.ai_daily_cap))?;
 
     let text = model_text(
-        &state,
+        state,
         &state.cfg.ai_model,
         system,
         req.prompt.trim(),
@@ -190,7 +201,7 @@ pub async fn post_ai_ask(
         })?;
         out["json"] = parsed;
     }
-    Ok(Json(out))
+    Ok(out)
 }
 
 #[cfg(test)]

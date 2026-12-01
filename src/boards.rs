@@ -235,6 +235,36 @@ pub async fn put_board_config(
     Ok(Json(json!(cfg)))
 }
 
+/// Studio: sets only who may write `board` (other settings keep their values, or
+/// their defaults for a new board). Never touches `appPk`, which public reads key on.
+pub(crate) async fn set_board_writer(
+    state: &AppState,
+    app_id: &str,
+    board: &str,
+    writer: &str,
+) -> Result<Value, ApiError> {
+    let valid_board = !board.is_empty()
+        && board.len() <= 64
+        && board
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !valid_board || !matches!(writer, "client" | "server") {
+        return Err(ApiError::bad_request(
+            "Board names are 1..64 letters, digits, '-' or '_', and writer is 'client' or 'server'",
+        ));
+    }
+    let coll: Collection<Document> = state.db.collection("board_configs");
+    coll.update_one(
+        doc! { "appId": app_id, "board": board },
+        doc! { "$set": { "writer": writer, "updatedAt": bson_now() } },
+    )
+    .with_options(UpdateOptions::builder().upsert(true).build())
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    let cfg = load_board_config(state, app_id, board).await?;
+    Ok(json!(cfg))
+}
+
 pub async fn get_board_config(
     State(state): State<AppState>,
     AuthedUser { player, .. }: AuthedUser,
