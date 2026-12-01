@@ -16,6 +16,8 @@ COPY src ./src
 COPY starters ./starters
 COPY rules ./rules
 COPY functions ./functions
+# The AI builder embeds these guides with include_str!("../FUNCTIONS.md"/"../RULES.md").
+COPY FUNCTIONS.md RULES.md ./
 RUN touch src/lib.rs src/main.rs && (cargo build --release --locked 2>/dev/null || cargo build --release)
 
 FROM debian:bookworm-slim AS runtime
