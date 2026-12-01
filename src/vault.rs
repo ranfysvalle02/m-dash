@@ -581,6 +581,11 @@ pub async fn post_room_vault(
                 "Room is governed by a WASM referee; use /action instead",
             ));
         }
+        if write_policy == "rules" {
+            return Err(ApiError::forbidden(
+                "Room is governed by rules that run in MongoDB; shuffle and roll inside the rules ($shuffle, $roll) and send moves with room.act",
+            ));
+        }
         let host_id = room.get_str("hostId").unwrap_or("");
         if !seal_only && write_policy == "host" && host_id != player.uid {
             return Err(ApiError::forbidden(

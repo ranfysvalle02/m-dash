@@ -403,6 +403,8 @@ pub struct AppState {
     pub hub: Arc<Hub>,
     pub room_lanes: Arc<RoomLanes>,
     pub wasm: Arc<WasmRuntime>,
+    /// Deployed MongoDB rulebooks by `(appId, mode)`, kept fresh by the change stream.
+    pub rules: Arc<crate::rules::RulesCache>,
     pub limiter: Arc<RateLimiter>,
     pub metrics: Arc<Metrics>,
     /// One flag per change-stream feed (`routing::Feed`).

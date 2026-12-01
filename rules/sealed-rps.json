@@ -1,0 +1,48 @@
+{
+  "name": "Sealed Rock-Paper-Scissors",
+  "description": "Throws are sealed in state.secret, which no player ever receives, until both seats lock in. 1 = rock, 2 = paper, 3 = scissors; winner 1 or 2 is the seat, 3 is a draw.",
+  "seats": 2,
+  "status": "playing",
+  "state": { "locked": 0, "winner": 0, "private": {}, "secret": { "moves": [0, 0] } },
+  "actions": {
+    "throw": {
+      "params": { "move": { "type": "int", "oneOf": [1, 2, 3] } },
+      "require": [
+        { "if": { "$eq": ["$$players", 2] }, "else": "Waiting for an opponent" },
+        { "if": { "$eq": ["$state.winner", 0] }, "else": "This round is over" },
+        { "if": { "$eq": [{ "$arrayElemAt": ["$state.secret.moves", "$$seat"] }, 0] }, "else": "You already threw" }
+      ],
+      "set": [
+        {
+          "secret.moves": { "$setAt": ["$state.secret.moves", "$$seat", "$$action.move"] },
+          "private": { "$setKey": ["$state.private", "$$me", { "move": "$$action.move" }] },
+          "locked": { "$add": ["$state.locked", 1] }
+        },
+        {
+          "if": { "$eq": ["$state.locked", 2] },
+          "set": {
+            "reveal0": { "$arrayElemAt": ["$state.secret.moves", 0] },
+            "reveal1": { "$arrayElemAt": ["$state.secret.moves", 1] },
+            "winner": {
+              "$let": {
+                "vars": {
+                  "a": { "$arrayElemAt": ["$state.secret.moves", 0] },
+                  "b": { "$arrayElemAt": ["$state.secret.moves", 1] }
+                },
+                "in": {
+                  "$switch": {
+                    "branches": [
+                      { "case": { "$eq": ["$$a", "$$b"] }, "then": 3 },
+                      { "case": { "$eq": [{ "$mod": [{ "$add": [{ "$subtract": ["$$a", "$$b"] }, 3] }, 3] }, 1] }, "then": 1 }
+                    ],
+                    "default": 2
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

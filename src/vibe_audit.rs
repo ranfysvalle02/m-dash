@@ -206,7 +206,7 @@ pub fn audit(html: &str) -> Vec<Finding> {
             category: "stability",
             rule: "room-mode",
             detail:
-                "Room modes must start with \"vibe-\" so they never collide with refereed modes"
+                "Room modes must start with \"vibe-\" so they never collide with modes that have deployed rules or a referee"
                     .into(),
         });
     }

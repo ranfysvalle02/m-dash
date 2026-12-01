@@ -17,6 +17,7 @@ pub mod profiles;
 pub mod projection;
 pub mod rooms;
 pub mod routing;
+pub mod rules;
 pub mod sites;
 pub mod sse;
 pub mod starters;

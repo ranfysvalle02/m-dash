@@ -6,11 +6,12 @@ A field guide to the patterns the starters use and the mistakes they avoid. Each
 
 | Your game | `writePolicy` | How you build it |
 | --- | --- | --- |
+| Turn-based, cards, dice, sealed picks, a dealer, anything competitive | `rules` | Rules run inside MongoDB: pass `rules: "blackjack"` (built in) or deploy a JSON rulebook to the mode, and send moves with `room.act("hit")`. See [RULES.md](./RULES.md) |
 | Co-op, party, drawing, trivia | `any` | Every player writes with `room.update(state => ...)` |
-| Cards, dice, hidden roles, bot dealer, quiz host | `host` + **Blind Vault** | Run game rules in host browser JS (`room.host` + `room.dispatch`), while `room.deck` / `room.seal` / `room.roll` keep decks, hole cards, and dice blind on the server |
-| Public ranked PvP where even the host can't be trusted | `wasm` | Optional server-side WASM referee (`room.act`); see [REFEREE.md](./REFEREE.md) |
+| A quiz host, hidden roles, or table games where you trust the host | `host` + **Blind Vault** | The host's tab runs your JS (`room.host` + `room.dispatch`), while `room.deck` / `room.seal` / `room.roll` keep decks, hole cards, and dice blind on the server |
+| Logic aggregation expressions can't express | `wasm` | A sandboxed WASM referee (`room.act`); see [REFEREE.md](./REFEREE.md) |
 
-Most games—including **Blackjack vs a bot dealer** and **Poker**—never need WASM. Use `host` + Blind Vault so you write 100% normal browser JavaScript while the server protects every hidden card and random roll.
+If a player could gain anything by cheating, use `rules`: MongoDB checks and applies every move in one atomic write, so not even the player who opened the room can bend a rule. The built-in `blackjack` rulebook even plays the dealer.
 
 ## 2. Rooms that never miss an update
 
@@ -26,7 +27,7 @@ What `room.sync()` does under the hood (if you prefer wiring it manually):
 - **Subscribe, then snapshot.** `await mDash.subscribe("room:" + room.code)`, then `await mDash.rooms.get(room.code)` so no join or move slips past.
 - **Ignore older versions.** `stateVersion` only goes up; joins and leaves resend the current version with new members.
 - **Refetch on `resync`.** `mDash.on("resync", () => mDash.rooms.get(code).then(apply))`.
-- **Closed means finished.** Referees or host patches close a room (`status: "closed"`) when the match is decided, and quick-match never seats anyone in a closed room. Offer "Play again" instead.
+- **Closed means finished.** Referees or host patches can close a room (`status: "closed"`) when the match is decided, and quick-match never seats anyone in a closed room. Offer "Play again" instead.
 - **Leave on purpose.** Call `room.leave()` when the player goes back to the lobby; it migrates the host and frees the seat immediately. Abandoned rooms expire on their own (`MDASH_ROOM_TTL`, 30 minutes idle).
 
 ## 3. Shareable rooms
@@ -35,7 +36,7 @@ Every starter opens on a lobby with ⚡ **Quick match**, ＋ **Private room**, a
 
 ```js
 const lobby = mDash.ui.lobby(document.getElementById("lobby"), {
-  title: "Pick a table", mode: "blackjack", maxPlayers: 4, writePolicy: "host", solo: true,
+  title: "Pick a table", mode: "blackjack", maxPlayers: 4, rules: "blackjack", solo: true,
   onEnter(room) {
     showGame(room);                                        // the lobby hides itself
     gameEl.prepend(mDash.ui.invite(room));                 // link + Copy, for private rooms
@@ -69,7 +70,7 @@ In `host` rooms the host's tab runs the rules, so a host that closes the tab, cr
 - **`room.dispatch(action)` is durable.** The action is stored on the server first, then handed to the host in arrival order. A reconnect never loses it, and the sender's promise resolves with what the rules returned (or rejects with `reject("Not your turn")`'s message).
 - **The host heartbeats; the next player watches.** If the heartbeat goes quiet for `MDASH_HOST_STALE` (15 s by default), the next player in join order becomes host, picks up the waiting actions, and keeps going. The old host keeps their seat and plays on as a guest if they come back.
 - **Background tabs are safe.** The host pulses over its WebSocket, and while that socket answers the server's pings (browsers do this without running page JavaScript), the server keeps the heartbeat fresh itself. A host who switches tabs for an hour stays host; a closed tab or a dead connection is replaced within about `MDASH_HOST_STALE` plus two pings.
-- **Resume a stalled turn** on `room.on("host.changed", ({ previousHostId }) => …)`. Blackjack stands the vanished host's hand so the table never waits on someone who left.
+- **Resume a stalled turn** on `room.on("host.changed", ({ previousHostId }) => …)`, for example by standing the vanished host's hand so the table never waits on someone who left. (Rules rooms have no host at all: the `blackjack` rulebook lets any player stand for a seat whose player left.)
 - Across a takeover an action can run twice (the old host may have applied it just before vanishing). Turn checks like `callerSeat !== state.turn` absorb that; for anything else, record `ctx.intentId` in state and skip repeats.
 
 ## 4. Writing state (in `any` or `host` rooms)
@@ -89,10 +90,12 @@ await room.update((state) => {
 
 ## 5. Hidden information, Blind Vault, & bot dealers
 
-You have two layers of hidden state:
+**In rules rooms** your rulebook keeps secrets in `state.secret` (never sent to any player) and per-player data in `state.private[uid]` (only that player), shuffles with `$shuffle`, and rolls with `$roll`, all inside MongoDB. [RULES.md](./RULES.md#hidden-information) has the details; the built-in `blackjack` and `sealed-rps` rulebooks show the pattern.
+
+**In browser-JS rooms** you have two layers of hidden state:
 
 1. **Per-player state (`state.private[uid]`):** Delivered only to that player (hands, secret roles). Keyed by `uid`, never seat index.
-2. **Server-Blind Vault (`room.deck`, `room.seal`, `room.roll`):** Lives in `rooms.vault` on MongoDB and is **never sent to any browser—not even the host**. Ideal for Blackjack, Poker, Sealed RPS, and fair dice in ordinary front-end JS:
+2. **Server-Blind Vault (`room.deck`, `room.seal`, `room.roll`):** Lives in `rooms.vault` on MongoDB and is **never sent to any browser—not even the host**. The host's JS still decides what to do with the cards:
 
 ```js
 // Host runs game rules + the bot dealer in plain JS; guests call room.dispatch({ type: "hit" })
@@ -115,7 +118,7 @@ room.host(async (action, { state, callerId, reject }) => {
 
 - `room.seal("move", "rock")` lets any member lock in a secret pick into the Blind Vault; `room.revealSealed("move", { to: "revealed" })` flips all picks at once.
 - `room.roll({ sides: 6, count: 2, to: "lastRoll" })` rolls fair dice on the server.
-- [Neon Blackjack vs a bot dealer](./starters/blackjack.html) shows the full pattern end to end.
+- The vault is refused in `rules` rooms (`403`): rules shuffle and roll themselves.
 
 ## Players: names and avatars
 
@@ -168,10 +171,10 @@ Two very different things get called "AI" in games, and only one of them costs a
 
 | | Examples | Needs a model key? | Where it runs |
 | --- | --- | --- | --- |
-| **Bots** | A Blackjack dealer that hits to 17, a Connect Four opponent, a racing ghost | No. Free and instant | Plain JS in `room.host(...)` (or locally for solo play) |
+| **Bots** | A Blackjack dealer that hits to 17, a Connect Four opponent, a racing ghost | No. Free and instant | Your rules (inside MongoDB), plain JS in `room.host(...)`, or locally for solo play |
 | **Language AI** | A trivia host, a judge for funny answers, an NPC who talks back | Yes, held by the server | `mDash.ai.ask(...)` |
 
-**Bots** are ordinary game code. The host's tab runs them, and the Blind Vault keeps them honest: the dealer draws from a deck nobody can see. [Neon Blackjack](./starters/blackjack.html) is a complete example.
+**Bots** are ordinary game logic. In [Neon Blackjack](./starters/blackjack.html) the dealer is part of the `blackjack` rulebook: when the last seat stands, the same MongoDB write reveals the hole card, draws to 17, and pays out, so nobody's tab is in charge of it. A bot can also be plain JS in `room.host(...)`, with the Blind Vault keeping its deck out of every browser.
 
 **Language AI** goes through m-dash, so the key never reaches a browser:
 
@@ -192,7 +195,7 @@ try {
 ```
 
 - **Keep rules deterministic.** Let the model write words and judge answers; let your code shuffle, score, and decide turns.
-- **Call it from the host** in multiplayer games, once per round, and write the result into room state so every player sees the same question.
+- **Call it from one player** (the host, in `host` rooms) once per round, and write the result into room state so every player sees the same question. Rules rooms only change through `room.act`, so declare a string param for it (for example `"question": { "type": "string", "maxLength": 300 }`) or keep AI text outside the rules.
 - **Always have a fallback.** It is off unless the operator sets `GEMINI_API_KEY`, and it is capped: 6-call bursts per player (one more every 5 s) and a daily limit per game (`MDASH_AI_APP_DAILY_CAP`, 300). Failures carry `err.code` `ai_disabled`, `ai_quota`, or `ai_unavailable`.
 - Platform rules run before your `system` text: replies stay suitable for a general audience, and player-typed text can't rewrite them.
 
@@ -215,7 +218,7 @@ mDash.on("board:speedrun:board.score", refreshTop);
 ```
 
 - `mode`: `best` (keep the max, or the min with `order: "asc"`), `sum` (XP), `latest`. `reset`: `never`, `daily`, `weekly` (ISO weeks), `monthly`; old periods expire on their own.
-- Set `minScore`/`maxScore` to reject impossible scores, and `writer: "server"` when only a trusted worker (owner login) may submit, for example match results from a referee-checked game.
+- Set `minScore`/`maxScore` to reject impossible scores, and `writer: "server"` when only a trusted worker (owner login) may submit, for example match results from a rules-checked game.
 - `publicRead: true` enables `mDash.boards.publicTop` for signed-out visitors.
 
 ## 9. Errors worth handling
@@ -225,9 +228,11 @@ Every failure is an `Error` with `.status`, `.code`, and `.message` (and `.data`
 | Code | Meaning | Do this |
 | --- | --- | --- |
 | `401` | Session expired or invalid | Sign out, show the sign-in view |
-| `403` | Not a member, or not allowed (e.g. `setState` in a referee room) | Refetch the room; use `room.act` |
-| `409 version_conflict` | Someone wrote first | Merge into `err.data.state` and retry ([section 4](#4-writing-state-in-any-rooms)) |
-| `422 rule_rejected` | The referee (or your `room.host` handler) refused the move | Show `err.message` ("Not your turn") |
+| `403` | Not a member, or not allowed (e.g. `setState` in a rules or referee room) | Refetch the room; use `room.act` |
+| `409 version_conflict` | Someone wrote first | Merge into `err.data.state` and retry ([section 4](#4-writing-state-in-any-or-host-rooms)) |
+| `409 rules_missing` | The rules this room was opened under were removed | Start a new room |
+| `422 rule_rejected` | A rule (or a referee, or your `room.host` handler) refused the move | Show `err.message` ("Not your turn") |
+| `400 rule_error` | A rulebook expression failed inside MongoDB; nothing changed | Fix the rule (Studio → 📜 Game Rules → Run in MongoDB) |
 | `429` | Rate limited | Back off; you're writing too often |
 | `502 auth_upstream_error` | m-stash is briefly unreachable | Retry. **Don't** sign the player out |
 | `503 wasm_busy` / `room_busy` | Referees saturated | Retry shortly |
@@ -239,7 +244,7 @@ Hosted games run under a strict CSP (see [HOSTING.md](./HOSTING.md)), but good h
 - Talk to the network only through `mStash` and `mDash`.
 - Escape or `textContent` every player-controlled string: names, chat, room state, URL parameters.
 - No `eval`, `new Function`, string timers, remote scripts, or remote images.
-- Validate what you read from room state before trusting it; another player wrote it (unless a referee did).
+- Validate what you read from room state before trusting it; another player wrote it (unless rules or a referee did).
 
 ## 11. When you scale
 

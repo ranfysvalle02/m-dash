@@ -32,7 +32,7 @@ use crate::{
     metrics::Metrics,
     presence, profiles,
     rooms::{self, RoomLanes},
-    sites, sse, starters, studio, vault, vibe,
+    rules, sites, sse, starters, studio, vault, vibe,
     wasm::{self, WasmRuntime},
     ws,
 };
@@ -164,6 +164,7 @@ pub async fn init_state(
         hub: Arc::new(Hub::new()),
         room_lanes: Arc::new(RoomLanes::default()),
         wasm: Arc::new(WasmRuntime::with_concurrency(cfg.wasm_concurrency)?),
+        rules: Default::default(),
         limiter: Arc::new(RateLimiter::new()),
         metrics: Arc::new(Metrics::new()),
         stream_healthy: Arc::new(Default::default()),
@@ -229,6 +230,19 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/studio/wasm-templates",
             get(studio::get_studio_wasm_templates),
         )
+        .route("/v1/studio/rules-templates", get(rules::get_templates))
+        .route(
+            "/v1/studio/apps/{id}/rules",
+            get(studio::get_studio_app_rules),
+        )
+        .route(
+            "/v1/studio/apps/{id}/rules/simulate",
+            post(studio::post_studio_simulate_rules),
+        )
+        .route(
+            "/v1/studio/apps/{id}/rules/{mode}",
+            put(studio::put_studio_app_rules).delete(studio::delete_studio_app_rules),
+        )
         .route(
             "/v1/studio/apps/{id}/hooks",
             get(studio::get_studio_app_hooks),
@@ -260,6 +274,12 @@ pub fn build_router(state: AppState) -> Router {
             post(rooms::post_create_room).get(rooms::get_rooms),
         )
         .route("/v1/rooms/quick-match", post(rooms::post_quick_match))
+        .route(
+            "/v1/rooms/modes/{mode}/rules",
+            put(rules::put_mode_rules)
+                .get(rules::get_mode_rules)
+                .delete(rules::delete_mode_rules),
+        )
         .route(
             "/v1/rooms/modes/{mode}/hook",
             put(wasm::put_mode_hook)

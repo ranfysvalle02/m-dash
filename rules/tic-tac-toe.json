@@ -1,0 +1,39 @@
+{
+  "name": "Tic-Tac-Toe",
+  "description": "Two seats take turns on a 3×3 board. MongoDB checks every move and calls the winner (1 = ✕, 2 = ◯, 3 = draw).",
+  "seats": 2,
+  "status": "playing",
+  "state": { "board": [0, 0, 0, 0, 0, 0, 0, 0, 0], "turn": 0, "winner": 0, "moves": 0 },
+  "actions": {
+    "move": {
+      "params": { "cell": { "type": "int", "min": 0, "max": 8 } },
+      "require": [
+        { "if": { "$eq": ["$$players", 2] }, "else": "Waiting for an opponent" },
+        { "if": { "$eq": ["$state.winner", 0] }, "else": "The game is over" },
+        { "if": { "$eq": ["$state.turn", "$$seat"] }, "else": "Not your turn" },
+        { "if": { "$eq": [{ "$arrayElemAt": ["$state.board", "$$action.cell"] }, 0] }, "else": "That square is taken" }
+      ],
+      "set": [
+        {
+          "board": { "$setAt": ["$state.board", "$$action.cell", { "$add": ["$$seat", 1] }] },
+          "turn": { "$subtract": [1, "$state.turn"] },
+          "moves": { "$add": ["$state.moves", 1] }
+        },
+        {
+          "winner": {
+            "$ifNull": [
+              {
+                "$lineWinner": {
+                  "board": "$state.board",
+                  "empty": 0,
+                  "lines": [[0, 1, 2], [3, 4, 5], [6, 7, 8], [0, 3, 6], [1, 4, 7], [2, 5, 8], [0, 4, 8], [2, 4, 6]]
+                }
+              },
+              { "$cond": [{ "$eq": ["$state.moves", 9] }, 3, 0] }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

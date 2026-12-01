@@ -83,7 +83,7 @@ Why `*.play.m-dash.dev` and not `*.m-dash.dev`: the sites zone serves hosted gam
 
 - **Network access:** allow Render's outbound IPs (service → **Connect → Outbound**) or `0.0.0.0/0`.
 - **User role:** `readWrite` **and** `dbAdmin` on `m_dash`, or `atlasAdmin`. At startup m-dash creates indexes and runs `collMod` on `rooms` to enable change-stream pre- and post-images. `readWrite` alone can't, and the process exits with `fatal: …` before it listens.
-- **Version:** 6.0 or newer (change-stream pre- and post-images); 8 recommended, and CI tests on 8.
+- **Version:** 6.0 or newer (change-stream pre- and post-images; game rules use `$sortArray` and `$documents`); 8 recommended, and CI tests on 8.
 
 There are no migrations to run: indexes, TTLs, and collection options are created idempotently on every boot.
 
@@ -96,7 +96,7 @@ m-dash holds no identity of its own: builders and players are m-stash accounts, 
 
 ### The public demo (`/demo`)
 
-`/demo?app=pk_…` shows two players at one Blackjack table, side by side, with no sign-up, for any game. In Studio, **Starter Games → Neon Blackjack → 🔗 Demo link** allows this origin for the game's player logins and copies the link, so it works without any server setup.
+`/demo?app=pk_…` shows two players at one Blackjack table, side by side, with no sign-up, for any game. The table runs on the built-in `blackjack` rules, so nothing needs deploying. In Studio, **Starter Games → Neon Blackjack → 🔗 Demo link** allows this origin for the game's player logins and copies the link, so it works without any server setup.
 
 To make the bare `https://m-dash.dev/demo` (the link in the README) work too:
 
@@ -120,8 +120,8 @@ Then in a browser:
 2. **Starter Games → 🚀 Host** on Tic-Tac-Toe. It opens `https://<id>.play.m-dash.dev/` with a valid certificate.
 3. **Play as guest**, create a room, and open the invite link in a second browser. Moves show up live on both.
 4. Tap your profile chip, pick a new avatar and name, and save. The other browser shows the change live, which exercises profiles, propagation, and the change streams.
-5. Open `https://m-dash.dev/demo`, press **＋ Private room** on Player 1, deal a hand, then close Player 1's pane with the browser's devtools (or just wait in another tab). Within about 20 seconds Player 2 becomes host and the hand finishes.
-5. Optional: **✨ Vibe Code** a small game (needs `GEMINI_API_KEY`).
+5. Open `https://m-dash.dev/demo`, press **＋ Private room** on Player 1, and deal a hand. In Player 2's pane, run `room.act("hit")` from devtools while it isn't Player 2's turn: MongoDB rejects it with "Wait for your turn". Then remove Player 1's pane with the browser's devtools on Player 1's turn: about 30 seconds later its turn clock runs out, Player 2's page stands for it, and the hand finishes.
+6. Optional: **✨ Vibe Code** a small game (needs `GEMINI_API_KEY`).
 
 Startup log lines worth knowing:
 
@@ -148,7 +148,7 @@ Startup log lines worth knowing:
 
 ## Sizing and scaling
 
-- **One instance** (0.5 CPU, 512 MB) comfortably serves hobby traffic. WASM referees run on a bounded blocking pool sized to the CPU count. Set `MDASH_WASM_CONCURRENCY=2` if the container sees more cores than its quota.
+- **One instance** (0.5 CPU, 512 MB) comfortably serves hobby traffic. Game rules run inside MongoDB, so they cost m-dash almost nothing; WASM referees run on a bounded blocking pool sized to the CPU count. Set `MDASH_WASM_CONCURRENCY=2` if the container sees more cores than its quota.
 - **More instances** need no extra infrastructure: every node is stateless and MongoDB is the backplane. Raise the instance count in Render; no sticky sessions required. Rooms, chat, and presence work across nodes.
 - **Room affinity** (routing a room's players to the same node, e.g. by room code at a proxy) halves the change events each node reads in the [load test](./README.md#multi-node-load-test). It is an optimization, never a requirement for correctness.
 - **When one replica set's writes are the limit**, shard `rooms`, `presence`, and `scores` on `_id`. The ids are already channel-addressed (`{appId}:r:{code}`, …), so no code changes are needed.

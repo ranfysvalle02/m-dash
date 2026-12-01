@@ -23,7 +23,7 @@ use crate::{
     db::{extract_member_uids, sanitize_doc_for_wire},
     error::ApiError,
     projection::{PRIVATE_KEY, SECRET_KEY, room_doc_for_viewer, state_for_viewer},
-    routing,
+    routing, rules,
     wasm::{self, ActionExecContext},
 };
 
@@ -106,6 +106,33 @@ pub struct CreateRoomReq {
     pub max_players: Option<i32>,
     pub write_policy: Option<String>,
     pub state: Option<Value>,
+    /// A built-in rulebook id (e.g. "tic-tac-toe"). Rules deployed to the mode win.
+    pub rules: Option<String>,
+}
+
+/// How a new room in `mode` is governed: rules deployed to the mode, then an
+/// enforced WASM referee, then built-in rules the client asked for.
+async fn governance_for_new_room(
+    state: &AppState,
+    app_id: &str,
+    mode: &str,
+    requested_rules: Option<&str>,
+) -> Result<
+    (
+        Option<(String, Arc<rules::Rulebook>)>,
+        Option<wasm::ActiveHookMeta>,
+    ),
+    ApiError,
+> {
+    if let Some(book) = rules::deployed(state, app_id, mode).await? {
+        return Ok((Some((rules::DEPLOYED.to_string(), book)), None));
+    }
+    let hook = wasm::get_active_hook_meta(state, app_id, mode).await?;
+    if hook.as_ref().is_some_and(|h| h.enforce_policy) {
+        return Ok((None, hook));
+    }
+    let chosen = rules::for_new_room(state, app_id, mode, requested_rules).await?;
+    Ok((chosen, hook))
 }
 
 pub async fn post_create_room(
@@ -123,33 +150,41 @@ pub async fn post_create_room(
             "visibility must be 'public' or 'private'",
         ));
     }
-    if !matches!(write_policy.as_str(), "any" | "host" | "wasm") {
+    if !matches!(write_policy.as_str(), "any" | "host" | "wasm" | "rules") {
         return Err(ApiError::bad_request(
-            "writePolicy must be 'any', 'host', or 'wasm'",
+            "writePolicy must be 'any', 'host', 'wasm', or 'rules'",
         ));
     }
 
-    let active_hook = wasm::get_active_hook_meta(&state, &player.app_id, &mode).await?;
+    let (room_rules, active_hook) =
+        governance_for_new_room(&state, &player.app_id, &mode, req.rules.as_deref()).await?;
     let enforced = active_hook.as_ref().is_some_and(|h| h.enforce_policy);
-    if enforced {
+    if room_rules.is_some() {
+        write_policy = "rules".into();
+    } else if enforced {
         write_policy = "wasm".into();
+    } else if write_policy == "rules" {
+        return Err(ApiError::bad_request(format!(
+            "writePolicy 'rules' needs rules: pass rules: \"tic-tac-toe\" (or another built-in), or deploy rules to mode '{mode}'"
+        )));
     } else if write_policy == "wasm" && active_hook.is_none() {
         return Err(ApiError::bad_request(format!(
             "writePolicy 'wasm' requires a WASM referee for mode '{mode}'"
         )));
     }
 
-    // Under an enforced referee the server alone decides the starting state;
-    // accepting a client blob would let a player open a room they've already won.
-    let init_state = match &active_hook {
-        Some(hook) if hook.enforce_policy => {
+    // Under rules or an enforced referee the server alone decides the starting
+    // state; accepting a client blob would let a player open a room they've already won.
+    let init_state = match (&room_rules, &active_hook) {
+        (Some((_, book)), _) => book.state.clone(),
+        (None, Some(hook)) if hook.enforce_policy => {
             hook.initial_state.clone().unwrap_or_else(|| json!({}))
         }
-        Some(hook) => req
+        (None, Some(hook)) => req
             .state
             .or_else(|| hook.initial_state.clone())
             .unwrap_or_else(|| json!({})),
-        None => req.state.unwrap_or_else(|| json!({})),
+        (None, None) => req.state.unwrap_or_else(|| json!({})),
     };
     if serde_json::to_vec(&init_state)
         .map(|v| v.len())
@@ -165,7 +200,7 @@ pub async fn post_create_room(
 
     for _ in 0..5 {
         let code = generate_room_code();
-        let room_doc = doc! {
+        let mut room_doc = doc! {
             "_id": routing::room_id(&player.app_id, &code),
             "appId": &player.app_id,
             "code": &code,
@@ -183,6 +218,10 @@ pub async fn post_create_room(
             "updatedAt": now,
             "expiresAt": exp,
         };
+        if let Some((reference, book)) = &room_rules {
+            room_doc.insert("rules", reference);
+            room_doc.insert("seatCap", book.seat_cap());
+        }
 
         match rooms.insert_one(room_doc.clone()).await {
             Ok(_) => return Ok(Json(room_doc_for_viewer(&room_doc, &player.uid))),
@@ -241,6 +280,7 @@ pub struct QuickMatchReq {
     max_players: Option<i32>,
     write_policy: Option<String>,
     initial_state: Option<Value>,
+    rules: Option<String>,
 }
 
 pub async fn post_quick_match(
@@ -251,9 +291,11 @@ pub async fn post_quick_match(
     let mode = req.mode.unwrap_or_else(|| "default".into());
     let max_players = req.max_players.unwrap_or(2).clamp(2, MAX_ROOM_PLAYERS);
     let requested_policy = req.write_policy.as_deref().unwrap_or("any");
-    if !matches!(requested_policy, "any" | "host") {
+    let (room_rules, active_hook) =
+        governance_for_new_room(&state, &player.app_id, &mode, req.rules.as_deref()).await?;
+    if room_rules.is_none() && !matches!(requested_policy, "any" | "host") {
         return Err(ApiError::bad_request(
-            "quickMatch writePolicy must be 'any' or 'host'",
+            "quickMatch writePolicy must be 'any' or 'host' (pass rules: \"…\" for authoritative rules)",
         ));
     }
     let rooms: Collection<Document> = state.db.collection("rooms");
@@ -269,14 +311,17 @@ pub async fn post_quick_match(
         "members.userId": { "$ne": &player.uid },
         "$expr": { "$lt": ["$memberCount", "$maxPlayers"] }
     };
-    // Rooms opened before a referee was enforced are unrefereed; never match into them.
-    if wasm::get_active_hook_meta(&state, &player.app_id, &mode)
-        .await?
-        .is_some_and(|h| h.enforce_policy)
-    {
+    // Never match across governance: a rules room only takes players asking for
+    // the same rules, and rooms opened before a referee was enforced are unrefereed.
+    if let Some((reference, _)) = &room_rules {
+        filter.insert("writePolicy", "rules");
+        filter.insert("rules", reference);
+    } else if active_hook.as_ref().is_some_and(|h| h.enforce_policy) {
         filter.insert("writePolicy", "wasm");
     } else if req.write_policy.is_some() {
         filter.insert("writePolicy", requested_policy);
+    } else {
+        filter.insert("writePolicy", doc! { "$ne": "rules" });
     }
     let update = doc! {
         "$push": { "members": member_bson(&player, &profile, now) },
@@ -308,6 +353,7 @@ pub async fn post_quick_match(
             max_players: Some(max_players),
             write_policy: Some(requested_policy.into()),
             state: req.initial_state,
+            rules: req.rules,
         }),
     )
     .await?;
@@ -602,7 +648,7 @@ pub async fn apply_room_state_cas(
         "status": { "$ne": "closed" },
         "members.userId": &player.uid,
         "stateVersion": if_version,
-        "writePolicy": { "$ne": "wasm" },
+        "writePolicy": { "$nin": ["wasm", "rules"] },
         "$or": [
             { "writePolicy": { "$ne": "host" } },
             { "hostId": &player.uid }
@@ -645,6 +691,11 @@ pub async fn apply_room_state_cas(
                     if wp == "wasm" {
                         return Err(ApiError::forbidden(
                             "Room is governed by an authoritative WASM referee; submit actions via /action instead of overwriting state",
+                        ));
+                    }
+                    if wp == "rules" {
+                        return Err(ApiError::forbidden(
+                            "Room is governed by rules that run in MongoDB; send moves with room.act(\"action\", {…}) instead of writing state",
                         ));
                     }
                     if wp == "host" && cur.get_str("hostId").unwrap_or("") != player.uid {
@@ -784,7 +835,29 @@ pub async fn apply_room_action(
             ));
         }
 
+        if write_policy == "rules" {
+            match rules::try_apply(state, player, code, &cur, &action).await? {
+                Some(result) => return Ok(result),
+                None if attempt + 1 < max_attempts => continue,
+                None => {
+                    return Err(ApiError::conflict(
+                        "version_conflict",
+                        "Room state changed concurrently",
+                        json!({}),
+                    ));
+                }
+            }
+        }
+
         let mode = cur.get_str("mode").unwrap_or("default").to_string();
+        if rules::deployed(state, &player.app_id, &mode)
+            .await?
+            .is_some()
+        {
+            return Err(ApiError::forbidden(
+                "Room was opened before this mode's rules were deployed; start a new room",
+            ));
+        }
         if write_policy != "wasm"
             && wasm::get_active_hook_meta(state, &player.app_id, &mode)
                 .await?

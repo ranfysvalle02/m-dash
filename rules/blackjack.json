@@ -1,0 +1,335 @@
+{
+  "name": "Blackjack",
+  "description": "Up to 4 seats against a dealer that MongoDB plays. The shoe and the hole card live in state.secret, which no player ever receives. $100 to start, $10 a hand, blackjack pays 3:2, dealer stands on 17, 30 seconds a turn.",
+  "seats": 4,
+  "state": {
+    "phase": "betting",
+    "round": 0,
+    "turn": -1,
+    "deadline": 0,
+    "dealer": { "cards": [], "value": 0, "busted": false, "hidden": 0 },
+    "seats": [],
+    "secret": { "shoe": [], "hole": null }
+  },
+  "define": {
+    "points": {
+      "params": ["card"],
+      "in": {
+        "$let": {
+          "vars": { "rank": { "$substrCP": ["$$card", 0, { "$subtract": [{ "$strLenCP": "$$card" }, 1] }] } },
+          "in": {
+            "$switch": {
+              "branches": [
+                { "case": { "$eq": ["$$rank", "A"] }, "then": 1 },
+                { "case": { "$in": ["$$rank", ["J", "Q", "K"]] }, "then": 10 }
+              ],
+              "default": { "$toInt": "$$rank" }
+            }
+          }
+        }
+      }
+    },
+    "total": {
+      "params": ["cards"],
+      "in": {
+        "$let": {
+          "vars": {
+            "hard": { "$sum": { "$map": { "input": "$$cards", "as": "c", "in": { "$call": ["points", "$$c"] } } } },
+            "aces": { "$size": { "$filter": { "input": "$$cards", "as": "c", "cond": { "$eq": [{ "$call": ["points", "$$c"] }, 1] } } } }
+          },
+          "in": {
+            "$cond": [
+              { "$and": [{ "$gt": ["$$aces", 0] }, { "$lte": [{ "$add": ["$$hard", 10] }, 21] }] },
+              { "$add": ["$$hard", 10] },
+              "$$hard"
+            ]
+          }
+        }
+      }
+    },
+    "freshShoe": {
+      "$shuffle": {
+        "$reduce": {
+          "input": ["S", "H", "D", "C"],
+          "initialValue": [],
+          "in": {
+            "$concatArrays": [
+              "$$value",
+              { "$map": { "input": ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"], "as": "r", "in": { "$concat": ["$$r", "$$this"] } } }
+            ]
+          }
+        }
+      }
+    },
+    "chipsOf": {
+      "params": ["uid"],
+      "in": {
+        "$let": {
+          "vars": { "i": { "$indexOfArray": ["$state.seats.uid", "$$uid"] } },
+          "in": { "$cond": [{ "$gte": ["$$i", 0] }, { "$arrayElemAt": ["$state.seats.chips", "$$i"] }, 100] }
+        }
+      }
+    },
+    "turnUid": { "$cond": [{ "$gte": ["$state.turn", 0] }, { "$arrayElemAt": ["$state.seats.uid", "$state.turn"] }, null] },
+    "turnSeat": { "$arrayElemAt": ["$state.seats", "$state.turn"] },
+    "dealt": {
+      "$multiply": [2, { "$size": { "$filter": { "input": "$state.seats", "as": "p", "cond": { "$eq": ["$$p.status", "playing"] } } } }]
+    },
+    "dealerDone": { "$and": [{ "$eq": ["$state.phase", "playing"] }, { "$eq": ["$state.turn", -1] }] }
+  },
+  "actions": {
+    "deal": {
+      "require": [
+        { "if": { "$ne": ["$state.phase", "playing"] }, "else": "Finish the current hand first" },
+        { "if": { "$gte": [{ "$call": ["chipsOf", "$$me"] }, 10] }, "else": "Out of chips: rebuy first" }
+      ],
+      "set": [
+        {
+          "phase": "playing",
+          "round": { "$add": ["$state.round", 1] },
+          "dealer": { "cards": [], "value": 0, "busted": false, "hidden": 0 },
+          "secret.shoe": { "$call": "freshShoe" },
+          "seats": {
+            "$map": {
+              "input": { "$filter": { "input": "$$seats", "as": "u", "cond": { "$ne": ["$$u", null] } } },
+              "as": "m",
+              "in": {
+                "$let": {
+                  "vars": { "chips": { "$call": ["chipsOf", "$$m"] } },
+                  "in": {
+                    "$cond": [
+                      { "$gte": ["$$chips", 10] },
+                      { "uid": "$$m", "chips": { "$subtract": ["$$chips", 10] }, "bet": 10, "cards": [], "value": 0, "status": "playing", "outcome": null },
+                      { "uid": "$$m", "chips": "$$chips", "bet": 0, "cards": [], "value": 0, "status": "out", "outcome": "broke" }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "seats": {
+            "$map": {
+              "input": { "$range": [0, { "$size": "$state.seats" }] },
+              "as": "i",
+              "in": {
+                "$let": {
+                  "vars": {
+                    "s": { "$arrayElemAt": ["$state.seats", "$$i"] },
+                    "cards": {
+                      "$slice": [
+                        "$state.secret.shoe",
+                        {
+                          "$multiply": [
+                            2,
+                            { "$size": { "$filter": { "input": { "$slice": ["$state.seats", "$$i"] }, "as": "p", "cond": { "$eq": ["$$p.status", "playing"] } } } }
+                          ]
+                        },
+                        2
+                      ]
+                    }
+                  },
+                  "in": {
+                    "$cond": [
+                      { "$eq": ["$$s.status", "playing"] },
+                      {
+                        "$mergeObjects": [
+                          "$$s",
+                          {
+                            "cards": "$$cards",
+                            "value": { "$call": ["total", "$$cards"] },
+                            "status": { "$cond": [{ "$eq": [{ "$call": ["total", "$$cards"] }, 21] }, "blackjack", "playing"] }
+                          }
+                        ]
+                      },
+                      "$$s"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "dealer.cards": [{ "$arrayElemAt": ["$state.secret.shoe", { "$call": "dealt" }] }],
+          "dealer.value": { "$call": ["total", [{ "$arrayElemAt": ["$state.secret.shoe", { "$call": "dealt" }] }]] },
+          "dealer.hidden": 1,
+          "secret.hole": { "$arrayElemAt": ["$state.secret.shoe", { "$add": [{ "$call": "dealt" }, 1] }] },
+          "secret.shoe": { "$slice": ["$state.secret.shoe", { "$add": [{ "$call": "dealt" }, 2] }, 52] }
+        }
+      ]
+    },
+    "hit": {
+      "require": [
+        { "if": { "$eq": ["$state.phase", "playing"] }, "else": "Click Deal to start a hand" },
+        { "if": { "$eq": [{ "$call": "turnUid" }, "$$me"] }, "else": "Wait for your turn" }
+      ],
+      "set": {
+        "seats": {
+          "$setAt": [
+            "$state.seats",
+            "$state.turn",
+            {
+              "$let": {
+                "vars": { "s": { "$call": "turnSeat" } },
+                "in": {
+                  "$let": {
+                    "vars": { "cards": { "$concatArrays": ["$$s.cards", [{ "$first": "$state.secret.shoe" }]] } },
+                    "in": {
+                      "$let": {
+                        "vars": { "v": { "$call": ["total", "$$cards"] } },
+                        "in": {
+                          "$mergeObjects": [
+                            "$$s",
+                            {
+                              "cards": "$$cards",
+                              "value": "$$v",
+                              "status": {
+                                "$switch": {
+                                  "branches": [
+                                    { "case": { "$gt": ["$$v", 21] }, "then": "bust" },
+                                    { "case": { "$eq": ["$$v", 21] }, "then": "stand" }
+                                  ],
+                                  "default": "playing"
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "secret.shoe": { "$slice": ["$state.secret.shoe", 1, 52] }
+      }
+    },
+    "stand": {
+      "require": [
+        { "if": { "$eq": ["$state.phase", "playing"] }, "else": "Click Deal to start a hand" },
+        {
+          "if": {
+            "$or": [
+              { "$eq": [{ "$call": "turnUid" }, "$$me"] },
+              { "$not": [{ "$in": [{ "$call": "turnUid" }, "$members.userId"] }] },
+              { "$gt": [{ "$toLong": "$$NOW" }, "$state.deadline"] }
+            ]
+          },
+          "else": "Wait for your turn"
+        }
+      ],
+      "set": {
+        "seats": { "$setAt": ["$state.seats", "$state.turn", { "$mergeObjects": [{ "$call": "turnSeat" }, { "status": "stand" }] }] }
+      }
+    },
+    "rebuy": {
+      "require": [
+        { "if": { "$ne": ["$state.phase", "playing"] }, "else": "Finish this hand before rebuying" },
+        { "if": { "$lt": [{ "$call": ["chipsOf", "$$me"] }, 10] }, "else": "You still have chips" }
+      ],
+      "set": {
+        "seats": {
+          "$let": {
+            "vars": { "i": { "$indexOfArray": ["$state.seats.uid", "$$me"] } },
+            "in": { "$setAt": ["$state.seats", "$$i", { "$mergeObjects": [{ "$arrayElemAt": ["$state.seats", "$$i"] }, { "chips": 100, "outcome": null }] }] }
+          }
+        }
+      }
+    }
+  },
+  "after": [
+    {
+      "if": { "$eq": ["$state.phase", "playing"] },
+      "set": {
+        "turn": { "$indexOfArray": ["$state.seats.status", "playing"] },
+        "deadline": { "$add": [{ "$toLong": "$$NOW" }, 30000] }
+      }
+    },
+    {
+      "if": { "$call": "dealerDone" },
+      "set": {
+        "secret.run": {
+          "$reduce": {
+            "input": { "$range": [0, 12] },
+            "initialValue": {
+              "cards": { "$concatArrays": ["$state.dealer.cards", ["$state.secret.hole"]] },
+              "shoe": "$state.secret.shoe"
+            },
+            "in": {
+              "$cond": [
+                { "$and": [{ "$in": ["stand", "$state.seats.status"] }, { "$lt": [{ "$call": ["total", "$$value.cards"] }, 17] }] },
+                {
+                  "cards": { "$concatArrays": ["$$value.cards", [{ "$first": "$$value.shoe" }]] },
+                  "shoe": { "$slice": ["$$value.shoe", 1, 52] }
+                },
+                "$$value"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "$call": "dealerDone" },
+      "set": {
+        "phase": "settled",
+        "dealer": {
+          "$let": {
+            "vars": { "v": { "$call": ["total", "$state.secret.run.cards"] } },
+            "in": { "cards": "$state.secret.run.cards", "value": "$$v", "busted": { "$gt": ["$$v", 21] }, "hidden": 0 }
+          }
+        },
+        "secret.shoe": "$state.secret.run.shoe",
+        "secret.hole": null,
+        "secret.run": "$$REMOVE",
+        "seats": {
+          "$let": {
+            "vars": {
+              "d": { "$call": ["total", "$state.secret.run.cards"] },
+              "dealerBlackjack": {
+                "$and": [
+                  { "$eq": [{ "$size": "$state.secret.run.cards" }, 2] },
+                  { "$eq": [{ "$call": ["total", "$state.secret.run.cards"] }, 21] }
+                ]
+              }
+            },
+            "in": {
+              "$map": {
+                "input": "$state.seats",
+                "as": "s",
+                "in": {
+                  "$switch": {
+                    "branches": [
+                      { "case": { "$eq": ["$$s.status", "out"] }, "then": "$$s" },
+                      {
+                        "case": { "$and": [{ "$eq": ["$$s.status", "blackjack"] }, "$$dealerBlackjack"] },
+                        "then": { "$mergeObjects": ["$$s", { "outcome": "push", "chips": { "$add": ["$$s.chips", "$$s.bet"] } }] }
+                      },
+                      {
+                        "case": { "$eq": ["$$s.status", "blackjack"] },
+                        "then": { "$mergeObjects": ["$$s", { "outcome": "blackjack", "chips": { "$add": ["$$s.chips", { "$toInt": { "$multiply": ["$$s.bet", 2.5] } }] } }] }
+                      },
+                      { "case": { "$eq": ["$$s.status", "bust"] }, "then": { "$mergeObjects": ["$$s", { "outcome": "bust" }] } },
+                      { "case": "$$dealerBlackjack", "then": { "$mergeObjects": ["$$s", { "outcome": "lose" }] } },
+                      {
+                        "case": { "$or": [{ "$gt": ["$$d", 21] }, { "$gt": ["$$s.value", "$$d"] }] },
+                        "then": { "$mergeObjects": ["$$s", { "outcome": "win", "chips": { "$add": ["$$s.chips", { "$multiply": ["$$s.bet", 2] }] } }] }
+                      },
+                      {
+                        "case": { "$eq": ["$$s.value", "$$d"] },
+                        "then": { "$mergeObjects": ["$$s", { "outcome": "push", "chips": { "$add": ["$$s.chips", "$$s.bet"] } }] }
+                      }
+                    ],
+                    "default": { "$mergeObjects": ["$$s", { "outcome": "lose" }] }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

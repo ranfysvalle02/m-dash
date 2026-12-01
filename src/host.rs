@@ -307,9 +307,12 @@ pub async fn post_intent(
             json!({}),
         ));
     }
-    if room.get_str("writePolicy").unwrap_or("any") == "wasm" {
+    if matches!(
+        room.get_str("writePolicy").unwrap_or("any"),
+        "wasm" | "rules"
+    ) {
         return Err(ApiError::forbidden(
-            "Room is governed by a WASM referee; use room.act instead",
+            "Room is governed on the server (rules or a WASM referee); use room.act instead",
         ));
     }
 

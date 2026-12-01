@@ -1,0 +1,56 @@
+{
+  "name": "Dice Race",
+  "description": "Players take turns rolling a die that MongoDB throws with $rand. First to 20 wins. Nobody can fake a roll, and a player who leaves is skipped.",
+  "seats": 4,
+  "status": { "$cond": [{ "$eq": ["$state.turn", null] }, "open", "playing"] },
+  "state": { "scores": {}, "turn": null, "lastRoll": null, "winner": null },
+  "define": {
+    "racers": { "$filter": { "input": "$$seats", "as": "u", "cond": { "$ne": ["$$u", null] } } }
+  },
+  "actions": {
+    "roll": {
+      "require": [
+        { "if": { "$gte": ["$$players", 2] }, "else": "Waiting for another player" },
+        { "if": { "$eq": ["$state.winner", null] }, "else": "The race is over" },
+        {
+          "if": {
+            "$or": [
+              { "$eq": ["$state.turn", null] },
+              { "$eq": ["$state.turn", "$$me"] },
+              { "$not": [{ "$in": ["$state.turn", { "$call": "racers" }] }] }
+            ]
+          },
+          "else": "Not your turn"
+        }
+      ],
+      "set": [
+        { "lastRoll": { "uid": "$$me", "value": { "$roll": 6 } } },
+        {
+          "scores": {
+            "$setKey": [
+              "$state.scores",
+              "$$me",
+              { "$add": [{ "$ifNull": [{ "$getKey": ["$state.scores", "$$me"] }, 0] }, "$state.lastRoll.value"] }
+            ]
+          },
+          "turn": {
+            "$let": {
+              "vars": { "order": { "$call": "racers" } },
+              "in": {
+                "$arrayElemAt": [
+                  "$$order",
+                  { "$mod": [{ "$add": [{ "$indexOfArray": ["$$order", "$$me"] }, 1] }, { "$size": "$$order" }] }
+                ]
+              }
+            }
+          }
+        },
+        { "winner": { "$cond": [{ "$gte": [{ "$getKey": ["$state.scores", "$$me"] }, 20] }, "$$me", null] } }
+      ]
+    },
+    "reset": {
+      "require": [{ "if": { "$ne": ["$state.winner", null] }, "else": "Finish the race first" }],
+      "set": { "scores": {}, "turn": null, "lastRoll": null, "winner": null }
+    }
+  }
+}

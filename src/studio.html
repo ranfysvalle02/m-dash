@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>m-dash Studio — Player two has entered the game</title>
-  <meta name="description" content="Player two has entered the game. Rooms, WebAssembly referees, leaderboards, and live fan-out on the MongoDB you already run—no Redis, one script tag." />
+  <meta name="description" content="Player two has entered the game. Rooms, game rules that run inside MongoDB, leaderboards, and live fan-out on the MongoDB you already run—no Redis, no game server, one script tag." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Crect width='24' height='24' rx='6' fill='%23090F13'/%3E%3Ccircle cx='6.5' cy='15.5' r='3' fill='%2300ED64'/%3E%3Ccircle cx='17.5' cy='8.5' r='3' fill='%232AD4E8'/%3E%3Cpath d='M9 13.8L12.2 11.8L11.4 9.8L15 10.2' stroke='%23EDF4F7' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   <style>
     :root {
@@ -784,6 +784,17 @@
         ownerEmails: [],
         hooks: [],
         wasmTemplates: [],
+        rules: [],
+        rulesTemplates: [],
+        rulesDraft: {
+          mode: "ttt",
+          text: "",
+          simPlayers: 2,
+          simSeat: 0,
+          simStateText: "",
+          simActionText: '{ "type": "move", "cell": 4 }',
+          simResult: null,
+        },
         starters: [],
         vibe: null,
         sites: { list: [], limits: null },
@@ -877,7 +888,10 @@
             saveSession(null);
             render();
           }
-          throw new Error(data.error || `Request failed (${res.status})`);
+          const err = new Error(data.error || `Request failed (${res.status})`);
+          err.code = data.code;
+          err.status = res.status;
+          throw err;
         }
         return data;
       }
@@ -925,13 +939,18 @@
 
       async function bootstrap() {
         try {
-          const [cfg, tplRes, startersRes] = await Promise.all([
+          const [cfg, tplRes, startersRes, rulesTplRes] = await Promise.all([
             studioApi("GET", "/v1/studio/config"),
             studioApi("GET", "/v1/studio/wasm-templates").catch(() => ({ data: [] })),
             studioApi("GET", "/v1/studio/starters").catch(() => ({ data: [] })),
+            studioApi("GET", "/v1/studio/rules-templates").catch(() => ({ data: [] })),
           ]);
           state.config = cfg;
           state.wasmTemplates = Array.isArray(tplRes.data) ? tplRes.data : [];
+          state.rulesTemplates = Array.isArray(rulesTplRes.data) ? rulesTplRes.data : [];
+          if (state.rulesTemplates[0] && !state.rulesDraft.text) {
+            applyRulesTemplate(state.rulesTemplates[0]);
+          }
           state.starters = Array.isArray(startersRes.data) ? startersRes.data : [];
           if (state.wasmTemplates[0] && !state.wasmDraft.wat) {
             applyTemplateToDraft(state.wasmTemplates[0]);
@@ -951,6 +970,26 @@
           }
         }
         render();
+      }
+
+      // Loads a built-in rulebook into the Game Rules editor with a matching sample move.
+      function applyRulesTemplate(tpl) {
+        const samples = {
+          "tic-tac-toe": { mode: "ttt", action: { type: "move", cell: 4 } },
+          "sealed-rps": { mode: "rps", action: { type: "throw", move: 1 } },
+          blackjack: { mode: "blackjack", action: { type: "deal" } },
+          "dice-race": { mode: "dice", action: { type: "roll" } },
+        };
+        const sample = samples[tpl.id] || { mode: tpl.id, action: { type: Object.keys(tpl.actions || {})[0] || "move" } };
+        Object.assign(state.rulesDraft, {
+          mode: sample.mode,
+          text: JSON.stringify(tpl.source, null, 2),
+          simPlayers: Math.min(tpl.seats || 2, 2),
+          simSeat: 0,
+          simStateText: "",
+          simActionText: JSON.stringify(sample.action),
+          simResult: null,
+        });
       }
 
       function applyTemplateToDraft(tpl) {
@@ -993,19 +1032,22 @@
           state.pulse = null;
           state.ownerEmails = [];
           state.hooks = [];
+          state.rules = [];
           state.sites = { list: [], limits: null };
         }
         try {
-          const [pulseRes, ownerRes, hooksRes, sitesRes] = await Promise.all([
+          const [pulseRes, ownerRes, hooksRes, sitesRes, rulesRes] = await Promise.all([
             studioApi("GET", `/v1/studio/apps/${encodeURIComponent(appId)}/pulse`),
             studioApi("GET", `/v1/studio/apps/${encodeURIComponent(appId)}/owner`).catch(() => ({ data: { emails: [] } })),
             studioApi("GET", `/v1/studio/apps/${encodeURIComponent(appId)}/hooks`).catch(() => ({ data: [] })),
             studioApi("GET", `/v1/studio/apps/${encodeURIComponent(appId)}/sites`).catch(() => ({ data: [], limits: null })),
+            studioApi("GET", `/v1/studio/apps/${encodeURIComponent(appId)}/rules`).catch(() => ({ data: [] })),
           ]);
           if (state.selectedAppId === appId) {
             state.pulse = pulseRes.data || null;
             state.ownerEmails = (ownerRes.data && ownerRes.data.emails) || [];
             state.hooks = Array.isArray(hooksRes.data) ? hooksRes.data : [];
+            state.rules = Array.isArray(rulesRes.data) ? rulesRes.data : [];
             const hostingWasKnown = Boolean(state.sites.limits);
             state.sites = { list: Array.isArray(sitesRes.data) ? sitesRes.data : [], limits: sitesRes.limits || null };
             const hostingRoot = document.getElementById("hostingRoot");
@@ -1239,7 +1281,7 @@ room.sync((r) => console.log("live state:", r.state));
             <div class="hero-head">
               <div class="hero-eyebrow"><span class="dot"></span> Live multiplayer · Zero Redis · One binary</div>
               <h1>Player two has entered the game.</h1>
-              <p>Rooms, WebAssembly referees, leaderboards, and live fan-out on the MongoDB you already run. Sign in to mint a <code style="font-family:var(--font-mono);color:var(--mint)">pk_</code> and ship.</p>
+              <p>Rooms, game rules that run inside MongoDB, leaderboards, and live fan-out on the MongoDB you already run. Sign in to mint a <code style="font-family:var(--font-mono);color:var(--mint)">pk_</code> and ship.</p>
             </div>
             <div class="card">
               ${canSignup ? `
@@ -1350,37 +1392,39 @@ room.sync((r) => console.log("live state:", r.state));
 
             <div>
               <div class="section-title">
-                <h3>3. Build custom game logic in plain JS (zero-server tutorial)</h3>
+                <h3>3. Game logic with no game server: rules that run inside MongoDB</h3>
                 <button class="btn btn-sm" id="btnJumpStarters">See Blackjack Starter →</button>
               </div>
-              <p class="hint" style="margin:0 0 10px">Write all your game logic in front-end JavaScript. Use <code style="font-family:var(--font-mono);color:var(--mint)">room.sync()</code> for live updates, <code style="font-family:var(--font-mono);color:var(--mint)">room.update()</code> for conflict-free co-op writes, and <code style="font-family:var(--font-mono);color:var(--mint)">room.host()</code> + the <strong>Blind Vault</strong> when you need hidden decks, hole cards, sealed picks, or a bot dealer (invisible even to the host's DevTools!). Bots are plain JS and need no AI key; for language features use <code style="font-family:var(--font-mono);color:var(--mint)">mDash.ai.ask()</code>.</p>
-              <div class="code-box"><pre>${esc(`// Example: Blackjack vs a bot dealer in front-end JS (no WASM, no server code, no AI key)
-await mDash.auth.guest();
-const room = (await mDash.rooms.joinInvite())
-  ?? await mDash.rooms.create({ mode: "blackjack", visibility: "private", writePolicy: "host", maxPlayers: 4 });
-room.pinInvite();                     // the page URL is the invite link
-room.sync(() => render(room.state));
-
-room.host(async (action, { state, callerId, reject }) => {
-  if (action.type === "deal") {
-    await room.vault.run([
-      { op: "shuffle", deck: "shoe" },                               // 52 cards in MongoDB vault
-      { op: "draw", deck: "shoe", count: 2, to: \`players.\${callerId}.cards\` },
-      { op: "draw", deck: "shoe", count: 1, to: "dealer.cards" },    // 1 face-up card
-      { op: "drawHidden", deck: "shoe", key: "dealerHole" },         // blind hole card!
-    ]);
-  }
-  if (action.type === "stand") {
-    await room.deck.reveal("dealerHole", { to: "dealer.cards", append: true });
-    // The bot dealer hits to 17 using server-drawn cards:
-    while (handValue(room.state.dealer.cards) < 17) {
-      await room.deck.draw("shoe", { count: 1, to: "dealer.cards", append: true });
-    }
-  }
+              <p class="hint" style="margin:0 0 10px">Competitive games put their rules in a JSON <strong>rulebook</strong> that MongoDB enforces: every <code style="font-family:var(--font-mono);color:var(--mint)">room.act("hit")</code> is checked and applied in one atomic update, dice and shuffles use the database's <code style="font-family:var(--font-mono);color:var(--mint)">$rand</code>, and <code style="font-family:var(--font-mono);color:var(--mint)">state.secret</code> never reaches a browser. No player's tab is in charge, so there is nothing to cheat. Use a built-in rulebook with zero setup, or write your own in <strong>📜 Game Rules</strong>. Casual and co-op games can skip rules and write state from the browser with <code style="font-family:var(--font-mono);color:var(--mint)">room.update()</code>. Bots are rules or plain JS and need no AI key; for language features use <code style="font-family:var(--font-mono);color:var(--mint)">mDash.ai.ask()</code>.</p>
+              <div class="code-box"><pre>${esc(`// Multiplayer Blackjack where MongoDB is the dealer (no server code, no host, no AI key)
+mDash.ui.lobby(document.getElementById("lobby"), {
+  mode: "blackjack", maxPlayers: 4, solo: true,
+  rules: "blackjack",                    // built-in: tic-tac-toe, sealed-rps, blackjack, dice-race
+  onEnter(room) {
+    const stop = room.sync(() => render(room.state)); // seats, dealer, turn; never the shoe
+    hit.onclick = () => room.act("hit").catch((e) => say(e.message)); // "Wait for your turn"
+    return stop;
+  },
 });
 
-// Any player (or solo host) simply clicks Deal / Hit / Stand:
-await room.dispatch({ type: "deal" });`)}</pre></div>
+// Your own game: deploy a rulebook to a mode (Studio → 📜 Game Rules)
+{
+  "seats": 2,
+  "state": { "board": [0,0,0,0,0,0,0,0,0], "turn": 0 },
+  "actions": {
+    "move": {
+      "params": { "cell": { "type": "int", "min": 0, "max": 8 } },
+      "require": [
+        { "if": { "$eq": ["$state.turn", "$$seat"] }, "else": "Not your turn" },
+        { "if": { "$eq": [{ "$arrayElemAt": ["$state.board", "$$action.cell"] }, 0] }, "else": "Taken" }
+      ],
+      "set": {
+        "board": { "$setAt": ["$state.board", "$$action.cell", { "$add": ["$$seat", 1] }] },
+        "turn": { "$subtract": [1, "$state.turn"] }
+      }
+    }
+  }
+}`)}</pre></div>
             </div>
 
             <div>
@@ -1407,11 +1451,14 @@ await room.dispatch({ type: "deal" });`)}</pre></div>
           return `<div class="card"><p class="hint" style="margin:0">Starter games are unavailable on this m-dash.</p></div>`;
         }
         const cards = state.starters.map((s) => {
-          const refereeNote = !s.referee
-            ? "No referee needed."
-            : state.hooks.some((h) => h.mode === s.mode)
-              ? `Referee live on <code style="font-family:var(--font-mono)">${esc(s.mode)}</code>.`
-              : `Play deploys its referee to <code style="font-family:var(--font-mono)">${esc(s.mode)}</code> for you.`;
+          const mono = (t) => `<code style="font-family:var(--font-mono)">${esc(t)}</code>`;
+          const refereeNote = !s.rules
+            ? "No server rules needed."
+            : state.rules.some((r) => r.mode === s.mode)
+              ? `Your deployed rules on ${mono(s.mode)} govern these rooms.`
+              : state.hooks.some((h) => h.mode === s.mode)
+                ? `A WASM referee still governs ${mono(s.mode)}. Remove it under Advanced: WASM to use the built-in rules.`
+                : `Rules run inside MongoDB (built-in ${mono(s.rules)}). Nothing to deploy.`;
           return `
             <div class="starter-card">
               <h3>${esc(s.name)}</h3>
@@ -1455,30 +1502,10 @@ await room.dispatch({ type: "deal" });`)}</pre></div>
         toast(`Allowed ${origin} for player logins`);
       }
 
-      // Makes a starter playable from `origin`: allows that browser origin for player
-      // logins and deploys the starter's referee if its room mode has none yet.
+      // Makes a starter playable from `origin`. Starters ask for built-in rules
+      // that run inside MongoDB, so only the browser origin needs allowing.
       async function prepareStarter(app, starter, origin) {
         await allowOrigin(app, origin);
-        await ensureReferee(app, starter);
-      }
-
-      // Deploys the starter's referee to its room mode if that mode has none yet.
-      async function ensureReferee(app, starter) {
-        if (!starter.referee) return;
-        const existing = state.hooks.find((h) => h.mode === starter.mode);
-        const tpl = state.wasmTemplates.find((t) => t.id === starter.referee);
-        if (!tpl) throw new Error(`Referee template '${starter.referee}' is unavailable`);
-        if (existing && existing.name === tpl.name) return;
-        if (existing && !confirm(`Rooms in '${starter.mode}' already use the referee "${existing.name}". Replace it with "${tpl.name}"?`)) {
-          return;
-        }
-        await studioApi(
-          "PUT",
-          `/v1/studio/apps/${encodeURIComponent(app.id)}/hooks/${encodeURIComponent(starter.mode)}`,
-          { name: tpl.name, wat: tpl.wat, enforcePolicy: true, initialState: tpl.initialState }
-        );
-        await loadInspectorExtras(app.id);
-        toast(`Deployed "${tpl.name}" to '${starter.mode}' rooms`);
       }
 
       const hostingEnabled = () => Boolean(state.sites.limits && state.sites.limits.enabled);
@@ -1638,7 +1665,7 @@ await room.dispatch({ type: "deal" });`)}</pre></div>
 
       // ---- Vibe coding ------------------------------------------------------
       const VIBE_IDEAS = [
-        "Blackjack vs a bot dealer: solo or 4-player table with a server-shuffled deck and hidden dealer hole card using room.deck and room.host.",
+        "Blackjack for 1–4 players using the built-in blackjack rules, so MongoDB deals, hides the hole card, and plays the dealer.",
         "A 2–6 player emoji guessing game: one player picks a secret word, others guess from emoji clues, with invite links and round scores.",
         "Neon snake with a global leaderboard and a live feed of new high scores.",
         "A trivia party for up to 8 friends: the host starts rounds, everyone answers within 15 seconds, live scoreboard.",
@@ -2081,9 +2108,225 @@ await room.dispatch({ type: "deal" });`)}</pre></div>
         `;
       }
 
+      function renderRulesTab() {
+        const d = state.rulesDraft;
+        const mono = (t) => `<code style="font-family:var(--font-mono);color:var(--mint)">${esc(t)}</code>`;
+        const deployed = state.rules.length
+          ? state.rules.map((r) => `
+              <span class="chip" style="border-color:rgba(0,237,100,0.28)">
+                <strong style="color:var(--mint)">${esc(r.mode)}</strong>
+                <span style="color:var(--text-secondary)">· ${esc(r.name)} · ${esc(Object.keys(r.actions || {}).join(", "))}</span>
+                <button type="button" data-load-rules="${esc(r.mode)}" title="Load into editor" style="color:var(--cyan);font-size:12px">Edit</button>
+                <button type="button" data-delete-rules="${esc(r.mode)}" title="Remove rules">×</button>
+              </span>`).join("")
+          : `<span class="hint">None deployed. Built-in rules (${state.rulesTemplates.map((t) => mono(t.id)).join(", ")}) work with zero setup: ${mono('mDash.ui.lobby({ rules: "blackjack" })')}.</span>`;
+        return `
+          <div style="display:flex;flex-direction:column;gap:18px">
+            <div class="banner banner-info">
+              <span><strong>The database is the referee.</strong> A rulebook is JSON: each action lists its ${mono("params")}, the ${mono("require")} checks that must pass (with the message players see), and what to ${mono("set")}, written as MongoDB expressions over ${mono("$state")}. Every ${mono('room.act("move", { cell: 4 })')} becomes one atomic MongoDB update: no host, no game server, nothing to cheat. ${mono("state.secret")} never reaches any browser; ${mono("state.private[uid]")} reaches only that player.</span>
+            </div>
+            <div class="card">
+              <div class="section-title">
+                <h3>Deployed Rules (${state.rules.length})</h3>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  ${state.rulesTemplates.map((t) => `<button type="button" class="btn btn-sm" data-rules-tpl="${esc(t.id)}">Template: ${esc(t.name)}</button>`).join("")}
+                </div>
+              </div>
+              <div class="chip-list" style="margin-bottom:0">${deployed}</div>
+            </div>
+            <div class="bench-grid">
+              <div class="card" style="display:flex;flex-direction:column;gap:12px">
+                <div class="section-title" style="margin:0">
+                  <h3>Rulebook</h3>
+                  <button class="btn btn-sm btn-primary" id="btnDeployRules">Deploy to Mode</button>
+                </div>
+                <div class="field" style="margin:0">
+                  <label>Room Mode (every new room in this mode follows these rules)</label>
+                  <input class="input" id="rulesModeInput" type="text" maxlength="32" value="${esc(d.mode)}" placeholder="ttt" />
+                </div>
+                <div class="field" style="margin:0">
+                  <label>Rules (JSON). Helpers: ${mono("$setAt")} ${mono("$setKey")} ${mono("$getKey")} ${mono("$roll")} ${mono("$shuffle")} ${mono("$lineWinner")} ${mono("$call")}; variables ${mono("$$me")} ${mono("$$seat")} ${mono("$$seats")} ${mono("$$players")} ${mono("$$action")}</label>
+                  <textarea class="code-editor" id="rulesTextInput" rows="22" spellcheck="false">${esc(d.text)}</textarea>
+                </div>
+                <p class="hint" style="margin:0">Deploying asks MongoDB to parse every expression first, so typos fail here, not mid-game. Redeploys apply to live rooms instantly. The full guide is in RULES.md.</p>
+              </div>
+              <div class="card" style="display:flex;flex-direction:column;gap:12px">
+                <div class="section-title" style="margin:0">
+                  <h3>Try a Move</h3>
+                  <button class="btn btn-sm btn-cyan" id="btnRunRulesSim">Run in MongoDB</button>
+                </div>
+                <p class="hint" style="margin:0">Runs the draft above on a scratch room inside MongoDB (${mono("$documents")}): the exact pipeline a live room uses, and nothing is saved.</p>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                  <div class="field" style="margin:0">
+                    <label>Players in Room</label>
+                    <input class="input" id="rulesSimPlayers" type="number" min="1" max="16" value="${esc(d.simPlayers)}" />
+                  </div>
+                  <div class="field" style="margin:0">
+                    <label>Acting Seat (0-based)</label>
+                    <input class="input" id="rulesSimSeat" type="number" min="0" max="15" value="${esc(d.simSeat)}" />
+                  </div>
+                </div>
+                <div class="field" style="margin:0">
+                  <label>Current State (JSON, blank = the rulebook's starting state)</label>
+                  <textarea class="code-editor" id="rulesSimState" rows="5" spellcheck="false">${esc(d.simStateText)}</textarea>
+                </div>
+                <div class="field" style="margin:0">
+                  <label>Action (what ${mono("room.act")} sends)</label>
+                  <textarea class="code-editor" id="rulesSimAction" rows="2" spellcheck="false">${esc(d.simActionText)}</textarea>
+                </div>
+                <div>${d.simResult ? renderRulesSimResult(d.simResult) : `<div class="code-box"><span class="hint">Click <strong>Run in MongoDB</strong> to see the next state and what each player receives.</span></div>`}</div>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      function renderRulesSimResult(sim) {
+        if (sim.ok) {
+          const views = Object.entries(sim.views || {}).map(([uid, view]) => `
+            <details><summary class="hint" style="cursor:pointer">What ${esc(uid)} receives</summary><pre>${esc(JSON.stringify(view, null, 2))}</pre></details>`).join("");
+          return `
+            <div class="code-box" style="border-color:rgba(0,237,100,0.35)">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">
+                <span style="color:var(--mint);font-weight:620;font-size:12.5px">✓ ${esc(sim.action)} ACCEPTED (as ${esc(sim.as)}) · full state, including secret</span>
+                <button type="button" class="btn btn-sm" id="btnChainRulesSim">Use as Next State →</button>
+              </div>
+              <pre>${esc(JSON.stringify(sim.state, null, 2))}</pre>
+              ${views}
+            </div>
+          `;
+        }
+        return `
+          <div class="code-box" style="border-color:rgba(255,107,139,0.42)">
+            <div style="color:var(--coral);font-weight:620;font-size:12.5px;margin-bottom:6px">✕ ${sim.rejected ? "REJECTED BY A RULE" : "ERROR"}${sim.action ? ` · ${esc(sim.action)}` : ""}</div>
+            <pre style="color:#ffd6df">${esc(sim.error || "Rejected")}</pre>
+          </div>
+        `;
+      }
+
+      function syncRulesDraftFromDom() {
+        const d = state.rulesDraft;
+        const val = (id, fallback) => {
+          const el = document.getElementById(id);
+          return el ? el.value : fallback;
+        };
+        d.mode = val("rulesModeInput", d.mode);
+        d.text = val("rulesTextInput", d.text);
+        d.simPlayers = Number(val("rulesSimPlayers", d.simPlayers)) || 2;
+        d.simSeat = Number(val("rulesSimSeat", d.simSeat)) || 0;
+        d.simStateText = val("rulesSimState", d.simStateText);
+        d.simActionText = val("rulesSimAction", d.simActionText);
+      }
+
+      function bindRulesEvents(app) {
+        const parse = (text, what) => {
+          try {
+            return JSON.parse(text);
+          } catch (err) {
+            throw new Error(`${what} must be valid JSON (${err.message})`);
+          }
+        };
+        document.querySelectorAll("[data-rules-tpl]").forEach((btn) => {
+          btn.onclick = () => {
+            const tpl = state.rulesTemplates.find((t) => t.id === btn.getAttribute("data-rules-tpl"));
+            if (!tpl) return;
+            applyRulesTemplate(tpl);
+            render();
+            toast(`Loaded ${tpl.name}`);
+          };
+        });
+        document.querySelectorAll("[data-load-rules]").forEach((btn) => {
+          btn.onclick = () => {
+            const r = state.rules.find((x) => x.mode === btn.getAttribute("data-load-rules"));
+            if (!r) return;
+            Object.assign(state.rulesDraft, { mode: r.mode, text: JSON.stringify(r.source, null, 2), simStateText: "", simResult: null });
+            render();
+            toast(`Loaded '${r.mode}' rules`);
+          };
+        });
+        document.querySelectorAll("[data-delete-rules]").forEach((btn) => {
+          btn.onclick = async () => {
+            const mode = btn.getAttribute("data-delete-rules");
+            if (!confirm(`Remove the rules for "${mode}"? Live rooms in that mode will stop accepting moves.`)) return;
+            try {
+              await studioApi("DELETE", `/v1/studio/apps/${encodeURIComponent(app.id)}/rules/${encodeURIComponent(mode)}`);
+              await loadInspectorExtras(app.id);
+              render();
+              toast(`Removed '${mode}' rules`);
+            } catch (err) {
+              toast(err.message, true);
+            }
+          };
+        });
+        const deployBtn = document.getElementById("btnDeployRules");
+        if (deployBtn) {
+          deployBtn.onclick = async () => {
+            syncRulesDraftFromDom();
+            const mode = state.rulesDraft.mode.trim();
+            if (!mode) return toast("Room mode is required", true);
+            deployBtn.disabled = true;
+            try {
+              const rules = parse(state.rulesDraft.text, "Rules");
+              const putRules = () => studioApi("PUT", `/v1/studio/apps/${encodeURIComponent(app.id)}/rules/${encodeURIComponent(mode)}`, { rules });
+              try {
+                await putRules();
+              } catch (err) {
+                if (err.code !== "mode_has_referee" || !confirm(`'${mode}' has a WASM referee. Replace it with these rules?`)) throw err;
+                await studioApi("DELETE", `/v1/studio/apps/${encodeURIComponent(app.id)}/hooks/${encodeURIComponent(mode)}`);
+                await putRules();
+              }
+              await loadInspectorExtras(app.id);
+              render();
+              toast(`Rules live on '${mode}': new rooms follow them, live rooms update now`);
+            } catch (err) {
+              toast(err.message, true);
+            } finally {
+              deployBtn.disabled = false;
+            }
+          };
+        }
+        const simBtn = document.getElementById("btnRunRulesSim");
+        if (simBtn) {
+          simBtn.onclick = async () => {
+            syncRulesDraftFromDom();
+            const d = state.rulesDraft;
+            simBtn.disabled = true;
+            try {
+              const payload = {
+                rules: parse(d.text, "Rules"),
+                action: parse(d.simActionText || "{}", "Action"),
+                players: d.simPlayers,
+                seat: d.simSeat,
+              };
+              if (d.simStateText.trim()) payload.state = parse(d.simStateText, "Current State");
+              const res = await studioApi("POST", `/v1/studio/apps/${encodeURIComponent(app.id)}/rules/simulate`, payload);
+              d.simResult = res.data;
+              render();
+            } catch (err) {
+              toast(err.message, true);
+            } finally {
+              simBtn.disabled = false;
+            }
+          };
+        }
+        const chainBtn = document.getElementById("btnChainRulesSim");
+        if (chainBtn && state.rulesDraft.simResult && state.rulesDraft.simResult.ok) {
+          chainBtn.onclick = () => {
+            syncRulesDraftFromDom();
+            const d = state.rulesDraft;
+            d.simStateText = JSON.stringify(d.simResult.state, null, 2);
+            const players = Math.max(1, Number(d.simPlayers) || 2);
+            const turn = d.simResult.state && d.simResult.state.turn;
+            if (typeof turn === "number" && turn >= 0) d.simSeat = turn % players;
+            d.simResult = null;
+            render();
+          };
+        }
+      }
+
       function renderDeployedHooksStrip() {
         if (!state.hooks.length) {
-          return `<span class="hint">No authoritative WASM referees deployed yet. Rooms currently default to client optimistic CAS (<code style="font-family:var(--font-mono)">writePolicy: "any"</code>).</span>`;
+          return `<span class="hint">No WASM referees deployed. That's normal: most games use 📜 Game Rules or browser JS.</span>`;
         }
         return state.hooks.map((h) => `
           <span class="chip" style="border-color:rgba(0,237,100,0.28)">
@@ -2103,7 +2346,7 @@ await room.dispatch({ type: "deal" });`)}</pre></div>
         return `
           <div style="display:flex;flex-direction:column;gap:18px">
             <div class="banner banner-info">
-              <span><strong>Tip:</strong> Building Blackjack, Poker, dice, sealed picks, or a bot dealer? You don't need WASM—use <code style="font-family:var(--font-mono)">room.host()</code>, <code style="font-family:var(--font-mono)">room.deck</code>, <code style="font-family:var(--font-mono)">room.seal()</code>, and <code style="font-family:var(--font-mono)">room.roll()</code> in browser JS! Use a WASM referee only when even the host player must not control turn validation.</span>
+              <span><strong>Tip:</strong> Most games don't need WASM. <strong>📜 Game Rules</strong> runs turn checks, dice, shuffles, hidden cards, and a dealer inside MongoDB as JSON. Reach for a WASM referee only when your logic needs loops or math that aggregation expressions can't express. A mode uses one or the other.</span>
             </div>
             <div class="card">
               <div class="section-title">
@@ -2355,7 +2598,8 @@ await room.dispatch({ type: "deal" });`)}</pre></div>
                 <button type="button" class="tab-btn ${state.activeTab === "vibe" ? "active" : ""}" data-tab="vibe">✨ Vibe Code</button>
                 <button type="button" class="tab-btn ${state.activeTab === "starters" ? "active" : ""}" data-tab="starters">Starter Games</button>
                 <button type="button" class="tab-btn ${state.activeTab === "hosting" ? "active" : ""}" data-tab="hosting">Hosting</button>
-                <button type="button" class="tab-btn ${state.activeTab === "wasm" ? "active" : ""}" data-tab="wasm">Server Referees (WASM)</button>
+                <button type="button" class="tab-btn ${state.activeTab === "rules" ? "active" : ""}" data-tab="rules">📜 Game Rules</button>
+                <button type="button" class="tab-btn ${state.activeTab === "wasm" ? "active" : ""}" data-tab="wasm">Advanced: WASM</button>
                 <button type="button" class="tab-btn ${state.activeTab === "bench" ? "active" : ""}" data-tab="bench">Live Testbench</button>
                 <button type="button" class="tab-btn ${state.activeTab === "access" ? "active" : ""}" data-tab="access">Origins & Access</button>
               </div>
@@ -2364,6 +2608,7 @@ await room.dispatch({ type: "deal" });`)}</pre></div>
               ${state.activeTab === "vibe" ? renderVibeTab(app) : ""}
               ${state.activeTab === "starters" ? renderStartersTab(app) : ""}
               ${state.activeTab === "hosting" ? `<div id="hostingRoot">${renderHostingBody(app)}</div>` : ""}
+              ${state.activeTab === "rules" ? renderRulesTab() : ""}
               ${state.activeTab === "wasm" ? renderWasmTab() : ""}
               ${state.activeTab === "bench" ? renderTestbenchTab(app) : ""}
               ${state.activeTab === "access" ? renderAccessTab(app) : ""}
@@ -2773,7 +3018,6 @@ await room.dispatch({ type: "deal" });`)}</pre></div>
             const starter = starterById(btn.getAttribute("data-starter-host"));
             const win = window.open("", "_blank");
             try {
-              await ensureReferee(app, starter);
               const site = await deploySite(app, starter.id, starterHtml(starter, app));
               win.location.href = site.url;
               toast(`Hosted for ${hostingDays()} days: ${site.url}`);
@@ -3018,6 +3262,8 @@ await room.dispatch({ type: "deal" });`)}</pre></div>
             }
           };
         }
+
+        bindRulesEvents(app);
 
         // WASM Referees tab bindings
         bindHookChipEvents(app);

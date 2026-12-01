@@ -20,6 +20,7 @@ use crate::{
     profiles::ProfileCards,
     projection::split_room_doc,
     routing::{self, Anchor, Feed, StreamCursor, StreamFilter},
+    rules::RulesCache,
     wasm::WasmRuntime,
 };
 
@@ -191,6 +192,7 @@ async fn watch_feed(state: AppState, feed: Feed) {
                         dispatch_change_event(
                             &hub,
                             &state.wasm,
+                            &state.rules,
                             &state.profile_cards,
                             ev,
                             Some(&id),
@@ -340,6 +342,7 @@ fn anchor_of(ev: &ChangeStreamEvent<Document>) -> Option<Anchor> {
 pub fn dispatch_change_event(
     hub: &Hub,
     wasm: &WasmRuntime,
+    rules: &RulesCache,
     profile_cards: &ProfileCards,
     ev: ChangeStreamEvent<Document>,
     event_id: Option<&str>,
@@ -352,6 +355,19 @@ pub fn dispatch_change_event(
     let Some(coll) = ev.ns.as_ref().and_then(|n| n.coll.as_deref()) else {
         return;
     };
+    if coll == routing::ROOM_RULES {
+        if let Some(doc) = ev
+            .full_document
+            .as_ref()
+            .or(ev.full_document_before_change.as_ref())
+            && let (Ok(app_id), Ok(mode)) = (doc.get_str("appId"), doc.get_str("mode"))
+        {
+            rules.invalidate(app_id, mode);
+        } else {
+            rules.invalidate_all();
+        }
+        return;
+    }
     if coll == "room_hooks" {
         if let Some(doc) = ev
             .full_document

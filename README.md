@@ -1,31 +1,30 @@
 # m-dash
 
-**Player two has entered the game.** *Paste one `<script>` tag and your browser game gets players, a lobby with invite links, hidden card decks and fair dice, a host that can't strand the table, leaderboards, chat, and optional AI. No backend to write, no Redis, no game server to babysit.*
+**Player two has entered the game.** *Paste one `<script>` tag and your browser game gets players, a lobby with invite links, game rules that MongoDB enforces so nobody can cheat, hidden cards and fair dice, leaderboards, chat, and optional AI. No backend to write, no Redis, no game server to babysit.*
 
 [![Two players at one Blackjack table, side by side](./docs/demo.jpg)](https://m-dash.dev/demo)
 
-**[▶ Try the live demo](https://m-dash.dev/demo)**: two real players in one window, no sign-up. Deal a hand, then close one side: the other player takes over as host and the hand plays on. Running your own m-dash? Studio → Starter Games → Neon Blackjack → **🔗 Demo link** gives you the same page for your game at `/demo?app=pk_…`.
+**[▶ Try the live demo](https://m-dash.dev/demo)**: two real players in one window, no sign-up. Deal a hand and play both seats, then open devtools and try to cheat: every move is checked by MongoDB, and the shoe never reaches a browser. Close one side mid-hand: when its 30-second turn clock runs out, the other side stands for it and the table plays on. Running your own m-dash? Studio → Starter Games → Neon Blackjack → **🔗 Demo link** gives you the same page for your game at `/demo?app=pk_…`.
 
 ```html
 <script src="https://your-m-dash.example/mdash-embed.js" data-app-key="pk_…" data-persist="session"></script>
 <script type="module">
-  await mDash.auth.guest();                                          // a player, no sign-up form
-  const room = (await mDash.rooms.joinInvite())                      // arrived via an invite link?
-    ?? await mDash.rooms.create({ mode: "high-card", visibility: "private", writePolicy: "host" });
-  room.pinInvite();                                                  // the page URL is now the invite link
-  room.sync(() => render(room.state));                               // live, ordered, reconnect-safe
-
-  room.host(async ({ type }, { callerId }) => {                      // your rules: plain JS in the host's tab
-    if (type === "draw") await room.vault.run([
-      { op: "shuffle", deck: "shoe" },                               // the deck lives on the server, hidden from everyone
-      { op: "draw", deck: "shoe", count: 1, to: `cards.${callerId}` },
-    ]);
+  mDash.ui.lobby(document.getElementById("lobby"), {     // sign-in, profiles, quick match, invite links
+    mode: "blackjack", maxPlayers: 4, solo: true,
+    rules: "blackjack",                                  // the rules run inside MongoDB
+    onEnter(room) {
+      const stop = room.sync(() => render(room.state));  // live, ordered, reconnect-safe
+      hit.onclick = () => room.act("hit");               // checked and applied in one atomic write
+      stand.onclick = () => room.act("stand");
+      return stop;
+    },
   });
-  document.querySelector("#draw").onclick = () => room.dispatch({ type: "draw" });
 </script>
 ```
 
-That is a complete multiplayer card game minus your `render()`. Open the link in two windows (or press **👥 2-Player Preview** in Studio) and both seats update live. Want the whole menu screen too? `mDash.ui.lobby(el, { mode, onEnter(room) { … } })` renders sign-in, the profile editor, solo / quick match / private rooms, join-by-code, and invite links, so [Neon Blackjack](./starters/blackjack.html) is mostly just the game.
+That is a complete multiplayer Blackjack table minus your `render()`: guest sign-in, matchmaking, invite links, a shuffled shoe no browser can see, turn order, and a dealer that the database itself plays. Open it in two windows (or press **👥 2-Player Preview** in Studio) and both seats update live.
+
+**Your own game is a JSON rulebook away.** Each action lists its parameters, the checks that must pass (with the message players see), and what changes, written as MongoDB expressions. m-dash turns every `room.act(...)` into one atomic MongoDB update: the checks in the filter, the changes in an update pipeline. No host to trust, no game server, nothing to cheat. **[RULES.md](./RULES.md)** walks through it, and Studio → **📜 Game Rules** lets you run moves in MongoDB before you deploy. Casual and co-op games can skip rules entirely and write state from the browser with `room.update()`.
 
 ### What you get
 
@@ -35,17 +34,18 @@ That is a complete multiplayer card game minus your `render()`. Open the link in
 | A lobby | `mDash.ui.lobby(el, { mode, onEnter })` | Sign-in, profile editor, solo / quick match / private rooms, join-by-code, invite links |
 | Play with friends | `rooms.create` / `quickMatch` / `joinInvite`, `room.pinInvite()` | Atomic seats, invite links, quick-match, host migration |
 | Live state | `room.sync(render)`, `room.update(fn)` | Ordered fan-out, conflict-free retries, catch-up after reconnects |
-| Cards, dice, secret picks | `room.deck.*`, `room.seal()`, `room.roll()` | A **Blind Vault** on the server: not even the host's devtools can peek |
-| Game rules in the browser | `room.host(rules)`, `room.dispatch(action)` | Queues every action on the server; if the host's tab closes or its connection dies, another player takes over and the queue carries on. A host in a background tab stays host |
-| A bot or dealer to play against | Plain JS in `room.host(...)` | Nothing extra. Bots are free and instant ([Blackjack](./starters/blackjack.html) has one) |
+| Rules nobody can cheat | `rules: "tic-tac-toe"` (built in) or a [JSON rulebook](./RULES.md), then `room.act("move", { cell: 4 })` | Checks and applies every move inside MongoDB in one atomic write. No host, no game server |
+| Cards, dice, secret picks | `state.secret` / `state.private` in your rules, `$shuffle`, `$roll` | Shuffles and rolls with MongoDB's `$rand`; `secret` never reaches a browser, `private[uid]` only that player |
+| A bot or dealer to play against | Rules (the [Blackjack](./starters/blackjack.html) dealer is the database) or plain JS | Nothing extra. Bots are free and instant |
+| Game logic in the browser instead | `room.update(fn)`, or `room.host(rules)` + `room.dispatch(action)` with the **Blind Vault** (`room.deck`, `room.seal`, `room.roll`) | Conflict-free writes; a queued action survives the host's tab closing, and the vault hides cards even from the host |
 | Language AI (trivia host, judge, NPCs) | `await mDash.ai.ask(prompt, { schema })` | Holds the model key, caps usage per player and per game |
 | Leaderboards, chat, presence | `mDash.boards.*`, `room.chat()`, `mDash.presence.*` | Ranked, periodic boards; channels; 45 s presence leases |
 | Somewhere to put it | Studio → **🚀 Host** or **✨ Vibe Code** | A public link on its own sandboxed origin, or a game written for you |
-| Bulletproof referee for ranked play | Optional [WASM referee](./REFEREE.md) | Runs every move server-side, even the host can't cheat |
+| Logic expressions can't express | Optional [WASM referee](./REFEREE.md) | Runs a sandboxed module server-side on every move |
 
 Under the hood it is one Rust binary on the MongoDB replica set you already run. `m-dash` is the live companion to [`m-stash`](https://github.com/ranfysvalle02/m-stash): `m-stash` owns *who you are and what you keep* (accounts, saves), `m-dash` owns *what happens between players right now*. Rooms use compare-and-swap state, fan-out rides MongoDB change streams that each node filters to its own players, and `m-dash` stores **zero `m-stash` secrets**. The same binary serves **m-dash Studio** (`/studio`), the one-tag embed (`/mdash-embed.js`, typed via `/mdash.d.ts` for TypeScript, React, and Vue), 5-day **game hosting** on per-game origins, and **vibe coding** that turns a description into a reviewed, hosted multiplayer game.
 
-**Guides:** [Best practices](./BEST-PRACTICES.md) · [Custom game logic & referees](./REFEREE.md) · [Hosting](./HOSTING.md) · [Vibe coding](./VIBES.md) · [Deploying](./DEPLOY.md)
+**Guides:** [Game rules in MongoDB](./RULES.md) · [Best practices](./BEST-PRACTICES.md) · [Where game logic runs](./REFEREE.md) · [Hosting](./HOSTING.md) · [Vibe coding](./VIBES.md) · [Deploying](./DEPLOY.md)
 
 ---
 
@@ -86,11 +86,11 @@ docker compose up --build
 
 Four complete games, each **one HTML file** with no build step and no backend code, built on the one-tag embed. Fork one and you have a working multiplayer game in minutes.
 
-| Starter | What it shows | Room mode | Policy / Vault |
+| Starter | What it shows | Room mode | Governed by |
 | --- | --- | --- | --- |
-| [**Neon Blackjack vs AI Dealer**](./starters/blackjack.html) | Solo or 4-player table on the drop-in `mDash.ui.lobby`, a server-shuffled shoe with a blind hole card, a bot dealer (plain JS, no AI key), and host takeover: close the host's tab mid-hand and the table plays on | `blackjack` | `host` + Blind Vault |
-| [**Neon Tic-Tac-Toe**](./starters/tic-tac-toe.html) | The drop-in lobby plus a server-side WASM referee that rejects out-of-turn moves even from devtools, in about 170 lines | `ttt` | `wasm` (`tic-tac-toe`) |
-| [**Sealed Rock-Paper-Scissors**](./starters/sealed-rps.html) | The drop-in lobby plus hidden state: each throw is sealed on the server and only revealed when both players lock in | `rps` | `wasm` (`sealed-rps`) |
+| [**Neon Blackjack**](./starters/blackjack.html) | Solo or 4-player table on the drop-in `mDash.ui.lobby`. MongoDB shuffles, deals, enforces turns, plays the dealer to 17, and pays out; the shoe and hole card never reach a browser. The page is just rendering plus `room.act("hit")` | `blackjack` | rules: `blackjack` |
+| [**Neon Tic-Tac-Toe**](./starters/tic-tac-toe.html) | The drop-in lobby plus rules that reject out-of-turn moves even from devtools and call the winner, in about 170 lines | `ttt` | rules: `tic-tac-toe` |
+| [**Sealed Rock-Paper-Scissors**](./starters/sealed-rps.html) | The drop-in lobby plus hidden state: each throw sits in `state.secret` until both players lock in | `rps` | rules: `sealed-rps` |
 | [**Reaction Rush**](./starters/reaction-rush.html) | Solo-first: a global leaderboard that updates for everyone, chat, and optional party rooms with live standings (`room.update`), using the drop-in profile button and invite panel | `reaction-party` | `any` |
 
 Every starter opens on a **lobby**: ⚡ quick match, ＋ create a private room, or join by code. A private room puts `?room=CODE` in the address bar, so the page's own URL is the invite link: send it to a friend and they land straight in your room.
@@ -98,12 +98,12 @@ Every starter opens on a **lobby**: ⚡ quick match, ＋ create a private room, 
 Five ways to run them:
 
 - **Preview both seats.** In Studio → **Starter Games**, press **👥 2-Player Preview**: two independent guests side by side in one window. Each pane loads with `?mdash_player=N`, which gives it its own player even though both share the tab.
-- **Play hosted.** In Studio → **Starter Games**, press **▶ Play**. Studio allows its own origin for player logins, deploys the starter's referee to its room mode if needed, and opens `/play/{id}?app=pk_…`, served by this m-dash.
+- **Play hosted.** In Studio → **Starter Games**, press **▶ Play**. Studio allows its own origin for player logins and opens `/play/{id}?app=pk_…`, served by this m-dash. The rules are built in, so there is nothing to deploy.
 - **Remix in CodePen.** **Open in CodePen** prefills a new pen (HTML, CSS, and JS panels) with your game key and m-dash URL already filled in, and allows CodePen's preview origin (`https://cdpn.io`) for player logins.
 - **Host it for 5 days.** **🚀 Host** deploys the starter to this m-dash's hosting (see below) and opens a public link you can share right away.
 - **Ship the file.** **Download .html** gives you the starter wired to your game. Host it anywhere and add that origin under **Origins & Access**. To use a file straight from this repo, replace `__MDASH_URL__` and `__APP_KEY__` in its `<script>` tag.
 
-Every starter follows the same SDK pattern: `mDash.auth.guest()` for a one-click guest player, a profile chip (tap it to pick a display name and a generated avatar), `room.pinInvite()` / `mDash.rooms.joinInvite()` for invite links, `room.sync()` to subscribe + snapshot + resync cleanly, `room.update(...)` for co-op CAS writes, or `room.host(...)` + `room.dispatch(...)` + **Blind Vault** (`room.deck`, `room.seal`, `room.roll`) for cards, dice, and bot dealers in plain front-end JS—plus optional `room.act(...)` for WASM referees. [BEST-PRACTICES.md](./BEST-PRACTICES.md) walks through each pattern.
+Every starter follows the same SDK pattern: `mDash.auth.guest()` for a one-click guest player, a profile chip (tap it to pick a display name and a generated avatar), `room.pinInvite()` / `mDash.rooms.joinInvite()` for invite links, `room.sync()` to subscribe + snapshot + resync cleanly, and then either `room.act(...)` against rules that run in MongoDB (Blackjack, Tic-Tac-Toe, Sealed RPS) or `room.update(...)` for browser-side writes (Reaction Rush). [RULES.md](./RULES.md) and [BEST-PRACTICES.md](./BEST-PRACTICES.md) walk through each pattern.
 
 ### Hosting: share a game without a server
 
@@ -256,16 +256,28 @@ const dash = createDash({ url: "https://m-dash.example", app: "pk_…", stash })
 ## Core Capabilities & MongoDB Guarantees
 
 - **Leaderboards (`board_configs`, `scores`):** Atomic `$max`, `$min`, `$inc`, or `$set` score upserts; `never`, `daily`, `weekly` (true ISO-8601 week), and `monthly` periods with automatic TTL expiration; `client` vs. privileged `server` (`role: "admin"`) write policies; index-backed `top`, `me`, `around`, and opt-in `publicTop` queries.
+- **Rules That Run Inside MongoDB (`room_rules`):** JSON rulebooks compiled into one `findOneAndUpdate` per move: `require` checks become the filter's `$expr`, `set` steps become an update pipeline, client parameters are schema-checked and bound only through `$literal`, shuffles and dice use `$rand`, and a deploy is parsed by MongoDB (`$documents`) before it is saved. Exactly one of any set of racing moves applies, across nodes. See [RULES.md](./RULES.md).
 - **Rooms, Matchmaking, & Sandboxed WASM Referees (`rooms`, `room_hooks`):** Unambiguous room codes, capacity-safe `$expr` atomic joins, FIFO `quick-match`, aggregation-pipeline host migration on leave, host kick with automatic channel eviction via `rooms` collection pre-images (`changeStreamPreAndPostImages`), optimistic `stateVersion` CAS updates (`409 version_conflict`), the **Blind Vault** (`rooms.vault`, stripped from every wire path; each player's own cards and sealed picks projected only to them as `myVault`), and **server-authoritative WebAssembly room referees (`wasmtime`)** with zero WASI, `2 MB` memory ceilings, instruction fuel metering, and execution on Tokio's blocking pool behind a bounded executor (`MDASH_WASM_CONCURRENCY`, `503 wasm_busy` when saturated).
 - **In-game AI (`/v1/ai/ask`):** Server-held model key, platform rules ahead of each game's instructions, JSON-schema replies, a per-player rate limit, and per-game and global daily quotas (`vibe_usage` counters).
 - **Chat & Presence (`messages`, `presence`):** Global, `lobby:{mode}`, `room:{code}`, and canonical `dm:{minUid}:{maxUid}` channels with strict subscribe/read/write authorization, rate limits, cursor history, and 45-second presence leases.
 - **Player Profiles (`profiles`):** One card per player per game (display name, generated avatar, bio), seeded on first sight, validated server-side, and propagated live to rooms, presence, and leaderboards (see [above](#player-profiles--generated-avatars)).
-- **Interest-Filtered Real-Time Engine (`routing.rs`, `stream.rs`, `hub.rs`):** Each `m-dash` process runs two MongoDB change streams: a **rooms** feed with exact per-event post-images, and an **activity** feed for `scores`, `messages`, `presence`, `signals`, `ephemeral` (5s TTL cross-node broadcast relay), `room_hooks`, and `profiles`. Each feed's server-side filter is exactly what that node's players watch. Events fan out through bounded `mpsc::channel(256)` queues so slow clients never stall the watcher. See [Scaling](#scaling-without-swapping-backends).
+- **Interest-Filtered Real-Time Engine (`routing.rs`, `stream.rs`, `hub.rs`):** Each `m-dash` process runs two MongoDB change streams: a **rooms** feed with exact per-event post-images, and an **activity** feed for `scores`, `messages`, `presence`, `signals`, `ephemeral` (5s TTL cross-node broadcast relay), `room_hooks`, `room_rules`, and `profiles`. Each feed's server-side filter is exactly what that node's players watch. Events fan out through bounded `mpsc::channel(256)` queues so slow clients never stall the watcher. See [Scaling](#scaling-without-swapping-backends).
 - **WebSocket + Ticketed SSE + WebRTC Signaling:** First-frame WebSocket auth (`GET /v1/ws?app=pk_…`), single-use 30s SSE tickets (`POST /v1/live/ticket` + `GET /v1/live`) with bounded per-channel `Last-Event-ID` replay, and targeted peer-to-peer `rtc.signal` relay so 30–60 Hz game physics stay on WebRTC DataChannels.
+
+### Authoritative Rules Rooms
+
+A room is governed by rules when its mode has rules deployed (`PUT /v1/rooms/modes/{mode}/rules`, or **Studio → 📜 Game Rules**), or when it was opened with a built-in rulebook (`rules: "blackjack"`). It then has `writePolicy: "rules"`:
+
+- It starts from the rulebook's `state`; client-supplied starting state is ignored.
+- `PUT /v1/rooms/{code}/state`, the Blind Vault, and host intents return `403`; players call `room.act(type, params)` (`POST /v1/rooms/{code}/action` or WS `room.action`) and MongoDB applies the move or rejects it with the rule's message (`422 rule_rejected`).
+- Seats never shift: a player who leaves leaves an empty seat for the next joiner (`room.seats`, `room.mySeat`), so seat-keyed state stays with the right players.
+- Quick-match only pairs players asking for the same rules into `open` rooms (a rulebook's `status` can mark a started game `playing`), and actions against rooms opened before a mode's rules were deployed return `403`.
+
+[RULES.md](./RULES.md) is the full guide: the rulebook format, helpers, built-ins, deploying, and errors.
 
 ### Authoritative WASM Rooms
 
-Deploy a referee to a room mode (`PUT /v1/rooms/modes/{mode}/hook`, or **Studio → Server Referees (WASM)**). With `enforcePolicy: true` (default):
+For logic that aggregation expressions can't express. Deploy a referee to a room mode (`PUT /v1/rooms/modes/{mode}/hook`, or **Studio → Advanced: WASM**). A mode has rules or a referee, never both. With `enforcePolicy: true` (default):
 
 - Every new room in that mode gets `writePolicy: "wasm"` and starts from the hook's `initialState` (or `{}`); client-supplied starting state is ignored.
 - `PUT /v1/rooms/{code}/state` returns `403`; players call `room.act(action)` (`POST /v1/rooms/{code}/action` or WS `room.action`) and the referee decides the next state.
@@ -276,10 +288,10 @@ Deploy a referee to a room mode (`PUT /v1/rooms/modes/{mode}/hook`, or **Studio 
 
 | Key | Who sees it | Who writes it |
 | --- | --- | --- |
-| `state.secret` | The referee (`wasm`) or the host (`host`). Never sent to anyone else. | Referee or host. In `any` rooms only the creator can seed it; later member writes cannot touch it. |
-| `state.private[uid]` | The player with that `uid` (plus the host in `host` rooms). Others receive `private: {}` without their entries. | Referee, host, or (in `any` rooms) only that player, merged server-side. |
+| `state.secret` | No player in `rules` and `wasm` rooms (only the rules or referee read it); the host in `host` rooms. | Rules, referee, or host. In `any` rooms only the creator can seed it; later member writes cannot touch it. |
+| `state.private[uid]` | The player with that `uid` (plus the host in `host` rooms). Others receive `private: {}` without their entries. | Rules, referee, host, or (in `any` rooms) only that player, merged server-side. |
 
-- **`wasm` rooms** are fully authoritative: only the referee reads `secret`.
+- **`rules` and `wasm` rooms** are fully authoritative: only the rules (or referee) read `secret`.
 - **`host` rooms** follow the listen-server model: the host receives and writes the full state (deal cards into `private[uid]`), everyone else gets their own view.
 - **`any` rooms** merge member writes in one aggregation-pipeline update: a member can only replace public keys and their own `private[uid]`; `secret` and other players' entries are preserved, and all client values are wrapped in `$literal` so strings like `"$state.secret"` are stored verbatim, never evaluated.
 
@@ -364,11 +376,11 @@ How to read it:
 - `GET /demo[?app=pk_…]` — Two-player Blackjack demo for a game (without `?app=`, the operator's `MDASH_DEMO_APP_KEY`)
 - `GET /v1/studio/apps/{id}/sites`, `PUT|DELETE /v1/studio/apps/{id}/sites/{name}`, `GET /` on `{id}.<sites zone>` — 5-day game hosting
 - `POST /v1/studio/apps/{id}/vibe`, `GET /v1/studio/apps/{id}/vibe/jobs/{job}` — Vibe coding jobs (generate → audit → AI review → repair → deploy)
-- `/v1/studio/auth/{signup,login}`, `/v1/studio/me`, `/v1/studio/apps`, `/v1/studio/apps/claim`, `/v1/studio/apps/{id}`, `/v1/studio/apps/{id}/{owner,rotate-secret,pulse}`, `/v1/studio/wasm-templates`, `/v1/studio/apps/{id}/hooks[/{mode}[/simulate]]` — Stateless Studio control-plane bridge + WASM referee editor & simulator
+- `/v1/studio/auth/{signup,login}`, `/v1/studio/me`, `/v1/studio/apps`, `/v1/studio/apps/claim`, `/v1/studio/apps/{id}`, `/v1/studio/apps/{id}/{owner,rotate-secret,pulse}`, `/v1/studio/rules-templates`, `/v1/studio/apps/{id}/rules[/{mode}]`, `/v1/studio/apps/{id}/rules/simulate`, `/v1/studio/wasm-templates`, `/v1/studio/apps/{id}/hooks[/{mode}[/simulate]]` — Stateless Studio control-plane bridge, Game Rules editor & MongoDB simulator, WASM referee editor & simulator
 
 ### Gameplay Runtime (`X-M-Stash-App: pk_…` + `Authorization: Bearer <jwt>`)
 - **Leaderboards:** `PUT|GET /v1/boards/{board}/config`, `POST /v1/boards/{board}/scores`, `GET /v1/boards/{board}/{top,me,around}`, `GET /v1/public/boards/{board}/top?app=pk_…`
-- **Rooms, Blind Vault & WASM Referees:** `POST|GET /v1/rooms`, `POST /v1/rooms/quick-match`, `PUT|GET|DELETE /v1/rooms/modes/{mode}/hook`, `GET /v1/rooms/{code}` (`mDash.rooms.get`), `POST /v1/rooms/{code}/{join,leave,kick,action,status,vault}`, `PUT /v1/rooms/{code}/state`
+- **Rooms, Rules, Blind Vault & WASM Referees:** `POST|GET /v1/rooms`, `POST /v1/rooms/quick-match`, `PUT|GET|DELETE /v1/rooms/modes/{mode}/rules`, `PUT|GET|DELETE /v1/rooms/modes/{mode}/hook`, `GET /v1/rooms/{code}` (`mDash.rooms.get`), `POST /v1/rooms/{code}/{join,leave,kick,action,status,vault}`, `PUT /v1/rooms/{code}/state`
 - **Host authority (`room.host` / `room.dispatch`):** `POST /v1/rooms/{code}/pulse` or WebSocket `room.pulse` (host heartbeat; other members' takeover check; over the socket, the server keeps beating for the host while the socket answers pings), `POST /v1/rooms/{code}/intents` (queue an action), `POST /v1/rooms/{code}/intents/next` (host claims the oldest), `POST /v1/rooms/{code}/intents/{id}/done`, `GET /v1/rooms/{code}/intents/{id}` (sender reads the outcome)
 - **In-game AI:** `POST /v1/ai/ask` (`mDash.ai.ask`): `{ prompt, system?, schema?, json?, temperature?, maxTokens? }` → `{ text, json?, usage }`
 - **Chat & Presence:** `GET|POST /v1/chat/{channel}/messages`, `PUT|GET /v1/presence`
@@ -382,7 +394,7 @@ How to read it:
 { "id": "2", "op": "sub", "channels": ["room:ABCD", "board:weekly", "profiles"] }
 { "id": "3", "op": "unsub", "channels": ["board:weekly"] }
 { "id": "4", "op": "room.state", "code": "ABCD", "ifVersion": 12, "state": { "turn": "p2" } }
-{ "id": "5", "op": "room.action", "code": "ABCD", "action": { "cell": 4 } }
+{ "id": "5", "op": "room.action", "code": "ABCD", "action": { "type": "move", "cell": 4 } }
 { "id": "6", "op": "room.broadcast", "code": "ABCD", "event": "cursor", "data": { "x": 10, "y": 20 } }
 { "id": "7", "op": "chat.send", "channel": "room:ABCD", "text": "glhf" }
 { "id": "8", "op": "rtc.signal", "code": "ABCD", "to": "674c...", "payload": { "kind": "offer", "sdp": "..." } }
@@ -425,7 +437,7 @@ How to read it:
 | `MDASH_STREAM_REBUILD_MS` | No | `150` | Minimum time between change-stream filter rebuilds |
 | `MDASH_STREAM_FILTER_MAX_KEYS` | No | `5000` | Exact rooms/boards/channels per filter before it widens to whole apps |
 
-**Hard runtime bounds:** HTTP body `<= 512 KB`, WASM module `<= 256 KB` (`<= 2 MB` linear memory, `<= 256 KB` stack), WS frame `<= 64 KB`, room `state` `<= 32 KB`, room `action` `<= 8 KB`, WebRTC signal `<= 16 KB`, chat `<= 500` chars, board `meta` `<= 512 B`, presence `meta` `<= 256 B`, profile `displayName` `<= 24` chars and `bio` `<= 140` chars (6 updates/min), max `64` players/room, max `5` concurrent WS connections per `(appId, uid)`, max `20` subscriptions per socket.
+**Hard runtime bounds:** HTTP body `<= 512 KB`, WASM module `<= 256 KB` (`<= 2 MB` linear memory, `<= 256 KB` stack), WS frame `<= 64 KB`, room `state` `<= 32 KB`, room `action` `<= 8 KB`, rulebook `<= 64 KB`, WebRTC signal `<= 16 KB`, chat `<= 500` chars, board `meta` `<= 512 B`, presence `meta` `<= 256 B`, profile `displayName` `<= 24` chars and `bio` `<= 140` chars (6 updates/min), max `64` players/room, max `5` concurrent WS connections per `(appId, uid)`, max `20` subscriptions per socket.
 
 ---
 
@@ -453,7 +465,8 @@ CI ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml)) enforces `cargo fm
 ## Guides
 
 - **[BEST-PRACTICES.md](./BEST-PRACTICES.md)** — Write policies, rooms that never miss an update, shareable invite links, CAS retries, hidden information, profiles and avatars, sessions, fast-moving data, leaderboards, and error handling.
-- **[REFEREE.md](./REFEREE.md)** — Writing server-authoritative WebAssembly referees: the host API, limits, hidden state, the simulator, and a complete Rust example.
+- **[RULES.md](./RULES.md)** — Game rules that run inside MongoDB: built-in rulebooks, writing your own, how a move becomes one atomic update, the full reference, deploying, and errors.
+- **[REFEREE.md](./REFEREE.md)** — Where game logic runs (rules, browser JS, or WASM), and writing sandboxed WebAssembly referees: the host API, limits, hidden state, the simulator, and a complete Rust example.
 - **[HOSTING.md](./HOSTING.md)** — 5-day game hosting on per-game origins: the CSP, the upload audit, the API, and setup.
 - **[VIBES.md](./VIBES.md)** — Vibe coding: the generate → audit → review → repair pipeline, the prompt contract, limits, and PWA export.
 - **[DEPLOY.md](./DEPLOY.md)** — Production runbook: Render, wildcard DNS and TLS, MongoDB Atlas, verification, and troubleshooting.

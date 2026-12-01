@@ -1,18 +1,38 @@
-# Custom Game Logic & Referees
+# Where Game Logic Runs
 
-> **Start here: you probably don't need WASM!**
->
-> For 90% of games—including **Blackjack vs a bot dealer**, **Poker**, **Sealed Rock-Paper-Scissors**, **Codenames**, and **dice/party games**—you can write **100% of your game logic in plain front-end JavaScript** using `mDash`'s listen-server helpers (`room.host`, `room.dispatch`, `room.update`) and the **Server-Blind Vault** (`room.deck`, `room.seal`, `room.roll`).
->
-> **Why?** The Blind Vault stores shuffled decks, face-down hole cards, and sealed picks in `rooms.vault` on MongoDB—**never sent to any browser, not even the host's DevTools**—while your front-end JS drives turns, scoring, and bot dealers. See [Neon Blackjack vs AI Dealer](./starters/blackjack.html) for a complete, playable single-file example.
+Pick by how much you need to trust the players:
 
-Only drop down to a **WASM Referee** (`writePolicy: "wasm"`) when *not even the host player* can be trusted to validate turns (for example, public matchmaking for ranked/stakes PvP).
+| Your game | Where the rules run | Guide |
+| --- | --- | --- |
+| Competitive: turns, cards, dice, sealed picks, a dealer, ranked play with strangers | **Inside MongoDB**, from a JSON rulebook. Every `room.act(...)` is one atomic update; no player, not even whoever opened the room, can bend a rule | **[RULES.md](./RULES.md)** (Option 1) |
+| Casual, co-op, party; you trust the table | **In the browser**: `room.update()`, or a host tab with `room.host()` + the Blind Vault for hidden cards | Option 2 below |
+| Logic aggregation expressions can't express (deep search, long simulations) | **A sandboxed WebAssembly referee** on the server | Option 3 below |
 
 ---
 
-## Option 1 (Recommended): Front-End JS + Server-Blind Vault
+## Option 1 (Recommended for competitive games): Rules That Run Inside MongoDB
 
-### Tutorial: Build Blackjack vs a bot dealer in 3 steps
+```js
+mDash.ui.lobby(el, {
+  mode: "blackjack", maxPlayers: 4, solo: true,
+  rules: "blackjack",                        // built in: tic-tac-toe, sealed-rps, blackjack, dice-race
+  onEnter(room) {
+    const stop = room.sync(() => render(room.state));
+    hitBtn.onclick = () => room.act("hit").catch((err) => say(err.message));
+    return stop;
+  },
+});
+```
+
+MongoDB shuffles with `$rand`, keeps the shoe and hole card in `state.secret` (never sent to any browser), enforces turn order, plays the dealer, and pays out, all inside the same write as each move. Your own game is a rulebook of `params`, `require` checks, and `set` steps deployed in Studio → **📜 Game Rules**. [RULES.md](./RULES.md) is the full guide, and [Neon Blackjack](./starters/blackjack.html) is the complete example.
+
+---
+
+## Option 2: Browser JS + Server-Blind Vault
+
+Here your JavaScript runs the rules. In `any` rooms every player writes state with `room.update()`; in `host` rooms the host's tab runs a handler and everyone else sends it actions. The Blind Vault still keeps decks and face-down cards out of every browser, but the host's code decides what happens, so a host could bend the rules. When that matters, use Option 1.
+
+### Tutorial: Blackjack against a bot dealer in browser JS, in 3 steps
 
 **1. Open a host-governed room and sync automatically:**
 
@@ -55,7 +75,7 @@ room.host(async (action, { state, callerId, reject }) => {
 await room.dispatch({ type: "deal" });
 ```
 
-Every player registers the same `room.host(...)` handler. Dispatched actions are queued on the server, so they survive reconnects, and if the host's tab disappears the next player takes over within `MDASH_HOST_STALE` (15 s) and carries on with the queue. Skip the menu screens entirely with `mDash.ui.lobby(el, { mode: "blackjack", writePolicy: "host", solo: true, onEnter(room) { … } })`; [Neon Blackjack](./starters/blackjack.html) shows both.
+Every player registers the same `room.host(...)` handler. Dispatched actions are queued on the server, so they survive reconnects, and if the host's tab disappears the next player takes over within `MDASH_HOST_STALE` (15 s) and carries on with the queue. Skip the menu screens entirely with `mDash.ui.lobby(el, { mode: "blackjack", writePolicy: "host", solo: true, onEnter(room) { … } })`.
 
 ### Blind Vault quick reference
 
@@ -73,9 +93,9 @@ Every player registers the same `room.host(...)` handler. Dispatched actions are
 
 ---
 
-## Option 2 (Advanced): Authoritative WASM Referees (`writePolicy: "wasm"`)
+## Option 3 (Advanced): Authoritative WASM Referees (`writePolicy: "wasm"`)
 
-A **WASM referee** is a small WebAssembly module that runs on `m-dash` (`wasmtime`) in response to `room.act(action)`. Even the room host cannot alter state or turn logic.
+A **WASM referee** is a small WebAssembly module that runs on `m-dash` (`wasmtime`) in response to `room.act(action)`. Like rules, it is fully authoritative; reach for it only when your logic needs loops or math that aggregation expressions can't express. A room mode has rules or a referee, never both (deploying one while the other exists returns `409`).
 
 ### Easiest way to write one: the JSON ABI
 
@@ -92,7 +112,7 @@ Export `memory` and `on_action () -> i32`, read the full room + action JSON with
 
 ### Deploy & simulate
 
-**In Studio:** open your game → **Server Referees (WASM)**, pick a template (*Race to 21*, *Tic-Tac-Toe*, *Sealed Rock-Paper-Scissors*), test it in the simulator, and deploy to a room mode.
+**In Studio:** open your game → **Advanced: WASM**, pick a template (*Race to 21*, *Tic-Tac-Toe*, *Sealed Rock-Paper-Scissors*), test it in the simulator, and deploy to a room mode.
 
 **Over the API** (builder session, or game owner `role: "admin"`):
 

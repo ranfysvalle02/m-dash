@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Neon Blackjack vs AI Dealer · m-dash starter</title>
+  <title>Neon Blackjack · m-dash starter</title>
   <!--
-    One tag wires window.mStash (player accounts) and window.mDash (live multiplayer + Blind Vault).
+    One tag wires window.mStash (player accounts) and window.mDash (live multiplayer + rules that run in MongoDB).
     Opened from m-dash Studio → Starter Games, both values are filled in for you.
     Otherwise replace __MDASH_URL__ (your m-dash address) and __APP_KEY__ (pk_…).
   -->
@@ -71,8 +71,8 @@
 </head>
 <body>
   <main class="app">
-    <div class="brand"><b>m-dash</b> starter · blind vault · bot dealer</div>
-    <h1>Neon Blackjack · AI Dealer</h1>
+    <div class="brand"><b>m-dash</b> starter · rules in MongoDB · the database deals</div>
+    <h1>Neon Blackjack</h1>
 
     <section class="card" id="setup" hidden>
       <p><strong>Needs an m-dash game key.</strong> Open this starter from <em>m-dash Studio → Starter Games</em>, or fill in <code>__MDASH_URL__</code> and <code>__APP_KEY__</code>.</p>
@@ -97,147 +97,33 @@
         <button id="leave" type="button" style="margin-left:auto">Leave table</button>
       </div>
       <details>
-        <summary>How this works (browser JS + the server's Blind Vault)</summary>
+        <summary>How this works (no game server, no host)</summary>
         <p class="muted" style="margin-top:8px">
-          • <code>mDash.ui.lobby()</code> is the whole sign-in, profile, and matchmaking UI.<br />
-          • <code>room.vault.run([...])</code> shuffles the shoe and draws the dealer's face-down card on the server. No browser can see them, not even the host's devtools.<br />
-          • <code>room.host(...)</code> runs the rules in the host's tab; <code>room.dispatch(...)</code> queues every Hit/Stand on the server, so if the host leaves, another player takes over and the hand goes on.<br />
-          • The dealer is a bot: plain code that hits to 17. No AI key involved.
+          • <code>mDash.ui.lobby({ rules: "blackjack" })</code> is the whole sign-in, profile, and matchmaking UI.<br />
+          • Every button is one <code>room.act("hit")</code>. MongoDB checks it against the built-in Blackjack rules and writes the next state in one atomic update.<br />
+          • The shoe and the dealer's face-down card live in <code>state.secret</code>, which is never sent to any browser. Shuffles use MongoDB's <code>$rand</code>.<br />
+          • The dealer is the database: when the last player stands, the same write draws to 17 and pays out. Nobody's tab is in charge, so nobody can cheat.
         </p>
       </details>
     </section>
   </main>
 
   <script>
+    // The whole game logic lives in the built-in "blackjack" rules, which run
+    // inside MongoDB: shuffling, dealing, turn order, the dealer drawing to 17,
+    // and payouts. This page only draws the table and sends moves.
     const MODE = "blackjack";
+    const RULES = "blackjack";
     const BET = 10;
-    const INITIAL_STATE = { phase: "betting", round: 0, turn: -1, dealer: { cards: [], value: 0, busted: false }, players: {} };
     const SUIT_SYMBOL = { S: "♠", H: "♥", D: "♦", C: "♣" };
-
     const $ = (id) => document.getElementById(id);
     const setStatus = (msg, tone = "") => { $("status").textContent = msg; $("status").dataset.tone = tone; };
     let room = null;
     let busy = false;
+    let skipped = "";
+    let notice = null; // a rejected move's message, shown for a few seconds
 
-    // ---- Rules (run by whoever hosts; the deck itself never leaves the server) ----
-    function handValue(cards) {
-      let total = 0, aces = 0;
-      for (const c of cards || []) {
-        const rank = String(c).slice(0, -1);
-        if (rank === "A") { total += 11; aces++; }
-        else if ("KQJ".includes(rank)) total += 10;
-        else total += Number(rank) || 0;
-      }
-      while (total > 21 && aces > 0) { total -= 10; aces--; }
-      return total;
-    }
-
-    const freshSeat = (chips = 100) => ({ chips, bet: 0, cards: [], value: 0, busted: false, blackjack: false, status: "waiting", outcome: null });
-
-    async function handleTableAction(action, { state, callerId, callerSeat, members, reject }) {
-      const s = structuredClone(state || INITIAL_STATE);
-      s.players = s.players || {};
-      s.players[callerId] = s.players[callerId] || freshSeat();
-      const kind = String(action?.type || "");
-
-      if (kind === "rebuy") {
-        if (s.phase === "playing") reject("Finish this hand before rebuying");
-        if (s.players[callerId].chips >= BET) reject("You still have chips");
-        s.players[callerId] = freshSeat();
-        return room.patch({ players: s.players });
-      }
-
-      if (kind === "deal") {
-        if (s.phase === "playing") reject("Finish the current hand first");
-        if (s.players[callerId].chips < BET) reject("Out of chips: rebuy first");
-        // Seat everyone with chips, then shuffle and deal, in one atomic vault call.
-        const seats = {};
-        for (const m of members) {
-          const prev = s.players[m.userId] || freshSeat();
-          seats[m.userId] = prev.chips >= BET
-            ? { ...freshSeat(prev.chips - BET), bet: BET, status: "playing" }
-            : { ...freshSeat(prev.chips), outcome: "broke" };
-        }
-        const steps = [
-          { op: "patch", set: { round: (s.round || 0) + 1, phase: "playing", turn: -1, players: seats, dealer: { cards: [], value: 0, busted: false } } },
-          { op: "shuffle", deck: "shoe" },
-          ...members.filter((m) => seats[m.userId].status === "playing")
-            .map((m) => ({ op: "draw", deck: "shoe", count: 2, to: `players.${m.userId}.cards` })),
-          { op: "draw", deck: "shoe", count: 1, to: "dealer.cards" },
-          { op: "drawHidden", deck: "shoe", key: "dealerHole" },
-        ];
-        const dealt = structuredClone((await room.vault.run(steps)).state);
-        for (const p of Object.values(dealt.players)) {
-          if (p.status !== "playing") continue;
-          p.value = handValue(p.cards);
-          p.blackjack = p.value === 21;
-          if (p.blackjack) p.status = "stand";
-        }
-        dealt.dealer.value = handValue(dealt.dealer.cards);
-        return advanceOrSettle(dealt, members);
-      }
-
-      if (s.phase !== "playing") reject("Click Deal to start a hand");
-      if (callerSeat !== s.turn) reject("Wait for your turn");
-      const p = s.players[callerId];
-      if (p.status !== "playing") reject("Your hand is already settled");
-
-      if (kind === "hit") {
-        const next = structuredClone((await room.deck.draw("shoe", { to: `players.${callerId}.cards`, append: true })).state);
-        const mine = next.players[callerId];
-        mine.value = handValue(mine.cards);
-        if (mine.value > 21) Object.assign(mine, { busted: true, status: "bust" });
-        else if (mine.value === 21) mine.status = "stand";
-        return mine.status === "playing" ? room.patch({ players: next.players }) : advanceOrSettle(next, members);
-      }
-      if (kind === "stand") {
-        p.status = "stand";
-        return advanceOrSettle(s, members);
-      }
-      reject("Unknown action");
-    }
-
-    // Next player's turn, or (when everyone is done) the dealer bot plays and the hand settles.
-    async function advanceOrSettle(s, members) {
-      for (let i = (s.turn ?? -1) + 1; i < members.length; i++) {
-        if (s.players[members[i].userId]?.status === "playing") {
-          return room.patch({ phase: "playing", turn: i, players: s.players, dealer: s.dealer });
-        }
-      }
-      await room.patch({ players: s.players, turn: -1 });
-      let current = structuredClone((await room.deck.reveal("dealerHole", { to: "dealer.cards", append: true })).state);
-      const someoneStands = Object.values(current.players).some((p) => p.status === "stand" && !p.blackjack);
-      while (someoneStands && handValue(current.dealer.cards) < 17) {
-        current = structuredClone((await room.deck.draw("shoe", { to: "dealer.cards", append: true })).state);
-      }
-      const dealer = handValue(current.dealer.cards);
-      current.dealer.value = dealer;
-      current.dealer.busted = dealer > 21;
-      for (const p of Object.values(current.players)) {
-        if (p.status === "waiting") continue;
-        if (p.blackjack) {
-          const dealerBlackjack = current.dealer.cards.length === 2 && dealer === 21;
-          p.outcome = dealerBlackjack ? "push" : "blackjack";
-          p.chips += dealerBlackjack ? p.bet : Math.floor(p.bet * 2.5);
-        } else if (p.busted) p.outcome = "bust";
-        else if (current.dealer.busted || p.value > dealer) { p.outcome = "win"; p.chips += p.bet * 2; }
-        else if (p.value === dealer) { p.outcome = "push"; p.chips += p.bet; }
-        else p.outcome = "lose";
-      }
-      return room.patch({ phase: "settled", turn: -1, dealer: current.dealer, players: current.players });
-    }
-
-    // If this tab just became host because the old one vanished mid-hand, stand
-    // their hand for them so the table never waits on someone who left.
-    async function onHostChanged({ previousHostId }) {
-      if (!previousHostId || !room?.isHost()) return;
-      const s = structuredClone(room.state);
-      const members = room.members || [];
-      const seat = members.findIndex((m) => m.userId === previousHostId);
-      if (s.phase !== "playing" || seat < 0 || s.turn !== seat) return;
-      s.players[previousHostId].status = "stand";
-      await advanceOrSettle(s, members).catch(() => {});
-    }
+    const seatOf = (s, uid) => (s.seats || []).find((p) => p.uid === uid) || null;
 
     // ---- Rendering --------------------------------------------------------
     function cardNode(code, faceDown = false) {
@@ -267,68 +153,83 @@
 
     function render() {
       if (!room) return;
-      const s = room.state || INITIAL_STATE;
+      const s = room.state || {};
       const members = room.members || [];
-      const mySeat = members.findIndex((m) => m.userId === room.myUid);
-      const mine = s.players?.[room.myUid] || freshSeat();
       const playing = s.phase === "playing";
-      const myTurn = playing && s.turn === mySeat && mine.status === "playing";
+      const turnUid = playing ? s.seats?.[s.turn]?.uid : null;
+      const mine = seatOf(s, room.myUid);
+      const chips = mine ? mine.chips : 100;
+      const myTurn = turnUid === room.myUid;
 
-      const dealerCards = (s.dealer?.cards || []).map((c) => cardNode(c));
-      if (s.hidden?.dealerHole) dealerCards.push(cardNode("", true));
+      const dealer = s.dealer || { cards: [] };
+      const dealerCards = (dealer.cards || []).map((c) => cardNode(c));
+      if (dealer.hidden) dealerCards.push(cardNode("", true));
       $("dealerCards").replaceChildren(...dealerCards);
-      $("dealerMeta").textContent = s.dealer?.cards?.length
-        ? `${s.dealer.value || handValue(s.dealer.cards)}${s.hidden?.dealerHole ? " + ?" : s.dealer.busted ? " · BUST" : ""}`
+      $("dealerMeta").textContent = dealer.cards?.length
+        ? `${dealer.value}${dealer.hidden ? " + ?" : dealer.busted ? " · BUST" : ""}`
         : "Waiting for deal";
 
-      $("seats").replaceChildren(...members.map((m, i) => {
-        const p = s.players?.[m.userId] || freshSeat();
+      $("seats").replaceChildren(...members.map((m) => {
+        const p = seatOf(s, m.userId);
         const zone = document.createElement("div");
-        zone.className = `zone${playing && s.turn === i ? " active" : ""}`;
+        zone.className = `zone${turnUid === m.userId ? " active" : ""}`;
         const head = document.createElement("div");
         head.className = "zone-head";
         const who = mDash.ui.playerTag(m, { size: 22 });
-        if (m.userId === room.hostId) who.append(badge("HOST"));
         const right = document.createElement("span");
         right.className = "muted";
-        right.textContent = `$${p.chips}${p.value ? ` · ${p.value}` : ""}`;
+        right.textContent = `$${p ? p.chips : 100}${p?.value ? ` · ${p.value}` : ""}`;
         head.append(who, right);
         const cards = document.createElement("div");
         cards.className = "cards";
-        cards.replaceChildren(...(p.cards || []).map((c) => cardNode(c)));
+        cards.replaceChildren(...(p?.cards || []).map((c) => cardNode(c)));
         const foot = document.createElement("div");
         foot.className = "row";
         foot.style.marginTop = "8px";
-        if (p.outcome) foot.append(badge(p.outcome.toUpperCase(), ["win", "blackjack"].includes(p.outcome) ? "win" : p.outcome === "push" ? "push" : "lose"));
-        else if (playing && s.turn === i) foot.append(badge(m.userId === room.myUid ? "YOUR TURN" : "THINKING…", "win"));
+        if (p?.outcome) foot.append(badge(p.outcome.toUpperCase(), ["win", "blackjack"].includes(p.outcome) ? "win" : p.outcome === "push" ? "push" : "lose"));
+        else if (turnUid === m.userId) foot.append(badge(m.userId === room.myUid ? "YOUR TURN" : "THINKING…", "win"));
+        else if (playing && !p) foot.append(badge("NEXT HAND"));
         zone.append(head, cards, foot);
         return zone;
       }));
 
-      $("btnDeal").hidden = playing || mine.chips < BET;
-      $("btnRebuy").hidden = playing || mine.chips >= BET;
+      $("btnDeal").hidden = playing || chips < BET;
+      $("btnRebuy").hidden = playing || chips >= BET;
       $("btnHit").hidden = $("btnStand").hidden = !myTurn;
       for (const id of ["btnDeal", "btnHit", "btnStand", "btnRebuy"]) $(id).disabled = busy;
 
       const outcomes = {
         blackjack: ["Blackjack! Paid 3:2.", "good"], win: ["You beat the dealer!", "good"], push: ["Push: bet returned.", "warn"],
-        bust: ["Busted over 21.", "bad"], lose: ["Dealer takes this hand.", "bad"],
+        bust: ["Busted over 21.", "bad"], lose: ["Dealer takes this hand.", "bad"], broke: ["Out of chips. Rebuy to keep playing.", "warn"],
       };
-      if (s.phase === "settled") setStatus(...(outcomes[mine.outcome] || ["Round settled. Deal when ready."]));
-      else if (myTurn) setStatus("Your turn: Hit or Stand?", "good");
-      else if (playing) setStatus(`Waiting on ${members[s.turn]?.displayName || "the dealer"}…`);
+      const left = Math.max(0, Math.ceil(((s.deadline || 0) - Date.now()) / 1000));
+      if (notice && Date.now() < notice.until) setStatus(notice.text, "bad");
+      else if (s.phase === "settled") setStatus(...(outcomes[mine?.outcome] || ["Hand settled. Deal when ready."]));
+      else if (myTurn) setStatus(`Your turn: Hit or Stand? (${left}s)`, left <= 5 ? "warn" : "good");
+      else if (playing) setStatus(`Waiting on ${members.find((m) => m.userId === turnUid)?.displayName || "a player"}… (${left}s)`);
       else setStatus(`Ready on the felt. Click Deal ($${BET}) to start.`);
+
+      // A player who left, or whose 30-second clock ran out, can be stood by anyone:
+      // the rules check the clock with MongoDB's own $$NOW, so the table never stalls.
+      const gone = turnUid && !members.some((m) => m.userId === turnUid);
+      const overdue = turnUid && Date.now() > (s.deadline || 0) + 1500;
+      const skipper = members.find((m) => m.userId !== turnUid)?.userId;
+      const attempt = `${s.round}:${s.turn}:${Math.floor(Date.now() / 5000)}`;
+      if ((gone || overdue) && skipper === room.myUid && skipped !== attempt) {
+        skipped = attempt;
+        send("stand", { quiet: true });
+      }
     }
 
-    async function send(action) {
+    async function send(type, { quiet = false } = {}) {
       if (!room || busy) return;
       busy = true;
       render();
       try {
-        await room.dispatch(action);
+        await room.act(type); // MongoDB checks the move and plays the dealer in the same write
       } catch (err) {
         if (err.status === 401) return lobby.signOut("Your session expired. Sign in again.");
-        setStatus(err.message, "bad");
+        if (!quiet) notice = { text: err.message, until: Date.now() + 3000 };
       } finally {
         busy = false;
         render();
@@ -343,31 +244,27 @@
         title: "Pick a table",
         mode: MODE,
         maxPlayers: 4,
-        writePolicy: "host",
-        initialState: INITIAL_STATE,
+        rules: RULES,
         solo: true,
         async onEnter(joined) {
           room = joined;
           $("invite").replaceChildren(...(room.visibility === "private" && room.maxPlayers > 1 ? [mDash.ui.invite(room)] : []));
           $("play").hidden = false;
-          // Every seat registers the rules, so any player can take over as host.
-          const stopHost = room.host(handleTableAction);
-          const offHost = room.on("host.changed", onHostChanged);
           const stopSync = room.sync(render);
+          const clock = setInterval(() => room?.state?.phase === "playing" && render(), 1000);
           await stopSync.ready;
           return () => {
             stopSync();
-            stopHost();
-            offHost();
+            clearInterval(clock);
             room = null;
             $("play").hidden = true;
           };
         },
       });
-      $("btnDeal").onclick = () => send({ type: "deal" });
-      $("btnHit").onclick = () => send({ type: "hit" });
-      $("btnStand").onclick = () => send({ type: "stand" });
-      $("btnRebuy").onclick = () => send({ type: "rebuy" });
+      $("btnDeal").onclick = () => send("deal");
+      $("btnHit").onclick = () => send("hit");
+      $("btnStand").onclick = () => send("stand");
+      $("btnRebuy").onclick = () => send("rebuy");
       $("leave").onclick = () => lobby.leave();
     }
   </script>

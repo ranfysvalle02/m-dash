@@ -415,6 +415,23 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
     return span;
   }
 
+  // Seats in a rules room: the stored chairs with leavers emptied, then newcomers
+  // (in join order) in the first empty chair, up to seatCap. Mirrors seats_expr in
+  // the server's rules engine, so room.seats is what the next move will see.
+  function seatsOf(r) {
+    const ids = (Array.isArray(r.members) ? r.members : []).map((m) => m.userId);
+    if (r.writePolicy !== "rules") return ids;
+    const cap = Number(r.seatCap) || 64;
+    const seats = (Array.isArray(r.rulesSeats) ? r.rulesSeats : []).map((u) => (ids.includes(u) ? u : null));
+    for (const u of ids) {
+      if (seats.includes(u)) continue;
+      const hole = seats.indexOf(null);
+      if (hole >= 0) seats[hole] = u;
+      else if (seats.length < cap) seats.push(u);
+    }
+    return seats;
+  }
+
   function wrapRoom(roomData) {
     const code = roomData.code;
     const ch = `room:${code}`;
@@ -543,6 +560,14 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
       ...roomData,
       get myUid() {
         return selfUid;
+      },
+      /** One userId per seat. In rules rooms seats never shift: a leaver's seat is null until a newcomer takes it. */
+      get seats() {
+        return seatsOf(this);
+      },
+      /** Your seat index (what rules see as $$seat), or -1 when you're only watching. */
+      get mySeat() {
+        return selfUid ? seatsOf(this).indexOf(selfUid) : -1;
       },
       isHost() {
         return Boolean(selfUid && this.hostId === selfUid);
@@ -734,7 +759,19 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
       kick(userId) {
         return request("POST", `/v1/rooms/${code}/kick`, { userId });
       },
-      async act(action, { ifVersion } = {}) {
+      /**
+       * Sends a move to the server-side rules (or WASM referee):
+       * room.act("hit"), room.act("move", { cell: 4 }), or room.act({ type: "move", cell: 4 }).
+       * Rejected moves throw with the rule's message (err.code === "rule_rejected").
+       */
+      async act(action, params, opts) {
+        let ifVersion;
+        if (typeof action === "string") {
+          action = { ...(params || {}), type: action };
+          ifVersion = opts?.ifVersion;
+        } else {
+          ifVersion = params?.ifVersion;
+        }
         const res = await request("POST", `/v1/rooms/${code}/action`, { action, ifVersion });
         this.state = res.state;
         this.stateVersion = res.stateVersion;
@@ -784,7 +821,7 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
     live,
     on,
     auth,
-    /** Server-proxied generative AI (no key in the page). Bots and dealers belong in room.host. */
+    /** Server-proxied generative AI (no key in the page). Bots and dealers belong in rules or room.host. */
     ai: {
       ask: (prompt, opts = {}) => request("POST", "/v1/ai/ask", { ...opts, prompt }),
     },
@@ -834,6 +871,12 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
       list: (mode) => request("GET", `/v1/rooms${mode ? `?mode=${encodeURIComponent(mode)}` : ""}`),
       act: (code, action, { ifVersion } = {}) =>
         request("POST", `/v1/rooms/${encodeURIComponent(code)}/action`, { action, ifVersion }),
+      /** Rules that run inside MongoDB, per room mode. put/remove need a game admin token. */
+      rules: {
+        get: (mode) => request("GET", `/v1/rooms/modes/${encodeURIComponent(mode)}/rules`),
+        put: (mode, rules) => request("PUT", `/v1/rooms/modes/${encodeURIComponent(mode)}/rules`, { rules }),
+        remove: (mode) => request("DELETE", `/v1/rooms/modes/${encodeURIComponent(mode)}/rules`),
+      },
       hooks: {
         get: (mode) => request("GET", `/v1/rooms/modes/${encodeURIComponent(mode)}/hook`),
         put: (mode, cfg) => request("PUT", `/v1/rooms/modes/${encodeURIComponent(mode)}/hook`, cfg),
@@ -1024,6 +1067,7 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
       maxPlayers = 2,
       writePolicy,
       initialState,
+      rules,
       solo = false,
       quickMatch = true,
       privateRooms = true,
@@ -1063,9 +1107,9 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
     const code = el("input", { maxLength: 8, placeholder: "CODE", autocomplete: "off", "aria-label": "Room code" });
     const roomCard = el("div", { class: "mdash-card", hidden: true },
       el("div", { class: "mdash-grid" },
-        solo ? el("button", { type: "button", class: "mdash-primary", onclick: () => enter(() => api.rooms.create({ mode, visibility: "private", maxPlayers: 1, writePolicy, state: initialState })) }, "Play solo") : null,
-        quickMatch ? el("button", { type: "button", class: solo ? "" : "mdash-primary", onclick: () => enter(() => api.rooms.quickMatch({ mode, maxPlayers, writePolicy, initialState })) }, "⚡ Quick match") : null,
-        privateRooms ? el("button", { type: "button", onclick: () => enter(() => api.rooms.create({ mode, visibility: "private", maxPlayers, writePolicy, state: initialState })) }, "＋ Private room") : null),
+        solo ? el("button", { type: "button", class: "mdash-primary", onclick: () => enter(() => api.rooms.create({ mode, visibility: "private", maxPlayers: 1, writePolicy, rules, state: initialState })) }, "Play solo") : null,
+        quickMatch ? el("button", { type: "button", class: solo ? "" : "mdash-primary", onclick: () => enter(() => api.rooms.quickMatch({ mode, maxPlayers, writePolicy, rules, initialState })) }, "⚡ Quick match") : null,
+        privateRooms ? el("button", { type: "button", onclick: () => enter(() => api.rooms.create({ mode, visibility: "private", maxPlayers, writePolicy, rules, state: initialState })) }, "＋ Private room") : null),
       privateRooms
         ? el("form", { class: "mdash-join", onsubmit: (e) => {
             e.preventDefault();
@@ -1175,9 +1219,9 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
         const last = room;
         if (!last) return view("rooms");
         if (last.visibility === "private") {
-          return enter(() => api.rooms.create({ mode, visibility: "private", maxPlayers: last.maxPlayers, writePolicy, state: initialState }));
+          return enter(() => api.rooms.create({ mode, visibility: "private", maxPlayers: last.maxPlayers, writePolicy, rules, state: initialState }));
         }
-        return enter(() => api.rooms.quickMatch({ mode, maxPlayers, writePolicy, initialState }));
+        return enter(() => api.rooms.quickMatch({ mode, maxPlayers, writePolicy, rules, initialState }));
       },
       say,
       signOut,
@@ -1584,7 +1628,9 @@ export interface ProfileUpdate {
 
 export type RoomVisibility = "public" | "private";
 export type RoomStatus = "open" | "playing" | "closed";
-export type RoomWritePolicy = "any" | "host" | "wasm";
+export type RoomWritePolicy = "any" | "host" | "wasm" | "rules";
+/** Built-in rulebooks any game can use with `rules: "…"` (no deploy needed). */
+export type BuiltinRules = "tic-tac-toe" | "sealed-rps" | "blackjack" | "dice-race";
 export type PresenceStatus = "online" | "away" | "in_game";
 
 export interface BoardEntry {
@@ -1660,6 +1706,12 @@ export interface RoomData<TState = Record<string, unknown>> {
   memberCount: number;
   members: RoomMember[];
   writePolicy: RoomWritePolicy;
+  /** For `writePolicy: "rules"`: the built-in rulebook id, or "deployed" (the mode's rules). */
+  rules?: BuiltinRules | "deployed" | string;
+  /** Rules rooms: seats as of the last move. Read `room.seats` instead, which also accounts for joins and leaves since. */
+  rulesSeats?: (string | null)[];
+  /** Rules rooms: how many seats the table has. */
+  seatCap?: number;
   state: TState;
   /** Caller's own dealt cards / sealed picks from Blind Vault (never visible to other players or host). */
   myVault?: Record<string, unknown>;
@@ -1676,6 +1728,8 @@ export interface CreateRoomOptions<TState = Record<string, unknown>> {
   visibility?: RoomVisibility;
   maxPlayers?: number;
   writePolicy?: RoomWritePolicy;
+  /** Run this room's rules inside MongoDB. Rules deployed to the mode always win. */
+  rules?: BuiltinRules | string;
   state?: TState;
 }
 
@@ -1683,6 +1737,8 @@ export interface QuickMatchOptions<TState = Record<string, unknown>> {
   mode?: string;
   maxPlayers?: number;
   writePolicy?: "any" | "host";
+  /** Only matches rooms under the same rules. Rules deployed to the mode always win. */
+  rules?: BuiltinRules | string;
   initialState?: TState;
 }
 
@@ -1738,8 +1794,31 @@ export interface RoomActionResult<TState = Record<string, unknown>> {
   state: TState;
   stateVersion: number;
   status: RoomStatus;
-  fuelUsed: number;
-  durationUs: number;
+  /** Rules rooms: the action that ran. */
+  action?: string;
+  /** WASM rooms only. */
+  fuelUsed?: number;
+  durationUs?: number;
+}
+
+export interface RuleParamInfo {
+  type: "int" | "number" | "string" | "bool";
+  min?: number;
+  max?: number;
+  oneOf?: unknown[];
+  optional?: boolean;
+}
+
+export interface RulesInfo {
+  mode?: string;
+  name: string;
+  description: string;
+  seats: number | null;
+  actions: Record<string, { params: Record<string, RuleParamInfo> }>;
+  /** Admins only. */
+  source?: Record<string, unknown>;
+  sha256?: string;
+  updatedAt?: string;
 }
 
 export interface WasmHookInput<TState = Record<string, unknown>> {
@@ -1814,6 +1893,8 @@ export interface LobbyOptions<TState = Record<string, unknown>> {
   maxPlayers?: number;
   writePolicy?: "any" | "host";
   initialState?: TState;
+  /** Authoritative rules that run inside MongoDB, e.g. "tic-tac-toe". */
+  rules?: BuiltinRules | string;
   /** Show "Play solo" (a private one-seat room). */
   solo?: boolean;
   quickMatch?: boolean;
@@ -1865,6 +1946,10 @@ export interface AiAskResult<TJson = unknown> {
 
 export interface DashRoom<TState = Record<string, unknown>> extends RoomData<TState> {
   readonly myUid: string | null;
+  /** One userId per seat. In rules rooms seats never shift: a leaver's seat is null until a newcomer takes it. */
+  readonly seats: (string | null)[];
+  /** Your seat index (what rules see as `$$seat`), or -1 when you're only watching. */
+  readonly mySeat: number;
   isHost(): boolean;
   on(event: "state", fn: (room: RoomData<TState>) => void): () => void;
   on(event: "chat", fn: (message: ChatMessage) => void): () => void;
@@ -1943,6 +2028,8 @@ export interface DashRoom<TState = Record<string, unknown>> extends RoomData<TSt
     action: TAction,
     opts?: { timeoutMs?: number }
   ): Promise<TResult>;
+  /** A move for the server-side rules: room.act("move", { cell: 4 }). Rejections throw with the rule's message. */
+  act(type: string, params?: Record<string, unknown>, opts?: { ifVersion?: number }): Promise<RoomActionResult<TState>>;
   act<TAction = Record<string, unknown>>(
     action: TAction,
     opts?: { ifVersion?: number }
@@ -1991,7 +2078,7 @@ export interface DashClient {
     guest(opts?: { displayName?: string }): Promise<PlayerProfile>;
     signOut(): void;
   };
-  /** Server-proxied generative AI for language features (trivia, judges, NPCs). Bots and dealers belong in `room.host`. */
+  /** Server-proxied generative AI for language features (trivia, judges, NPCs). Bots and dealers belong in rules (`room.act`) or `room.host`. */
   ai: {
     ask<TJson = unknown>(prompt: string, opts?: AiAskOptions): Promise<AiAskResult<TJson>>;
   };
@@ -2043,6 +2130,12 @@ export interface DashClient {
       action: TAction,
       opts?: { ifVersion?: number }
     ): Promise<RoomActionResult<TState>>;
+    /** Rules that run inside MongoDB, per room mode (put/remove: game admins). */
+    rules: {
+      get(mode: string): Promise<RulesInfo>;
+      put(mode: string, rules: Record<string, unknown>): Promise<RulesInfo>;
+      remove(mode: string): Promise<{ deleted: boolean }>;
+    };
     hooks: {
       get<TState = Record<string, unknown>>(mode: string): Promise<WasmHookInfo<TState>>;
       put<TState = Record<string, unknown>>(

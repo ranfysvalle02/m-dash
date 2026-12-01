@@ -184,6 +184,16 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
         )
         .await?;
 
+    // room_rules (authoritative MongoDB rulebooks per app + room mode)
+    db.collection::<Document>(crate::rules::COLLECTION)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "appId": 1, "mode": 1 })
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+
     // sites: hosted game HTML, one per (app, name), deleted 5 days after the last deploy
     let sites = db.collection::<Document>("sites");
     sites

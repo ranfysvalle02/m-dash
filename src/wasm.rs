@@ -947,6 +947,15 @@ pub async fn upsert_mode_hook_internal(
     req: UpsertHookReq,
 ) -> Result<Value, ApiError> {
     let mode = validate_mode_slug(mode)?;
+    if crate::rules::exists_for_mode(state, app_id, &mode).await? {
+        return Err(ApiError::conflict(
+            "mode_has_rules",
+            format!(
+                "Mode '{mode}' already has MongoDB rules. Remove them first (Studio → Game Rules); a mode uses one or the other."
+            ),
+            json!({}),
+        ));
+    }
     let name = req
         .name
         .as_deref()

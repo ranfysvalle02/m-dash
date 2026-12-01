@@ -29,37 +29,38 @@ pub struct Starter {
     pub features: &'static [&'static str],
     /// Room mode the game plays in.
     pub mode: Option<&'static str>,
-    /// WASM template (from `/v1/studio/wasm-templates`) Studio deploys to `mode`.
-    pub referee: Option<&'static str>,
+    /// Built-in rulebook (`rules/*.json`) the game asks for; it runs inside MongoDB,
+    /// so there is nothing to deploy.
+    pub rules: Option<&'static str>,
     pub html: &'static str,
 }
 
 pub const STARTERS: &[Starter] = &[
     Starter {
         id: "blackjack",
-        name: "Neon Blackjack vs AI Dealer",
-        tagline: "Solo or up to 4 seats at one table. Deck and dealer hole card stay blind on the server via m-dash's Blind Vault—zero WASM required.",
-        features: &["blind vault", "AI dealer", "invite links"],
+        name: "Neon Blackjack",
+        tagline: "Solo or up to 4 seats against a dealer that MongoDB plays. The shoe and the hole card never reach a browser, and no player's tab runs the table.",
+        features: &["rules in MongoDB", "hidden cards", "invite links"],
         mode: Some("blackjack"),
-        referee: None,
+        rules: Some("blackjack"),
         html: include_str!("../starters/blackjack.html"),
     },
     Starter {
         id: "tic-tac-toe",
         name: "Neon Tic-Tac-Toe",
-        tagline: "Send a friend a link or quick-match a stranger. Every move is validated by a server-side WASM referee.",
-        features: &["invite links", "quick-match", "WASM referee"],
+        tagline: "Send a friend a link or quick-match a stranger. MongoDB checks every move and calls the winner.",
+        features: &["invite links", "quick-match", "rules in MongoDB"],
         mode: Some("ttt"),
-        referee: Some("tic-tac-toe"),
+        rules: Some("tic-tac-toe"),
         html: include_str!("../starters/tic-tac-toe.html"),
     },
     Starter {
         id: "sealed-rps",
         name: "Sealed Rock-Paper-Scissors",
         tagline: "Throws stay sealed on the server until both players lock in. Hidden state, zero trust.",
-        features: &["hidden state", "invite links", "WASM referee"],
+        features: &["hidden state", "invite links", "rules in MongoDB"],
         mode: Some("rps"),
-        referee: Some("sealed-rps"),
+        rules: Some("sealed-rps"),
         html: include_str!("../starters/sealed-rps.html"),
     },
     Starter {
@@ -68,7 +69,7 @@ pub const STARTERS: &[Starter] = &[
         tagline: "Tap on green. Race friends in a party room, climb a global leaderboard that updates live, and chat.",
         features: &["party rooms", "live leaderboard", "global chat"],
         mode: None,
-        referee: None,
+        rules: None,
         html: include_str!("../starters/reaction-rush.html"),
     },
 ];
@@ -144,7 +145,7 @@ const DEMO_HTML: &str = r##"<!doctype html>
 <body>
 <header>
   <h1>Player two has entered the game.</h1>
-  <p class="lede">Two real players, one window, no sign-up. A multiplayer Blackjack table written in plain browser JavaScript on m-dash: the deck lives on the server where nobody can peek, the dealer is a bot, and if a player's tab disappears another one takes over as host.</p>
+  <p class="lede">Two real players, one window, no sign-up, no game server. The rules of this Blackjack table run inside MongoDB: every Hit is checked and applied in one atomic write, the shoe never reaches a browser, and the database itself plays the dealer.</p>
   <div class="steps">
     <span class="step"><b>1</b> Player 1: <b>＋ Private room</b> (or Play solo)</span>
     <span class="step"><b>2</b> Player 2 follows the invite automatically</span>
@@ -163,18 +164,12 @@ const DEMO_HTML: &str = r##"<!doctype html>
   </div>
   <pre>&lt;script src="__ORIGIN__/mdash-embed.js" data-app-key="pk_…"&gt;&lt;/script&gt;
 &lt;script type="module"&gt;
-  mDash.ui.lobby(document.getElementById("lobby"), {           // sign-in, profile, matchmaking, invites
-    mode: "blackjack", maxPlayers: 4, writePolicy: "host", solo: true,
+  mDash.ui.lobby(document.getElementById("lobby"), {    // sign-in, profile, matchmaking, invites
+    mode: "blackjack", maxPlayers: 4, solo: true,
+    rules: "blackjack",                                 // the rules run inside MongoDB
     onEnter(room) {
-      room.host(async ({ type }, { callerId }) =&gt; {           // your rules, in the host's tab
-        if (type === "deal") await room.vault.run([
-          { op: "shuffle", deck: "shoe" },                     // hidden from every browser
-          { op: "draw", deck: "shoe", count: 2, to: `players.${callerId}.cards` },
-          { op: "drawHidden", deck: "shoe", key: "dealerHole" },
-        ]);
-      });
-      room.sync(() =&gt; render(room.state));                     // live, ordered, reconnect-safe
-      dealButton.onclick = () =&gt; room.dispatch({ type: "deal" }); // queued; survives host takeover
+      room.sync(() =&gt; render(room.state));              // live, ordered, reconnect-safe
+      hitButton.onclick = () =&gt; room.act("hit");       // checked + applied in one atomic write
     },
   });
 &lt;/script&gt;</pre>
@@ -316,14 +311,15 @@ mod tests {
     }
 
     #[test]
-    fn starter_referees_exist_and_target_their_mode() {
-        let templates = crate::wasm::builtin_templates();
-        for starter in STARTERS.iter().filter(|s| s.referee.is_some()) {
-            let tpl = templates
-                .iter()
-                .find(|t| Some(t.id) == starter.referee)
-                .unwrap_or_else(|| panic!("{} references a missing template", starter.id));
-            assert_eq!(Some(tpl.suggested_mode), starter.mode, "{}", starter.id);
+    fn starter_rules_are_built_in_and_requested_by_the_page() {
+        for starter in STARTERS.iter().filter(|s| s.rules.is_some()) {
+            let id = starter.rules.unwrap();
+            assert!(crate::rules::builtin(id).is_some(), "{}", starter.id);
+            assert!(
+                starter.html.contains(&format!("const RULES = \"{id}\"")),
+                "{} must ask for its rules",
+                starter.id
+            );
         }
     }
 }

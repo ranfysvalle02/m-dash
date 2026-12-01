@@ -80,12 +80,13 @@
       <p class="sealed" id="sealed"></p>
       <div class="row"><button class="primary" id="again" hidden>Play again</button><button id="leave">Lobby</button></div>
       <p class="status" id="status" aria-live="polite"></p>
-      <p class="muted">Throws are sealed by a WebAssembly referee: nobody, not even devtools, sees yours until both lock in.</p>
+      <p class="muted">Throws are sealed inside MongoDB by the built-in rules: nobody, not even devtools, sees yours until both lock in.</p>
     </section>
   </main>
 
   <script>
-    const MODE = "rps"; // Studio deploys the Sealed RPS referee to this room mode.
+    const MODE = "rps";
+    const RULES = "sealed-rps"; // Built-in rules that run inside MongoDB: nothing to deploy.
     const HANDS = { 1: ["✊", "Rock"], 2: ["✋", "Paper"], 3: ["✌️", "Scissors"] };
 
     const $ = (sel) => document.querySelector(sel);
@@ -100,7 +101,7 @@
 
     async function throwHand(move) {
       try {
-        await room.act({ move });
+        await room.act("throw", { move });
         render();
       } catch (err) {
         if (err.status === 401) return lobby.signOut("Your session expired. Sign in again.");
@@ -123,24 +124,27 @@
 
     function render() {
       const members = room.members || [];
-      const seat = members.findIndex((m) => m.userId === room.myUid);
-      const them = members[seat === 0 ? 1 : 0];
+      const byUid = (uid) => members.find((m) => m.userId === uid);
+      // Seats never shift in rules rooms: if a player leaves, their seat waits empty.
+      const seat = room.mySeat;
+      const them = byUid(room.seats[seat === 0 ? 1 : 0]);
+      const seated = room.seats.filter(Boolean).length;
       const state = room.state || {};
       // The server projects state per viewer: `private` only ever holds *your* entry,
       // and `secret` (both sealed throws) is never sent to any player.
       const mine = Object.values(state.private || {})[0]?.move;
       const done = state.winner > 0;
       const theyLocked = !done && (state.locked || 0) > (mine ? 1 : 0);
-      const abandoned = !done && members.length < 2 && (state.locked || 0) > 0;
-      const waiting = !done && !abandoned && members.length < 2;
+      const abandoned = !done && seated < 2 && (state.locked || 0) > 0;
+      const waiting = !done && !abandoned && seated < 2;
 
-      $("#myName").replaceChildren(tag(members[seat]));
+      $("#myName").replaceChildren(tag(byUid(room.myUid)));
       $("#theirName").replaceChildren(them ? tag(them) : "waiting…");
       $("#myHand").textContent = mine ? HANDS[mine][0] : done ? HANDS[state[`reveal${seat}`]]?.[0] ?? "·" : "·";
       $("#theirHand").textContent = done
         ? HANDS[state[`reveal${seat === 0 ? 1 : 0}`]]?.[0] ?? "·"
         : theyLocked ? "🔒" : "·";
-      renderMoves(!done && !mine && members.length === 2);
+      renderMoves(!done && !mine && seated === 2);
       $("#invite").replaceChildren(...(waiting && room.visibility === "private" ? [mDash.ui.invite(room)] : []));
       $("#again").hidden = !done && !abandoned;
       $("#again").textContent = room.visibility === "private" ? "New private room" : "Play again";
@@ -163,17 +167,13 @@
         title: "Find a match",
         mode: MODE,
         maxPlayers: 2,
+        rules: RULES,
         async onEnter(joined) {
           room = joined;
           $("#game").hidden = false;
           renderMoves(false);
           const stopSync = room.sync(render);
           await stopSync.ready;
-          try {
-            await mDash.rooms.hooks.get(MODE);
-          } catch (err) {
-            if (err.status === 404) say(`No referee on mode "${MODE}" yet. In m-dash Studio → Starter Games, press Play: it deploys the referee for you.`, "warn");
-          }
           return () => {
             stopSync();
             room = null;

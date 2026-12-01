@@ -77,12 +77,13 @@
       <div class="board" id="board"></div>
       <div class="row"><button class="primary" id="again" hidden>Play again</button><button id="leave">Lobby</button></div>
       <p class="status" id="status" aria-live="polite"></p>
-      <p class="muted">Every move is checked by a WebAssembly referee on the server, so nobody can cheat from devtools.</p>
+      <p class="muted">Every move is checked inside MongoDB by the built-in Tic-Tac-Toe rules, so nobody can cheat from devtools. Not even whoever opened the room.</p>
     </section>
   </main>
 
   <script>
-    const MODE = "ttt"; // Studio deploys the Tic-Tac-Toe referee to this room mode.
+    const MODE = "ttt";
+    const RULES = "tic-tac-toe"; // Built-in rules that run inside MongoDB: nothing to deploy.
     const MARKS = ["", "✕", "◯"];
 
     const $ = (sel) => document.querySelector(sel);
@@ -97,7 +98,7 @@
 
     async function play(cell) {
       try {
-        await room.act({ cell }); // the referee checks turn, bounds, and occupancy
+        await room.act("move", { cell }); // MongoDB checks turn, bounds, and occupancy
         render();
       } catch (err) {
         if (err.status === 401) return lobby.signOut("Your session expired. Sign in again.");
@@ -119,16 +120,20 @@
 
     function render() {
       const members = room.members || [];
-      const seat = members.findIndex((m) => m.userId === room.myUid);
+      const byUid = (uid) => members.find((m) => m.userId === uid);
+      // Seats never shift in rules rooms: if a player leaves, their seat waits empty.
+      const seats = room.seats;
+      const seat = room.mySeat;
       const themSeat = seat === 0 ? 1 : 0;
-      const them = members[themSeat];
+      const them = byUid(seats[themSeat]);
+      const seated = seats.filter(Boolean).length;
       const { board = Array(9).fill(0), turn = 0, winner = 0, moves = 0 } = room.state || {};
-      const myTurn = !winner && members.length === 2 && turn === seat;
-      const abandoned = !winner && members.length < 2 && moves > 0;
-      const waiting = !winner && !abandoned && members.length < 2;
+      const myTurn = !winner && seated === 2 && turn === seat;
+      const abandoned = !winner && seated < 2 && moves > 0;
+      const waiting = !winner && !abandoned && seated < 2;
 
       $("#room").textContent = `Room ${room.code}`;
-      $("#you").replaceChildren(tag(members[seat], ` ${MARKS[seat + 1] || ""}`));
+      $("#you").replaceChildren(tag(byUid(room.myUid), ` ${MARKS[seat + 1] || ""}`));
       $("#them").replaceChildren(them ? tag(them, ` ${MARKS[themSeat + 1]}`) : "…");
       renderBoard(board, myTurn);
       $("#invite").replaceChildren(...(waiting && room.visibility === "private" ? [mDash.ui.invite(room)] : []));
@@ -148,17 +153,13 @@
         title: "Find a match",
         mode: MODE,
         maxPlayers: 2,
+        rules: RULES,
         async onEnter(joined) {
           room = joined;
           $("#game").hidden = false;
           renderBoard();
           const stopSync = room.sync(render);
           await stopSync.ready;
-          try {
-            await mDash.rooms.hooks.get(MODE);
-          } catch (err) {
-            if (err.status === 404) say(`No referee on mode "${MODE}" yet. In m-dash Studio → Starter Games, press Play: it deploys the referee for you.`, "warn");
-          }
           return () => {
             stopSync();
             room = null;

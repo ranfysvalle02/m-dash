@@ -11,7 +11,7 @@
 //!
 //! Insert-only collections (`messages`, `signals`, `ephemeral`) are filtered on
 //! `fullDocument` fields, which MongoDB also pushes into the oplog scan for
-//! inserts. Low-volume control collections (`room_hooks`, `profiles`) are
+//! inserts. Low-volume control collections (`room_hooks`, `room_rules`, `profiles`) are
 //! watched by every node, because every node caches what they hold.
 
 use std::{
@@ -33,6 +33,7 @@ pub const MESSAGES: &str = "messages";
 pub const SIGNALS: &str = "signals";
 pub const EPHEMERAL: &str = "ephemeral";
 pub const ROOM_HOOKS: &str = "room_hooks";
+pub const ROOM_RULES: &str = "room_rules";
 pub const PROFILES: &str = "profiles";
 
 const WATCHED_OPS: [&str; 4] = ["insert", "update", "replace", "delete"];
@@ -319,7 +320,7 @@ impl StreamFilter {
         match (self, feed) {
             (Self::All, Feed::Rooms) => branches.push(doc! { "ns.coll": ROOMS }),
             (Self::All, Feed::Activity) => branches.push(doc! {
-                "ns.coll": { "$in": [PRESENCE, SCORES, MESSAGES, SIGNALS, EPHEMERAL, ROOM_HOOKS, PROFILES] }
+                "ns.coll": { "$in": [PRESENCE, SCORES, MESSAGES, SIGNALS, EPHEMERAL, ROOM_HOOKS, ROOM_RULES, PROFILES] }
             }),
             (Self::Interest(apps), Feed::Rooms) => {
                 let mut room_ids = Vec::new();
@@ -336,7 +337,7 @@ impl StreamFilter {
                 }
             }
             (Self::Interest(apps), Feed::Activity) => {
-                branches.push(doc! { "ns.coll": { "$in": [ROOM_HOOKS, PROFILES] } });
+                branches.push(doc! { "ns.coll": { "$in": [ROOM_HOOKS, ROOM_RULES, PROFILES] } });
                 branches.push(doc! {
                     "ns.coll": { "$in": [MESSAGES, SIGNALS, EPHEMERAL] },
                     "operationType": "insert",

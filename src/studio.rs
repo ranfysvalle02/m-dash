@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use crate::{
     config::{AppState, bson_now},
     error::ApiError,
+    rules,
     wasm::{self, SimulateHookReq, UpsertHookReq},
 };
 
@@ -447,6 +448,56 @@ pub(crate) async fn verify_builder_owns_app(
     Ok(())
 }
 
+pub async fn get_studio_app_rules(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if let Err(resp) = verify_builder_owns_app(&state, &headers, &id).await {
+        return Ok(resp);
+    }
+    let list = rules::list_internal(&state, &id).await?;
+    Ok((StatusCode::OK, Json(json!({ "data": list }))))
+}
+
+pub async fn put_studio_app_rules(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, mode)): Path<(String, String)>,
+    Json(req): Json<rules::PutRulesReq>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if let Err(resp) = verify_builder_owns_app(&state, &headers, &id).await {
+        return Ok(resp);
+    }
+    let saved = rules::upsert_internal(&state, &id, &mode, req.rules).await?;
+    Ok((StatusCode::OK, Json(json!({ "data": saved }))))
+}
+
+pub async fn delete_studio_app_rules(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, mode)): Path<(String, String)>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if let Err(resp) = verify_builder_owns_app(&state, &headers, &id).await {
+        return Ok(resp);
+    }
+    let deleted = rules::delete_internal(&state, &id, &mode).await?;
+    Ok((StatusCode::OK, Json(json!({ "deleted": deleted }))))
+}
+
+pub async fn post_studio_simulate_rules(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<rules::SimulateReq>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if let Err(resp) = verify_builder_owns_app(&state, &headers, &id).await {
+        return Ok(resp);
+    }
+    let sim = rules::simulate_internal(&state, &id, req).await?;
+    Ok((StatusCode::OK, Json(json!({ "data": sim }))))
+}
+
 pub async fn get_studio_app_hooks(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -632,7 +683,7 @@ const dash = createDash({{ url: "{mdash_url}", app: "{app_pk}", stash }});
 - **Guests in one line:** `const me = await mDash.auth.guest()` resumes this tab's player or creates a guest and returns their profile (`userId`, `username`, `displayName`, `avatar`). Key game state by `me.userId`; never store identity yourself. `mDash.auth.me()` re-reads it, `mDash.auth.signOut()` ends it.
 - **Two players in one tab:** pages loaded with `?mdash_player=N` (Studio's 👥 2-Player Preview) get a separate player per N. When `mDash.player` is set, call `mDash.auth.guest()` on load instead of showing a sign-in screen.
 - **Show players safely:** `mDash.ui.playerTag(player)` returns an avatar + name element (text, never HTML); `mDash.ui.avatar(player, size)` returns just the image.
-- **Drop-in lobby (recommended):** `const lobby = mDash.ui.lobby(el, {{ title, mode, maxPlayers, writePolicy, initialState, solo, onEnter(room) {{ …start the game…; return cleanup; }} }})` renders sign-in, the profile editor, solo / quick match / private rooms, join-by-code, and invite links, and follows `?room=` invites. Use `lobby.leave()` / `lobby.again()`, and `mDash.ui.invite(room)` for an invite panel in private rooms.
+- **Drop-in lobby (recommended):** `const lobby = mDash.ui.lobby(el, {{ title, mode, maxPlayers, rules, writePolicy, initialState, solo, onEnter(room) {{ …start the game…; return cleanup; }} }})` renders sign-in, the profile editor, solo / quick match / private rooms, join-by-code, and invite links, and follows `?room=` invites. Use `lobby.leave()` / `lobby.again()`, and `mDash.ui.invite(room)` for an invite panel in private rooms.
 
 Real accounts and saves go through `window.mStash`:
 
@@ -650,7 +701,50 @@ Real accounts and saves go through `window.mStash`:
 - `await mDash.boards.me("weekly")` → `{{ entry, rank, totalEntries }}`
 - `await mDash.boards.around("weekly", {{ radius: 5 }})` → `{{ entries }}`
 
-### Rooms, Matchmaking, Blind Vault & Host Authority
+### Game Rules That Run Inside MongoDB (cheat-proof, no game server)
+
+For competitive games, put the rules in a JSON **rulebook**. Every move is one `room.act(...)`; MongoDB checks it and writes the next state in a single atomic update, so no browser (not even whoever opened the room) decides anything.
+
+```js
+// Built-in rulebooks need zero setup: "tic-tac-toe", "sealed-rps", "blackjack", "dice-race".
+mDash.ui.lobby(el, {{
+  mode: "blackjack", maxPlayers: 4, solo: true,
+  rules: "blackjack",
+  onEnter(room) {{
+    const stop = room.sync(() => render(room.state)); // the shoe and hole card never arrive
+    hitBtn.onclick = () => room.act("hit").catch((err) => say(err.message)); // e.g. "Wait for your turn"
+    return stop;
+  }},
+}});
+```
+
+Your own game: deploy a rulebook to a room mode in **m-dash Studio → 📜 Game Rules** (or `PUT /v1/rooms/modes/{{mode}}/rules` with an admin token). Every new room in that mode follows it, and redeploys apply to live rooms immediately.
+
+```json
+{{
+  "seats": 2,
+  "state": {{ "board": [0,0,0,0,0,0,0,0,0], "turn": 0 }},
+  "actions": {{
+    "move": {{
+      "params": {{ "cell": {{ "type": "int", "min": 0, "max": 8 }} }},
+      "require": [
+        {{ "if": {{ "$eq": ["$state.turn", "$$seat"] }}, "else": "Not your turn" }},
+        {{ "if": {{ "$eq": [{{ "$arrayElemAt": ["$state.board", "$$action.cell"] }}, 0] }}, "else": "Taken" }}
+      ],
+      "set": {{
+        "board": {{ "$setAt": ["$state.board", "$$action.cell", {{ "$add": ["$$seat", 1] }}] }},
+        "turn": {{ "$subtract": [1, "$state.turn"] }}
+      }}
+    }}
+  }}
+}}
+```
+
+- Expressions are MongoDB aggregation expressions over `$state` (and `$members`). Variables: `$$me` (uid), `$$seat` (your seat; seats never shift when someone leaves), `$$seats` (uid per seat), `$$players` (filled seats), `$$action` (validated params). In the page, `room.seats` and `room.mySeat` match them. Helpers: `$setAt`, `$setKey`, `$getKey`, `$roll`, `$shuffle` (MongoDB's `$rand`), `$lineWinner`, `$call` (your `define`s). `after` steps run after every action, and an optional `status` expression can mark the room `playing` or `closed`.
+- `state.secret` is never sent to any player; `state.private[uid]` only to that player. Rejected moves throw with the rule's message (`err.code === "rule_rejected"`).
+- In rules rooms, state writes, the vault, and host intents are refused: `room.act` is the only way in.
+
+### Rooms, Matchmaking, Blind Vault & Host Authority (browser-JS games)
 ```js
 // 1. Join/create a room and let `room.sync()` handle subscribe -> snapshot -> resync:
 const room = await mDash.rooms.quickMatch({{
@@ -693,12 +787,12 @@ await room.roll({{ sides: 6, count: 2, to: "dice" }});   // server-side fair dic
 
 - **Server-Blind Vault (`room.vault`, `room.deck`, `room.seal`, `room.roll`):** Decks, face-down hole cards, and sealed picks live in `rooms.vault` on MongoDB and are **never sent to any browser (not even the host)**. Use them for Blackjack, Poker, Sealed RPS, dice, or hidden roles without writing a single line of WASM.
 - **Hidden information:** `state.private[uid]` is delivered only to that player (`room.deck.deal` and `room.seal` write there automatically). In `any` rooms, a player's state write can only change public keys and their own `private[uid]`.
-- **Advanced — Authoritative WASM Room Referees (`writePolicy: "wasm"`):** Only needed when *not even the host player* can be trusted to run turn validation (e.g., public ranked PvP). Configure per-mode hooks in **m-dash Studio → Server Referees (WASM)** and submit moves with `await room.act({{ cell: 4 }})`.
+- **Host trust:** in `host` rooms the host's tab runs the rules, so a host could bend them. When that matters (ranked play with strangers), use a rulebook instead. For logic aggregation expressions can't express, a sandboxed WASM referee (`writePolicy: "wasm"`, **Studio → Advanced: WASM**) also takes moves via `room.act`.
 - **Host-run rules survive the host:** every player calls `room.host(rules)` with the same handler; `room.dispatch(action)` queues the action on the server and resolves with the handler's result. If the host's tab vanishes, the next player becomes host automatically (`room.on("host.changed", ({{ previousHostId }}) => …)` to resume a stalled turn) and works through the queue.
 - **Invite links:** `room.pinInvite()` puts `?room=CODE` in the address bar, `room.inviteUrl()` returns the link to share, and on load `await mDash.rooms.joinInvite()` follows an invite (or returns `null`). `room.leave()` clears it.
-- **Bots vs. language AI:** computer opponents and dealers are plain JS in `room.host(...)` and need no AI service. For words (trivia, judging, NPC lines) use `const {{ text, json }} = await mDash.ai.ask(prompt, {{ system, schema }})`; the model key stays on the server, calls are capped per player and per game, and it can fail with `err.code` `ai_disabled` / `ai_quota`, so always keep a local fallback.
-- Also available: `mDash.rooms.create({{ mode, visibility, maxPlayers, writePolicy, state }})`, `mDash.rooms.join(code)`, `mDash.rooms.list(mode)`, `mDash.rooms.get(code)`, `room.chat("gg!")`, `room.leave()`.
-- Complete single-file examples: m-dash Studio → Starter Games (Blackjack vs AI Dealer, Tic-Tac-Toe, Sealed RPS, Reaction Rush).
+- **Bots vs. language AI:** computer opponents and dealers are rules (the `blackjack` rulebook plays its own dealer) or plain JS in `room.host(...)`, and need no AI service. For words (trivia, judging, NPC lines) use `const {{ text, json }} = await mDash.ai.ask(prompt, {{ system, schema }})`; the model key stays on the server, calls are capped per player and per game, and it can fail with `err.code` `ai_disabled` / `ai_quota`, so always keep a local fallback.
+- Also available: `mDash.rooms.create({{ mode, visibility, maxPlayers, rules, writePolicy, state }})`, `mDash.rooms.join(code)`, `mDash.rooms.list(mode)`, `mDash.rooms.get(code)`, `room.chat("gg!")`, `room.leave()`.
+- Complete single-file examples: m-dash Studio → Starter Games (Blackjack, Tic-Tac-Toe, and Sealed RPS on built-in rules; Reaction Rush on browser JS).
 - Global/lobby chat: `await mDash.chat.send("global", "anyone up for a match?")`, `await mDash.chat.history("global", 50)`.
 - Presence: `await mDash.presence.set("in_game", room.code, {{ map: "vice-bay" }})`.
 - SSE fallback (when WebSockets are blocked): `const feed = await mDash.live(["board:weekly", "global"])`.
