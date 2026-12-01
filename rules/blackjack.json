@@ -331,5 +331,17 @@
         }
       }
     }
-  ]
+  ],
+  "end": {
+    "when": { "$eq": ["$state.phase", "settled"] },
+    "key": "$state.round",
+    "winners": { "$map": {
+      "input": { "$filter": { "input": "$state.seats", "as": "s", "cond": { "$in": ["$$s.outcome", ["win", "blackjack"]] } } },
+      "as": "s", "in": "$$s.uid"
+    } },
+    "players": { "$map": {
+      "input": { "$filter": { "input": "$state.seats", "as": "s", "cond": { "$not": [{ "$in": ["$$s.outcome", [null, "broke"]] }] } } },
+      "as": "s", "in": "$$s.uid"
+    } }
+  }
 }

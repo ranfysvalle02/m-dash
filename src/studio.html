@@ -1473,17 +1473,20 @@ mDash.ui.lobby(document.getElementById("lobby"), {
         }
         const cards = state.starters.map((s) => {
           const mono = (t) => `<code style="font-family:var(--font-mono)">${esc(t)}</code>`;
-          const refereeNote = s.function
-            ? state.functions.some((f) => f.name === s.function)
-              ? `Uses your ${mono(s.function)} function; its ${mono(s.serverBoard)} board only takes times it checked.`
-              : `Play deploys the ${mono(s.function)} function and makes the ${mono(s.serverBoard)} board server-written, so only checked times get on.`
-            : !s.rules
+          const fns = s.functions || [];
+          const missing = fns.filter((n) => !state.functions.some((f) => f.name === n));
+          const fnNote = [
+            s.serverBoard ? `Its ${mono(s.serverBoard)} board only takes times ${mono("submitRun")} checked.` : "",
+            fns.includes("awardXp") ? `${mono("awardXp")} puts XP on players' cards when ${s.rules ? "a game ends" : "they beat their best"}.` : "",
+            missing.length ? `Play deploys ${missing.map(mono).join(" and ")}.` : "",
+          ].filter(Boolean).join(" ");
+          const refereeNote = (!s.rules
             ? "No server rules needed."
             : state.rules.some((r) => r.mode === s.mode)
               ? `Your deployed rules on ${mono(s.mode)} govern these rooms.`
               : state.hooks.some((h) => h.mode === s.mode)
                 ? `A WASM referee still governs ${mono(s.mode)}. Remove it under Advanced: WASM to use the built-in rules.`
-                : `Rules run inside MongoDB (built-in ${mono(s.rules)}). Nothing to deploy.`;
+                : `Rules run inside MongoDB (built-in ${mono(s.rules)}).`) + (fnNote ? ` ${fnNote}` : "");
           return `
             <div class="starter-card">
               <h3>${esc(s.name)}</h3>
@@ -1535,17 +1538,19 @@ mDash.ui.lobby(document.getElementById("lobby"), {
         await ensureStarterFunction(app, starter);
       }
 
-      // Deploys the starter's function from its template unless the game already has
-      // one by that name (yours wins), then makes its leaderboard server-written so
-      // the function is the only way onto it.
+      // Deploys the starter's functions from their templates unless the game already
+      // has one by that name (yours wins), then makes its leaderboard server-written
+      // so the function is the only way onto it.
       async function ensureStarterFunction(app, starter) {
-        if (!starter.function) return;
-        if (!state.functions.some((f) => f.name === starter.function)) {
-          const tpl = state.fnTemplates.find((t) => t.name === starter.function);
-          if (!tpl) throw new Error(`Function template '${starter.function}' is unavailable`);
+        const missing = (starter.functions || []).filter((n) => !state.functions.some((f) => f.name === n));
+        for (const name of missing) {
+          const tpl = state.fnTemplates.find((t) => t.name === name);
+          if (!tpl) throw new Error(`Function template '${name}' is unavailable`);
           await studioApi("PUT", `/v1/studio/apps/${encodeURIComponent(app.id)}/functions/${encodeURIComponent(tpl.name)}`, { source: tpl.source, access: tpl.access });
+        }
+        if (missing.length) {
           await loadInspectorExtras(app.id);
-          toast(`Deployed the ${tpl.name} function for ${starter.name}`);
+          toast(`Deployed ${missing.join(" and ")} for ${starter.name}`);
         }
         if (starter.serverBoard) {
           await studioApi("PUT", `/v1/studio/apps/${encodeURIComponent(app.id)}/boards/${encodeURIComponent(starter.serverBoard)}/writer`, { writer: "server" });
@@ -2154,13 +2159,14 @@ mDash.ui.lobby(document.getElementById("lobby"), {
 
       function renderFunctionsTab() {
         const d = state.fnDraft;
+        const isEventFn = /export\s+const\s+on\s*=/.test(d.source || "");
         const mono = (t) => `<code style="font-family:var(--font-mono);color:var(--mint)">${esc(t)}</code>`;
         const fnCfg = (state.config && state.config.functions) || {};
         const deployed = state.functions.length
           ? state.functions.map((f) => `
               <span class="chip" style="border-color:rgba(0,237,100,0.28)">
                 <strong style="color:var(--mint)">${esc(f.name)}</strong>
-                <span style="color:var(--text-secondary)">· ${f.access === "admin" ? "admins only" : "players"} · ${esc(f.bytes)} B</span>
+                <span style="color:var(--text-secondary)">· ${(f.on || []).length ? `⚡ on ${esc(f.on.join(", "))}` : f.access === "admin" ? "admins only" : "players"} · ${esc(f.bytes)} B</span>
                 <button type="button" data-load-fn="${esc(f.name)}" title="Load into editor" style="color:var(--cyan);font-size:12px">Edit</button>
                 <button type="button" data-delete-fn="${esc(f.name)}" title="Delete function">×</button>
               </span>`).join("")
@@ -2181,7 +2187,7 @@ mDash.ui.lobby(document.getElementById("lobby"), {
         return `
           <div style="display:flex;flex-direction:column;gap:18px">
             <div class="banner banner-info">
-              <span><strong>Server code without a server.</strong> A function is one JavaScript file: ${mono("export default async function ({ user, args, db, rooms, boards, ai, log }) { … }")}. Players call it with ${mono('await mDash.fn("dailyReward")')}; it runs on m-dash with ${mono("user")} already verified, and ${mono("db.collection(\"wallets\")")} is this game's own data in MongoDB (findOne, find, insertOne, updateOne, findOneAndUpdate, deleteOne, …). Use it for rewards, shops, inventories, AI trivia whose answers stay on the server, and checking results before they reach a ${mono('writer: "server"')} leaderboard. Each call gets ${esc(fnCfg.timeoutMs || 2000)} ms, 32 MB, and 50 ctx calls, with no network.</span>
+              <span><strong>Server code without a server.</strong> A function is one JavaScript file: ${mono("export default async function ({ user, args, db, rooms, boards, players, ai, log }) { … }")}. Players call it with ${mono('await mDash.fn("dailyReward")')}; it runs on m-dash with ${mono("user")} already verified, and ${mono("db.collection(\"wallets\")")} is this game's own data in MongoDB (findOne, find, insertOne, updateOne, findOneAndUpdate, deleteOne, …). Add ${mono('export const on = "room.end"')} (or ${mono('"board.best"')}) and it runs by itself when a rules game ends or a player beats their best on a server-written board, like ${mono("awardXp")}, which puts XP on every player's card. Use it for rewards, shops, inventories, XP, AI trivia whose answers stay on the server, and checking results before they reach a ${mono('writer: "server"')} leaderboard. Each call gets ${esc(fnCfg.timeoutMs || 2000)} ms, 32 MB, and 50 ctx calls, with no network.</span>
             </div>
             <div class="card">
               <div class="section-title">
@@ -2200,7 +2206,7 @@ mDash.ui.lobby(document.getElementById("lobby"), {
                 </div>
                 <div style="display:grid;grid-template-columns:1fr 180px;gap:10px">
                   <div class="field" style="margin:0">
-                    <label>Name (what ${mono("mDash.fn(name)")} calls)</label>
+                    <label>Name (what ${mono("mDash.fn(name)")} calls${isEventFn ? "; this one runs on events" : ""})</label>
                     <input class="input" id="fnNameInput" type="text" maxlength="48" value="${esc(d.name)}" placeholder="dailyReward" />
                   </div>
                   <div class="field" style="margin:0">
@@ -2226,13 +2232,15 @@ mDash.ui.lobby(document.getElementById("lobby"), {
                       <button class="btn btn-sm" id="btnRunFnDeployed" title="Run the deployed version">Run deployed</button>
                     </div>
                   </div>
-                  <p class="hint" style="margin:0">Runs as the test player ${mono("studio-test")} against this game's real data, so writes stick.</p>
+                  <p class="hint" style="margin:0">${isEventFn ? "Replays the event below as if it just happened" : `Runs as the test player ${mono("studio-test")}`} against this game's real data, so writes stick.${isEventFn ? ` Put real player ids in ${mono("players")} / ${mono("userId")} to see XP land.` : ""}</p>
                   <div class="field" style="margin:0">
-                    <label>args (JSON)</label>
+                    <label>${isEventFn ? "event (JSON)" : "args (JSON)"}</label>
                     <textarea class="code-editor" id="fnArgsInput" rows="3" spellcheck="false">${esc(d.argsText)}</textarea>
                   </div>
                   <div>${result}</div>
-                  <div class="code-box"><pre>${esc(`// In your game\nconst out = await mDash.fn(${JSON.stringify(d.name || "name")}${d.argsText && d.argsText.trim() !== "null" ? `, ${d.argsText.trim()}` : ""});`)}</pre></div>
+                  <div class="code-box"><pre>${esc(isEventFn
+                    ? "// Nothing to call: m-dash runs it when the event happens,\n// once per event, retrying if it throws."
+                    : `// In your game\nconst out = await mDash.fn(${JSON.stringify(d.name || "name")}${d.argsText && d.argsText.trim() !== "null" ? `, ${d.argsText.trim()}` : ""});`)}</pre></div>
                 </div>
                 <div class="card">
                   <div class="section-title" style="margin:0 0 8px">
@@ -2279,6 +2287,7 @@ mDash.ui.lobby(document.getElementById("lobby"), {
             const f = state.functions.find((x) => x.name === btn.getAttribute("data-load-fn"));
             if (!f) return;
             Object.assign(state.fnDraft, { name: f.name, access: f.access, source: f.source, result: null });
+            if (f.sampleEvent) state.fnDraft.argsText = JSON.stringify(f.sampleEvent, null, 2);
             render();
           };
         });

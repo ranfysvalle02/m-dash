@@ -19,7 +19,7 @@ use crate::{
     config::{AppState, MAX_BOARD_META_BYTES, bson_after, bson_now, now_unix_secs},
     db::sanitize_doc_for_wire,
     error::ApiError,
-    profiles, routing,
+    events, profiles, routing,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -294,6 +294,7 @@ pub async fn post_board_score(
         &state,
         &player.app_id,
         player.is_privileged(),
+        true,
         &player.uid,
         &profile,
         &board,
@@ -304,11 +305,15 @@ pub async fn post_board_score(
 }
 
 /// Records a score as `self_uid`. On `writer: "server"` boards only a privileged
-/// caller may write, and it names the player in `req.user_id`.
+/// caller may write, and it names the player in `req.user_id`. With `emit`, an
+/// improved entry on a server-written board raises `board.best` for the game's
+/// functions that listen.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn submit_score(
     state: &AppState,
     app_id: &str,
     privileged: bool,
+    emit: bool,
     self_uid: &str,
     self_profile: &PlayerProfile,
     board: &str,
@@ -420,37 +425,99 @@ pub(crate) async fn submit_score(
         }
     }
 
-    // Use ReturnDocument::Before to atomically detect whether the score improved
-    let prev_doc = scores
-        .find_one_and_update(filter.clone(), update)
-        .with_options(
-            FindOneAndUpdateOptions::builder()
-                .upsert(true)
-                .return_document(ReturnDocument::Before)
-                .build(),
-        )
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let improved_of = |prev: &Option<Document>, updated: &Document| {
+        let new_score = updated.get_f64("score").unwrap_or(req.score);
+        match prev.as_ref().and_then(|d| d.get_f64("score").ok()) {
+            None => true,
+            Some(old) if cfg.order == "asc" => new_score < old,
+            Some(old) => new_score > old,
+        }
+    };
+    let opts = FindOneAndUpdateOptions::builder()
+        .upsert(true)
+        .return_document(ReturnDocument::Before)
+        .build();
+    // Only scores a function or the server wrote raise board.best: on a client
+    // board any player could post new bests at will.
+    let listeners = if emit && cfg.writer == "server" {
+        events::handlers(state, app_id, events::BOARD_BEST).await?
+    } else {
+        Default::default()
+    };
+    let (prev_doc, updated) = if listeners.is_empty() {
+        // ReturnDocument::Before tells whether the score improved.
+        let prev_doc = scores
+            .find_one_and_update(filter.clone(), update)
+            .with_options(opts)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let updated = scores
+            .find_one(filter)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .ok_or_else(|| ApiError::internal("Failed to read updated score"))?;
+        (prev_doc, updated)
+    } else {
+        // The score and its board.best records commit together.
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let attempt: Result<(Option<Document>, Document), mongodb::error::Error> = async {
+                let mut session = state.db.client().start_session().await?;
+                session.start_transaction().await?;
+                let prev_doc = scores
+                    .find_one_and_update(filter.clone(), update.clone())
+                    .with_options(opts.clone())
+                    .session(&mut session)
+                    .await?;
+                let updated = scores
+                    .find_one(filter.clone())
+                    .session(&mut session)
+                    .await?
+                    .unwrap_or_default();
+                if improved_of(&prev_doc, &updated) {
+                    let at = updated
+                        .get_datetime("updatedAt")
+                        .map(|d| d.timestamp_millis())
+                        .unwrap_or_default();
+                    let new_score = updated.get_f64("score").unwrap_or(req.score);
+                    let event = doc! {
+                        "board": board,
+                        "period": &period,
+                        "userId": &target_uid,
+                        "username": &target_username,
+                        "displayName": &target_display,
+                        "avatar": &target_avatar,
+                        "score": new_score,
+                        "previous": prev_doc.as_ref().and_then(|d| d.get_f64("score").ok()),
+                    };
+                    let key = format!("{board}:{period}:{target_uid}:{at}:{new_score}");
+                    let records =
+                        events::records(app_id, events::BOARD_BEST, &key, &listeners, event);
+                    events::queue(state, &mut session, records).await?;
+                }
+                events::commit(&mut session).await?;
+                Ok((prev_doc, updated))
+            }
+            .await;
+            match attempt {
+                Err(e) if events::is_transient(&e) && tries < 4 => continue,
+                Err(e) => return Err(ApiError::internal(e.to_string())),
+                Ok(done) => {
+                    events::wake(state);
+                    break done;
+                }
+            }
+        }
+    };
 
-    let updated = scores
-        .find_one(filter)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .ok_or_else(|| ApiError::internal("Failed to read updated score"))?;
-
-    let prev_score = prev_doc.and_then(|d| d.get_f64("score").ok());
+    let improved = improved_of(&prev_doc, &updated);
     let new_score = updated.get_f64("score").unwrap_or(req.score);
     let updated_at = updated.get_datetime("updatedAt").copied().unwrap_or(now);
     let rank = compute_rank(
         &scores, app_id, board, &period, &cfg.order, new_score, updated_at,
     )
     .await?;
-
-    let improved = match prev_score {
-        None => true,
-        Some(old) if cfg.order == "asc" => new_score < old,
-        Some(old) => new_score > old,
-    };
 
     Ok(json!({
         "entry": sanitize_doc_for_wire(&updated),

@@ -38,6 +38,7 @@ use crate::{
     auth::{AuthedUser, VerifiedPlayer},
     config::{AppState, MAX_ROOM_PLAYERS, MAX_ROOM_STATE_BYTES, bson_after, bson_now},
     error::ApiError,
+    events,
     projection::project_state,
     rooms::room_state_for_viewer,
     routing, wasm,
@@ -75,7 +76,20 @@ pub struct Rulebook {
     /// Evaluated after every accepted move: "open", "playing", or "closed" sets
     /// the room status; anything else leaves it alone.
     pub status: Option<Bson>,
+    /// When the game (or a round) is over, and who won: raises `room.end`.
+    pub end: Option<EndSpec>,
     pub source: Value,
+}
+
+/// The rulebook's `end`: `when` is true once the game or round is over; `key`
+/// tells one round from the next (default: one end per game); `winners` and
+/// `players` are uid lists (default: no winners, every seated player).
+#[derive(Clone, Debug)]
+pub struct EndSpec {
+    pub when: Bson,
+    pub key: Option<Bson>,
+    pub winners: Option<Bson>,
+    pub players: Option<Bson>,
 }
 
 #[derive(Clone, Debug)]
@@ -696,10 +710,18 @@ pub fn compile(source: &Value) -> Result<Rulebook, String> {
     for k in top.keys() {
         if !matches!(
             k.as_str(),
-            "name" | "description" | "seats" | "state" | "define" | "actions" | "after" | "status"
+            "name"
+                | "description"
+                | "seats"
+                | "state"
+                | "define"
+                | "actions"
+                | "after"
+                | "status"
+                | "end"
         ) {
             return Err(format!(
-                "Unknown top-level key '{k}' (expected name, description, seats, state, define, actions, after, status)"
+                "Unknown top-level key '{k}' (expected name, description, seats, state, define, actions, after, status, end)"
             ));
         }
     }
@@ -799,6 +821,30 @@ pub fn compile(source: &Value) -> Result<Rulebook, String> {
         .get("status")
         .map(|v| ex.expand(v, 0).map_err(|e| format!("status: {e}")))
         .transpose()?;
+    let end = match top.get("end") {
+        None => None,
+        Some(Value::Object(spec)) => {
+            for k in spec.keys() {
+                if !matches!(k.as_str(), "when" | "key" | "winners" | "players") {
+                    return Err(format!(
+                        "end: unknown key '{k}' (expected when, key, winners, players)"
+                    ));
+                }
+            }
+            let mut field = |name: &str| {
+                spec.get(name)
+                    .map(|v| ex.expand(v, 0).map_err(|e| format!("end.{name}: {e}")))
+                    .transpose()
+            };
+            Some(EndSpec {
+                when: field("when")?.ok_or("end needs a \"when\" expression")?,
+                key: field("key")?,
+                winners: field("winners")?,
+                players: field("players")?,
+            })
+        }
+        Some(_) => return Err("end must be an object: { when, key, winners, players }".into()),
+    };
 
     let actions_src = top
         .get("actions")
@@ -915,6 +961,7 @@ pub fn compile(source: &Value) -> Result<Rulebook, String> {
         state,
         actions,
         status,
+        end,
         source: source.clone(),
     })
 }
@@ -1021,11 +1068,33 @@ impl Rulebook {
             Some(expr) => self.bind(expr, b),
             None => Bson::String("$status".into()),
         };
+        let ended = match &self.end {
+            None => Bson::Null,
+            Some(end) => {
+                let seated = Bson::Document(doc! { "$filter": {
+                    "input": "$$seats", "as": "md_s", "cond": { "$ne": ["$$md_s", null] },
+                } });
+                let pick = |e: &Option<Bson>, default: Bson| match e {
+                    Some(x) => self.bind(x, b),
+                    None => self.bind(&default, b),
+                };
+                Bson::Document(doc! { "$cond": [
+                    { "$toBool": self.bind(&end.when, b) },
+                    {
+                        "key": pick(&end.key, Bson::Boolean(true)),
+                        "winners": pick(&end.winners, Bson::Array(vec![])),
+                        "players": pick(&end.players, seated),
+                    },
+                    null,
+                ] })
+            }
+        };
         stages.push(doc! { "$set": {
             "__rulesOver": {
                 "$gt": [{ "$bsonSize": { "$ifNull": ["$state", { "$literal": {} }] } }, MAX_ROOM_STATE_BYTES as i64]
             },
             "__rulesStatus": status,
+            "__rulesEnd": ended,
         } });
         let next_status = doc! { "$cond": [
             { "$and": [
@@ -1042,8 +1111,10 @@ impl Rulebook {
             "lastUpdatedBy": { "$literal": &b.me },
             "updatedAt": now,
             "expiresAt": { "$cond": [{ "$eq": [next_status, "closed"] }, closed_expires, expires] },
+            "rulesEnd": { "$cond": ["$__rulesOver", { "$ifNull": ["$rulesEnd", null] }, "$__rulesEnd"] },
         } });
-        stages.push(doc! { "$unset": ["__rulesPrev", "__rulesOver", "__rulesStatus"] });
+        stages
+            .push(doc! { "$unset": ["__rulesPrev", "__rulesOver", "__rulesStatus", "__rulesEnd"] });
         stages
     }
 
@@ -1339,15 +1410,59 @@ pub async fn try_apply(
         bson_after(state.cfg.room_ttl),
         bson_after(Duration::from_secs(60)),
     );
-    let updated = rooms
-        .find_one_and_update(filter, pipeline)
-        .with_options(
-            FindOneAndUpdateOptions::builder()
-                .return_document(ReturnDocument::After)
-                .build(),
-        )
-        .await
-        .map_err(|e| rule_error(&name, e))?;
+    let opts = FindOneAndUpdateOptions::builder()
+        .return_document(ReturnDocument::After)
+        .build();
+    let listeners = match &book.end {
+        Some(_) => events::handlers(state, &player.app_id, events::ROOM_END).await?,
+        None => Default::default(),
+    };
+    let updated = if listeners.is_empty() {
+        rooms
+            .find_one_and_update(filter, pipeline)
+            .with_options(opts)
+            .await
+            .map_err(|e| rule_error(&name, e))?
+    } else {
+        // The move and its room.end records commit together, so an ended game
+        // always reaches its functions, and a failed move never does.
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let attempt: Result<Option<Document>, mongodb::error::Error> = async {
+                let mut session = state.db.client().start_session().await?;
+                session.start_transaction().await?;
+                let saved = rooms
+                    .find_one_and_update(filter.clone(), pipeline.clone())
+                    .with_options(opts.clone())
+                    .session(&mut session)
+                    .await?;
+                let Some(saved) = saved else {
+                    session.abort_transaction().await?;
+                    return Ok(None);
+                };
+                if let Some(event) = ended_event(room, &saved, code) {
+                    let (key, event) = event;
+                    let records =
+                        events::records(&player.app_id, events::ROOM_END, &key, &listeners, event);
+                    events::queue(state, &mut session, records).await?;
+                }
+                events::commit(&mut session).await?;
+                Ok(Some(saved))
+            }
+            .await;
+            match attempt {
+                Err(e) if events::is_transient(&e) && tries < 4 => continue,
+                Err(e) => return Err(rule_error(&name, e)),
+                Ok(saved) => {
+                    if saved.is_some() {
+                        events::wake(state);
+                    }
+                    break saved;
+                }
+            }
+        }
+    };
 
     if let Some(saved) = updated {
         let saved_version = saved.get_i64("stateVersion").unwrap_or(version);
@@ -1405,6 +1520,71 @@ pub async fn try_apply(
             .with_data(json!({ "action": name, "rule": failed })));
     }
     Ok(None)
+}
+
+/// The `room.end` event a move raised, if its `end.key` changed from the
+/// room's previous one (a game ending, or a new round settling), with the
+/// event's unique key.
+fn ended_event(before: &Document, after: &Document, code: &str) -> Option<(String, Document)> {
+    let end = after.get_document("rulesEnd").ok()?;
+    let previous = before
+        .get_document("rulesEnd")
+        .ok()
+        .and_then(|d| d.get("key"));
+    if previous.is_some() && previous == end.get("key") {
+        return None;
+    }
+    let uids = |field: &str| -> Vec<Bson> {
+        end.get_array(field)
+            .map(|a| {
+                a.iter()
+                    .filter(|v| matches!(v, Bson::String(_)))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let created = after
+        .get_datetime("createdAt")
+        .map(|d| d.timestamp_millis())
+        .unwrap_or_default();
+    let version = after.get_i64("stateVersion").unwrap_or_default();
+    let members: Vec<Bson> = after
+        .get_array("members")
+        .map(|a| {
+            a.iter()
+                .filter_map(Bson::as_document)
+                .map(|m| {
+                    let mut out = Document::new();
+                    for k in ["userId", "username", "displayName", "avatar"] {
+                        if let Some(v) = m.get(k) {
+                            out.insert(k, v.clone());
+                        }
+                    }
+                    Bson::Document(out)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let room = doc! {
+        "code": code,
+        "mode": after.get_str("mode").unwrap_or_default(),
+        "rules": after.get("rules").cloned().unwrap_or(Bson::Null),
+        "state": after.get("state").cloned().unwrap_or(Bson::Null),
+        "seats": after.get("rulesSeats").cloned().unwrap_or(Bson::Array(vec![])),
+        "members": members,
+        "stateVersion": version,
+        "createdAt": after.get("createdAt").cloned().unwrap_or(Bson::Null),
+    };
+    Some((
+        format!("{code}:{created}:{version}"),
+        doc! {
+            "key": end.get("key").cloned().unwrap_or(Bson::Null),
+            "room": room,
+            "players": uids("players"),
+            "winners": uids("winners"),
+        },
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1789,6 +1969,27 @@ mod tests {
         assert!(err.contains("$setAt"), "{err}");
         let err = book(json!({ "action": {} })).unwrap_err();
         assert!(err.contains("Unknown top-level key"), "{err}");
+    }
+
+    #[test]
+    fn end_needs_when_and_gets_the_same_checks_as_moves() {
+        let go = json!({ "go": { "set": { "x": 1 } } });
+        let err = book(json!({ "actions": go, "end": { "winners": [] } })).unwrap_err();
+        assert!(err.contains("when"), "{err}");
+        let err = book(json!({ "actions": go, "end": { "when": true, "loser": 1 } })).unwrap_err();
+        assert!(err.contains("unknown key 'loser'"), "{err}");
+        let err = book(json!({
+            "actions": go,
+            "end": { "when": { "$function": { "body": "1" } } },
+        }))
+        .unwrap_err();
+        assert!(err.contains("JavaScript"), "{err}");
+        for id in builtin_ids() {
+            assert!(
+                builtin(id).unwrap().end.is_some(),
+                "{id} declares when it ends"
+            );
+        }
     }
 
     #[test]

@@ -404,6 +404,18 @@ pub(crate) async fn take_daily_quota(
     }
 }
 
+/// Returns one use taken with `take_daily_quota` (work that never ran).
+pub(crate) async fn give_back_daily_quota(state: &AppState, key: &str) {
+    let coll: Collection<Document> = state.db.collection("vibe_usage");
+    let id = format!("{key}:{}", now_unix_secs() / 86_400);
+    let _ = coll
+        .update_one(
+            doc! { "_id": &id, "count": { "$gt": 0_i64 } },
+            doc! { "$inc": { "count": -1_i64 } },
+        )
+        .await;
+}
+
 fn quota_exhausted(cap: u32) -> ApiError {
     ApiError::new(
         StatusCode::TOO_MANY_REQUESTS,

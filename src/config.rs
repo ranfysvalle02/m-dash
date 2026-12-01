@@ -423,6 +423,11 @@ pub struct AppState {
     pub wasm: Arc<WasmRuntime>,
     /// Caps server function calls running at once (each holds a blocking thread).
     pub fn_permits: Arc<tokio::sync::Semaphore>,
+    /// Wakes this node's event worker when a move or score queues events.
+    pub fn_wake: Arc<tokio::sync::Notify>,
+    /// `(appId, event)` → the functions listening, briefly cached so a move
+    /// doesn't query `functions` every time. Deploys clear it on this node.
+    pub fn_listeners: Cache<(String, String), Arc<Vec<String>>>,
     /// Deployed MongoDB rulebooks by `(appId, mode)`, kept fresh by the change stream.
     pub rules: Arc<crate::rules::RulesCache>,
     pub limiter: Arc<RateLimiter>,

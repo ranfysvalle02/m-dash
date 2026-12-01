@@ -973,7 +973,12 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
 .mdash-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
 .mdash-join{display:flex;gap:8px}.mdash-join input{text-transform:uppercase;letter-spacing:.2em}
 .mdash-status{min-height:22px;color:var(--m);font-size:14px}.mdash-status[data-tone=bad]{color:#ff6b8b}.mdash-status[data-tone=good]{color:var(--a)}
-.mdash-chip{display:inline-flex;align-items:center;gap:8px;padding:4px 12px 4px 4px!important;border-radius:999px!important;font-size:13px;background:var(--p,rgba(255,255,255,.05))}
+.mdash-chip{position:relative;display:inline-flex;align-items:center;gap:8px;padding:4px 12px 4px 4px!important;border-radius:999px!important;font-size:13px;background:var(--p,rgba(255,255,255,.05))}
+.mdash-lv{font-size:11px;font-weight:700;padding:1px 7px;border-radius:999px;color:#06120b;background:linear-gradient(135deg,var(--a,#00ed64),var(--b,#22d3ee))}
+.mdash-xp-pop{position:absolute;left:50%;top:-6px;transform:translate(-50%,0);font-size:12px;font-weight:800;color:var(--a,#00ed64);pointer-events:none;animation:mdash-xp 1.8s ease-out forwards;white-space:nowrap}
+@keyframes mdash-xp{0%{opacity:0;transform:translate(-50%,4px)}15%{opacity:1}100%{opacity:0;transform:translate(-50%,-22px)}}
+.mdash-xp-toast{position:fixed;right:16px;bottom:16px;z-index:2147483000;padding:10px 16px;border-radius:999px;font:800 14px/1.2 system-ui,sans-serif;color:#06120b;background:linear-gradient(135deg,var(--mdash-accent,#00ed64),var(--mdash-accent-2,#22d3ee));box-shadow:0 8px 30px rgba(0,0,0,.4);pointer-events:none;animation:mdash-toast 2.6s ease-out forwards}
+@keyframes mdash-toast{0%{opacity:0;transform:translateY(12px)}10%,80%{opacity:1;transform:none}100%{opacity:0;transform:translateY(-6px)}}
 .mdash-link{border:0!important;padding:0!important;background:none!important;color:var(--m)!important;text-decoration:underline;font-size:13px}
 .mdash-invite{display:grid;gap:8px;padding:12px;border:1px dashed var(--l,rgba(255,255,255,.15));border-radius:14px;font-size:13px}
 .mdash-invite .mdash-row{flex-wrap:nowrap}.mdash-invite input{font-size:13px}
@@ -990,9 +995,31 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
     injectStyles();
     const button = el("button", { type: "button", class: "mdash-chip", hidden: true, "aria-label": "Edit your profile" });
     let card = null;
+    let following = false;
     const draw = () => {
-      button.replaceChildren(...(card ? [avatarNode(card, 22), card.displayName || card.username] : []));
+      const level = card && card.level ? el("span", { class: "mdash-lv", title: `${card.xp || 0} XP` }, `Lv ${card.level}`) : null;
+      button.replaceChildren(...(card ? [avatarNode(card, 22), card.displayName || card.username, level].filter(Boolean) : []));
       button.hidden = !card;
+    };
+    // XP that a game's server function awards shows up live, with a "+N XP" pop.
+    const follow = () => {
+      if (following || !card) return;
+      following = true;
+      api.profile.watch((next) => {
+        if (!card || next.userId !== card.userId) return;
+        const gained = (next.xp || 0) - (card.xp || 0);
+        const leveled = (next.level || 1) > (card.level || 1);
+        card = { ...card, ...next };
+        draw();
+        if (gained > 0) {
+          // On the chip when it's on screen (the lobby), else a corner toast (mid-game).
+          const onChip = button.isConnected && button.getClientRects().length > 0;
+          const pop = el("span", { class: onChip ? "mdash-xp-pop" : "mdash-xp-toast", role: "status" },
+            leveled ? `+${gained} XP · Level ${next.level}!` : `+${gained} XP`);
+          (onChip ? button : globalThis.document.body).append(pop);
+          setTimeout(() => pop.remove(), onChip ? 1800 : 2600);
+        }
+      }).catch(() => { following = false; });
     };
     button.refresh = async () => {
       try {
@@ -1001,6 +1028,7 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
         card = null;
       }
       draw();
+      follow();
       return card;
     };
     button.addEventListener("click", () => {
@@ -1629,6 +1657,10 @@ export interface PlayerProfile {
   displayName: string;
   avatar: AvatarId;
   bio?: string;
+  /** XP a server function gave this player (`players.addXp`); players can't set it. */
+  xp?: number;
+  /** 1 + floor(sqrt(xp / 50)): level 2 at 50 XP, 3 at 200, 4 at 450. */
+  level?: number;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -2097,7 +2129,8 @@ export interface DashClient {
   /**
    * Calls a server function (Studio → ⚡ Functions) and resolves with its return value.
    * Rejects with err.code set to the function's own code (e.code = "…"), or
-   * "fn_error", "fn_timeout", "fn_limit", "fn_not_found", "fn_quota", "fn_busy".
+   * "fn_error", "fn_timeout", "fn_limit", "fn_not_found", "fn_quota", "fn_busy", or
+   * "fn_event_only" (the function exports `on` and runs by itself on game events).
    */
   fn<TResult = unknown, TArgs = unknown>(name: string, args?: TArgs): Promise<TResult>;
   /** Server-proxied generative AI for language features (trivia, judges, NPCs). Bots and dealers belong in rules (`room.act`) or `room.host`. */

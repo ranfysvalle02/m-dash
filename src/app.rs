@@ -166,6 +166,11 @@ pub async fn init_state(
         wasm: Arc::new(WasmRuntime::with_concurrency(cfg.wasm_concurrency)?),
         rules: Default::default(),
         fn_permits: Arc::new(tokio::sync::Semaphore::new(cfg.fn_concurrency)),
+        fn_wake: Default::default(),
+        fn_listeners: Cache::builder()
+            .time_to_live(Duration::from_secs(2))
+            .max_capacity(20_000)
+            .build(),
         limiter: Arc::new(RateLimiter::new()),
         metrics: Arc::new(Metrics::new()),
         stream_healthy: Arc::new(Default::default()),

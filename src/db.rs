@@ -205,6 +205,33 @@ pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
                 .build(),
         )
         .await?;
+    db.collection::<Document>(crate::functions::FUNCTIONS)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "appId": 1, "on": 1 })
+                .build(),
+        )
+        .await?;
+    // Queued event runs: workers claim the oldest due record; finished ones are
+    // deleted, and the TTL only sweeps records for deleted games.
+    let queued = db.collection::<Document>(crate::events::EVENTS);
+    queued
+        .create_index(IndexModel::builder().keys(doc! { "due": 1 }).build())
+        .await?;
+    for coll in [crate::events::EVENTS, crate::functions::ONCE] {
+        db.collection::<Document>(coll)
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! { "expiresAt": 1 })
+                    .options(
+                        IndexOptions::builder()
+                            .expire_after(std::time::Duration::from_secs(0))
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await?;
+    }
     let logs = db.collection::<Document>(crate::functions::LOGS);
     logs.create_index(
         IndexModel::builder()

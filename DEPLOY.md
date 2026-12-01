@@ -83,7 +83,7 @@ Why `*.play.m-dash.dev` and not `*.m-dash.dev`: the sites zone serves hosted gam
 
 - **Network access:** allow Render's outbound IPs (service → **Connect → Outbound**) or `0.0.0.0/0`.
 - **User role:** `readWrite` **and** `dbAdmin` on `m_dash`, or `atlasAdmin`. At startup m-dash creates indexes and runs `collMod` on `rooms` (to enable change-stream pre- and post-images) and on `fn_data` (to add the document-size validator for server functions). `readWrite` alone can't, and the process exits with `fatal: …` before it listens.
-- **Version:** 6.0 or newer (change-stream pre- and post-images; game rules use `$sortArray` and `$documents`); 8 recommended, and CI tests on 8.
+- **Version:** 6.0 or newer (change-stream pre- and post-images; game rules use `$sortArray` and `$documents`); 8 recommended, and CI tests on 8. Event functions (`export const on = "room.end"`) commit a move and its queued event in one multi-document transaction, which every Atlas cluster (a replica set) supports.
 
 There are no migrations to run: indexes, TTLs, and collection options are created idempotently on every boot.
 

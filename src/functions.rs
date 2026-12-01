@@ -9,6 +9,9 @@
 //! own slice of one shared collection (`fn_data`), adding the game id to every
 //! filter itself. Calls are budgeted (wall time, database operations, result size)
 //! and every invocation is logged for Studio.
+//!
+//! A function that exports `on` (for example `export const on = "room.end"`) runs
+//! when that event happens instead of when a player calls it; see `events.rs`.
 
 use std::{
     cell::{Cell, RefCell},
@@ -37,7 +40,7 @@ use crate::{
     avatars, boards,
     config::{AppState, bson_after, bson_now},
     error::ApiError,
-    profiles, routing,
+    events, profiles, routing,
     rules::json_to_bson,
     vibe::take_daily_quota,
 };
@@ -67,6 +70,10 @@ const DEPLOY_CHECK_TIME: Duration = Duration::from_secs(1);
 /// total. Time spent waiting on the model doesn't count against `fn_timeout`.
 const MAX_AI_CALLS: u32 = 2;
 const MAX_AI_WAIT: Duration = Duration::from_secs(30);
+/// XP a single `players.addXp` call can award.
+const MAX_XP_PER_CALL: i64 = 1000;
+/// Remembers which event already paid which player, so retries don't pay twice.
+pub const ONCE: &str = "fn_once";
 
 /// Operators that would run code or escape the document being matched.
 const FORBIDDEN_OPS: [&str; 6] = [
@@ -127,9 +134,16 @@ pub const TEMPLATES: &[(&str, &str, &str, &str, &str)] = &[
     (
         "payWinner",
         "player",
-        "Read a finished rules room and pay its winner exactly once",
-        r#"{ "code": "ABCDE" }"#,
+        "Runs on room.end: pays the winners of every finished rules game, once",
+        r#"{ "type": "room.end", "id": "room.end:sample", "room": { "code": "ABCDE", "rules": "tic-tac-toe" }, "players": [], "winners": [] }"#,
         include_str!("../functions/pay-winner.js"),
+    ),
+    (
+        "awardXp",
+        "player",
+        "Runs on room.end and board.best: XP on every player's card, in every game",
+        r#"{ "type": "room.end", "id": "room.end:sample", "room": { "code": "ABCDE", "rules": "tic-tac-toe" }, "players": [], "winners": [] }"#,
+        include_str!("../functions/award-xp.js"),
     ),
 ];
 
@@ -180,14 +194,19 @@ const PRELUDE: &str = r#"
   const log = (...parts) => writeLog(parts.map(text).join(" "));
   globalThis.console = Object.freeze({ log, info: log, warn: log, error: log, debug: log });
   globalThis.__mdash_run = async (fn, input) => {
-    const { user, args, game } = JSON.parse(input);
+    const { user, args, game, event } = JSON.parse(input);
     const ctx = Object.freeze({
       user,
       args,
       game,
+      event,
       log,
       db: Object.freeze({ collection }),
       rooms: Object.freeze({ get: (code) => call("rooms.get", { code: String(code ?? "") }) }),
+      players: Object.freeze({
+        get: (userId) => call("players.get", { userId }),
+        addXp: (userId, amount) => call("players.addXp", { userId, amount }),
+      }),
       ai: Object.freeze({
         ask: (prompt, opts = {}) => call("ai.ask", { ...opts, prompt }),
       }),
@@ -502,6 +521,18 @@ impl Caller {
         }
     }
 
+    /// The caller for a function an event started: no player, game-level trust.
+    pub fn event(kind: &str) -> Self {
+        Self {
+            uid: format!("event:{kind}"),
+            username: "event".into(),
+            display_name: "Event".into(),
+            avatar: avatars::default_for("event"),
+            admin: true,
+            via: "event",
+        }
+    }
+
     fn profile(&self) -> PlayerProfile {
         PlayerProfile {
             username: self.username.clone(),
@@ -564,6 +595,12 @@ struct Host {
     state: AppState,
     app_id: String,
     caller: Caller,
+    /// Set when an event started this call (`{eventId}:{function}`): XP this run
+    /// awards is recorded under it, so a retried event pays each award once.
+    once_scope: Option<String>,
+    /// How many `players.addXp` calls this run made per player, so every award in
+    /// a run has its own once-key and a retry, making the same calls, matches them.
+    xp_calls: std::sync::Mutex<std::collections::HashMap<String, u32>>,
 }
 
 impl Host {
@@ -617,6 +654,8 @@ impl Host {
             "rooms.get" => self.room(&req).await,
             "boards.submit" => self.submit_score(&req).await,
             "ai.ask" => self.ask_ai(req).await,
+            "players.get" => self.player_card(&req).await,
+            "players.addXp" => self.add_xp(&req).await,
             _ => self.collection_op(&op, &req).await,
         }
     }
@@ -811,6 +850,109 @@ impl Host {
         }))
     }
 
+    fn target_player(&self, req: &Value, what: &str) -> Result<String, HostError> {
+        req.get("userId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| !u.is_empty() && u.len() <= 128)
+            .map(str::to_string)
+            .ok_or_else(|| bad(format!("{what} takes a player's userId")))
+    }
+
+    /// A player's card in this game (name, avatar, xp, level), or null.
+    async fn player_card(&self, req: &Value) -> Result<Value, HostError> {
+        let uid = self.target_player(req, "players.get(userId)")?;
+        Ok(profiles::card(&self.state, &self.app_id, &uid)
+            .await
+            .map_err(mongo_err)?
+            .unwrap_or(Value::Null))
+    }
+
+    /// Adds XP to a player's card; their level follows. Everyone watching the
+    /// game's profiles (the drop-in profile chip does) sees it live.
+    async fn add_xp(&self, req: &Value) -> Result<Value, HostError> {
+        let uid = self.target_player(req, "players.addXp(userId, amount)")?;
+        let amount = req
+            .get("amount")
+            .and_then(Value::as_f64)
+            .filter(|a| a.fract() == 0.0 && *a >= 1.0 && *a <= MAX_XP_PER_CALL as f64)
+            .ok_or_else(|| {
+                bad(format!(
+                    "XP must be a whole number from 1 to {MAX_XP_PER_CALL}"
+                ))
+            })? as i64;
+        let no_player = || host_err("no_player", format!("No player '{uid}' in this game"));
+        let Some(scope) = &self.once_scope else {
+            let (xp, level, before) =
+                profiles::add_xp(&self.state, &self.app_id, &uid, amount, None)
+                    .await
+                    .map_err(mongo_err)?
+                    .ok_or_else(no_player)?;
+            return Ok(json!({
+                "userId": uid, "xp": xp, "level": level, "gained": amount, "leveledUp": level > before,
+            }));
+        };
+        let n = {
+            let mut calls = self.xp_calls.lock().unwrap_or_else(|e| e.into_inner());
+            let count = calls.entry(uid.clone()).or_insert(0);
+            *count += 1;
+            *count
+        };
+        let marker = format!("{}:{scope}:xp:{uid}:{n}", self.app_id);
+        // The once-marker and the XP commit together: a retry either finds both
+        // (and pays nothing) or neither (and pays).
+        let mut tries = 0;
+        let (xp, level, before) = loop {
+            tries += 1;
+            let attempt: Result<Option<(i64, i64, i64)>, mongodb::error::Error> = async {
+                let mut session = self.state.db.client().start_session().await?;
+                session.start_transaction().await?;
+                self.state
+                    .db
+                    .collection::<Document>(ONCE)
+                    .insert_one(doc! {
+                        "_id": &marker,
+                        "expiresAt": bson_after(Duration::from_secs(3 * 86_400)),
+                    })
+                    .session(&mut session)
+                    .await?;
+                let paid =
+                    profiles::add_xp(&self.state, &self.app_id, &uid, amount, Some(&mut session))
+                        .await?;
+                if paid.is_none() {
+                    session.abort_transaction().await?;
+                    return Ok(None);
+                }
+                events::commit(&mut session).await?;
+                Ok(paid)
+            }
+            .await;
+            match attempt {
+                Err(e) if events::is_transient(&e) && tries < 4 => continue,
+                Err(e) => {
+                    let e = mongo_err(e);
+                    if e.code != "duplicate_key" {
+                        return Err(e);
+                    }
+                    // An earlier try of this event already paid this award.
+                    let card = profiles::card(&self.state, &self.app_id, &uid)
+                        .await
+                        .map_err(mongo_err)?
+                        .unwrap_or(Value::Null);
+                    return Ok(json!({
+                        "userId": uid, "xp": card["xp"], "level": card["level"],
+                        "gained": 0, "leveledUp": false, "repeat": true,
+                    }));
+                }
+                Ok(None) => return Err(no_player()),
+                Ok(Some(paid)) => break paid,
+            }
+        };
+        Ok(json!({
+            "userId": uid, "xp": xp, "level": level, "gained": amount, "leveledUp": level > before,
+        }))
+    }
+
     /// A model call billed to this game and the calling player, like `mDash.ai.ask`.
     async fn ask_ai(&self, mut req: Value) -> Result<Value, HostError> {
         if let Some(obj) = req.as_object_mut() {
@@ -844,9 +986,9 @@ impl Host {
             .ok_or_else(|| bad("Score must be a number"))?;
         let target = match req.get("for").and_then(Value::as_str) {
             Some(uid) if !uid.trim().is_empty() => uid.trim().to_string(),
-            _ if self.caller.via == "studio" => {
+            _ if matches!(self.caller.via, "studio" | "event") => {
                 return Err(bad(
-                    "Studio test runs have no player: pass { for: userId } to boards.submit",
+                    "This call has no player: pass { for: userId } to boards.submit",
                 ));
             }
             _ => self.caller.uid.clone(),
@@ -863,10 +1005,12 @@ impl Host {
                 avatar: card.avatar,
             }
         };
+        // Scores posted by an event's function raise no events of their own.
         let out = boards::submit_score(
             &self.state,
             &self.app_id,
             true,
+            self.caller.via != "event",
             &target,
             &profile,
             board,
@@ -910,6 +1054,18 @@ pub struct Outcome {
     pub logs: Vec<String>,
     pub ops: u32,
     pub ms: u64,
+}
+
+impl Outcome {
+    /// A call that was refused before it ran.
+    pub fn failed(f: Failure) -> Self {
+        Self {
+            result: Err(f),
+            logs: Vec::new(),
+            ops: 0,
+            ms: 0,
+        }
+    }
 }
 
 /// What `ctx.db` and friends call into; `None` while not armed (module top level).
@@ -1040,7 +1196,17 @@ fn run_js_inner(
             )
         })?;
         if !run_host {
-            return Ok(Value::Null);
+            let on: Option<rquickjs::Value> = module.get("on").catch(&ctx).map_err(failed)?;
+            let on = match on {
+                None => Value::Null,
+                Some(v) if v.is_undefined() => Value::Null,
+                Some(v) => match ctx.json_stringify(v).catch(&ctx).map_err(failed)? {
+                    Some(text) => serde_json::from_str(&text.to_string().map_err(internal)?)
+                        .unwrap_or(Value::Null),
+                    None => Value::Null,
+                },
+            };
+            return Ok(on);
         }
 
         armed.set(true);
@@ -1061,8 +1227,9 @@ fn run_js_inner(
 }
 
 /// Compiles and evaluates a function's module (without calling it) so syntax
-/// errors and a missing default export fail at deploy time.
-pub async fn check_source(source: String) -> Result<(), String> {
+/// errors and a missing default export fail at deploy time. Returns the events
+/// the module's `on` export subscribes to.
+pub async fn check_source(source: String) -> Result<Vec<String>, String> {
     let checked = tokio::task::spawn_blocking(move || {
         run_js(
             &source,
@@ -1075,13 +1242,46 @@ pub async fn check_source(source: String) -> Result<(), String> {
     .await
     .map_err(|e| format!("Check failed: {e}"))?;
     match checked {
-        Ok(_) => Ok(()),
+        Ok(on) => parse_on(&on),
         Err(Failure::Invalid(m)) | Err(Failure::Limit(m)) => Err(m),
         Err(Failure::Thrown { message, .. }) => {
             Err(format!("The module threw while loading: {message}"))
         }
         Err(Failure::Timeout) => Err("The module's top-level code never finished".into()),
     }
+}
+
+/// `export const on = "room.end"` or an array of event types.
+fn parse_on(on: &Value) -> Result<Vec<String>, String> {
+    let list: Vec<&Value> = match on {
+        Value::Null => return Ok(Vec::new()),
+        Value::Array(items) => items.iter().collect(),
+        other => vec![other],
+    };
+    let mut out = Vec::new();
+    for item in list {
+        match item.as_str() {
+            Some(t) if events::TYPES.contains(&t) => {
+                if !out.iter().any(|o| o == t) {
+                    out.push(t.to_string());
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "export const on = … must name events: {}",
+                    events::TYPES.join(", ")
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The event an event-triggered run receives, and the scope its once-only
+/// writes (`players.addXp`) are recorded under: `{event.id}:{function}`.
+pub struct EventRun {
+    pub event: Value,
+    pub scope: String,
 }
 
 /// Runs `source` for `caller` with the game's ctx. Budget, deadline, and the
@@ -1092,6 +1292,7 @@ pub async fn execute(
     source: String,
     caller: Caller,
     args: Value,
+    event: Option<EventRun>,
 ) -> Result<Outcome, ApiError> {
     if serde_json::to_vec(&args).map(|b| b.len()).unwrap_or(0) > MAX_ARGS_BYTES {
         return Err(ApiError::bad_request("Function args exceed 8 KB"));
@@ -1110,15 +1311,25 @@ pub async fn execute(
     })?
     .map_err(|_| ApiError::internal("Function executor unavailable"))?;
 
-    let input = json!({
-        "user": {
+    let user = if caller.via == "event" {
+        Value::Null
+    } else {
+        json!({
             "id": caller.uid,
             "username": caller.username,
             "displayName": caller.display_name,
             "avatar": caller.avatar,
-        },
+        })
+    };
+    let (event, once_scope) = match event {
+        Some(run) => (run.event, Some(run.scope)),
+        None => (Value::Null, None),
+    };
+    let input = json!({
+        "user": user,
         "args": args,
         "game": { "id": app_id },
+        "event": event,
     })
     .to_string();
     let started = Instant::now();
@@ -1128,6 +1339,8 @@ pub async fn execute(
         state: state.clone(),
         app_id: app_id.to_string(),
         caller,
+        once_scope,
+        xp_calls: Default::default(),
     };
     let ops = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let counter = ops.clone();
@@ -1211,10 +1424,25 @@ fn fn_wire(d: &Document, with_source: bool) -> Value {
         "bytes": d.get_str("source").map(str::len).unwrap_or(0),
         "updatedAt": d.get_datetime("updatedAt").ok().and_then(|t| t.try_to_rfc3339_string().ok()),
     });
+    let on = stored_on(d);
+    if let Some(first) = on.first() {
+        out["sampleEvent"] = events::sample(first);
+    }
+    out["on"] = json!(on);
     if with_source {
         out["source"] = json!(d.get_str("source").unwrap_or_default());
     }
     out
+}
+
+fn stored_on(d: &Document) -> Vec<String> {
+    d.get_array("on")
+        .map(|a| {
+            a.iter()
+                .filter_map(|t| t.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub async fn deploy(
@@ -1236,7 +1464,7 @@ pub async fn deploy(
             "Function source must be 1 byte to 64 KB",
         ));
     }
-    check_source(source.clone())
+    let on = check_source(source.clone())
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_function", e))?;
     let coll = functions(state);
@@ -1262,7 +1490,7 @@ pub async fn deploy(
         .find_one_and_update(
             doc! { "appId": app_id, "name": &name },
             doc! {
-                "$set": { "source": &source, "access": &access, "sha256": &sha, "updatedAt": now },
+                "$set": { "source": &source, "access": &access, "on": &on, "sha256": &sha, "updatedAt": now },
                 "$setOnInsert": { "createdAt": now },
             },
         )
@@ -1271,6 +1499,7 @@ pub async fn deploy(
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::internal("Function was not saved"))?;
+    events::forget(state, app_id).await;
     Ok(fn_wire(&saved, true))
 }
 
@@ -1298,10 +1527,33 @@ pub async fn remove(state: &AppState, app_id: &str, name: &str) -> Result<bool, 
         .delete_one(doc! { "appId": app_id, "name": &name })
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
+    events::forget(state, app_id).await;
     Ok(res.deleted_count > 0)
 }
 
-async fn load(state: &AppState, app_id: &str, name: &str) -> Result<(String, String), ApiError> {
+/// A deployed function's source and the events it listens for, for the event worker.
+/// `Ok(None)` means the function no longer exists.
+pub async fn load_source(
+    state: &AppState,
+    app_id: &str,
+    name: &str,
+) -> mongodb::error::Result<Option<(String, Vec<String>)>> {
+    Ok(functions(state)
+        .find_one(doc! { "appId": app_id, "name": name })
+        .await?
+        .map(|found| {
+            (
+                found.get_str("source").unwrap_or_default().to_string(),
+                stored_on(&found),
+            )
+        }))
+}
+
+async fn load(
+    state: &AppState,
+    app_id: &str,
+    name: &str,
+) -> Result<(String, String, Vec<String>), ApiError> {
     let name = validate_fn_name(name)?;
     let found = functions(state)
         .find_one(doc! { "appId": app_id, "name": &name })
@@ -1317,6 +1569,7 @@ async fn load(state: &AppState, app_id: &str, name: &str) -> Result<(String, Str
     Ok((
         found.get_str("source").unwrap_or_default().to_string(),
         found.get_str("access").unwrap_or("player").to_string(),
+        stored_on(&found),
     ))
 }
 
@@ -1417,7 +1670,17 @@ pub async fn invoke(
     {
         return Err(ApiError::too_many("Function rate limit exceeded"));
     }
-    let (source, access) = load(state, app_id, name).await?;
+    let (source, access, on) = load(state, app_id, name).await?;
+    if !on.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "fn_event_only",
+            format!(
+                "'{name}' runs on {} events; it can't be called directly",
+                on.join(" and ")
+            ),
+        ));
+    }
     if access == "admin" && !caller.admin {
         return Err(ApiError::forbidden(format!(
             "'{name}' is admin-only; players can't call it"
@@ -1433,7 +1696,7 @@ pub async fn invoke(
             "This game has used today's server function calls",
         ));
     }
-    let outcome = execute(state, app_id, source, caller.clone(), args).await?;
+    let outcome = execute(state, app_id, source, caller.clone(), args, None).await?;
     record(state, app_id, name, &caller, &outcome);
     match outcome.result {
         Ok(result) => Ok(result),
@@ -1536,17 +1799,40 @@ pub async fn studio_run(
     req: StudioRunReq,
 ) -> Result<Value, ApiError> {
     let name = validate_fn_name(name)?;
-    let source = match req.source {
+    let (source, on) = match req.source {
         Some(s) if !s.trim().is_empty() => {
             if s.len() > MAX_SOURCE_BYTES {
                 return Err(ApiError::bad_request("Function source exceeds 64 KB"));
             }
-            s
+            // A draft that doesn't load fails in execute with the same message.
+            let on = check_source(s.clone()).await.unwrap_or_default();
+            (s, on)
         }
-        _ => load(state, app_id, &name).await?.0,
+        _ => {
+            let (source, _, on) = load(state, app_id, &name).await?;
+            (source, on)
+        }
     };
     let caller = Caller::studio();
-    let outcome = execute(state, app_id, source, caller.clone(), req.args).await?;
+    // An event function's Run box holds the event to replay.
+    let (args, event) = match on.first() {
+        None => (req.args, None),
+        Some(kind) => {
+            let mut event = match req.args {
+                Value::Object(o) => Value::Object(o),
+                _ => events::sample(kind),
+            };
+            if event.get("id").and_then(Value::as_str).is_none() {
+                event["id"] = json!(format!("studio:{}", ObjectId::new().to_hex()));
+            }
+            if event.get("type").and_then(Value::as_str).is_none() {
+                event["type"] = json!(kind);
+            }
+            let scope = format!("{}:{name}", event["id"].as_str().unwrap_or_default());
+            (Value::Null, Some(EventRun { event, scope }))
+        }
+    };
+    let outcome = execute(state, app_id, source, caller.clone(), args, event).await?;
     record(state, app_id, &name, &caller, &outcome);
     Ok(outcome_wire(&outcome))
 }

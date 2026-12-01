@@ -277,6 +277,63 @@ pub async fn lookup(state: &AppState, app_id: &str, uid: &str) -> Option<PlayerP
     Some(profile_from_card(&card, uid))
 }
 
+/// XP per level grows with the square: level 2 at 50 XP, 3 at 200, 4 at 450.
+pub const XP_PER_LEVEL: i64 = 50;
+
+pub fn level_for(xp: i64) -> i64 {
+    ((xp.max(0) as f64 / XP_PER_LEVEL as f64).sqrt().floor() as i64) + 1
+}
+
+/// A player's card as players see it, or `None` if the game has never seen them.
+pub async fn card(
+    state: &AppState,
+    app_id: &str,
+    uid: &str,
+) -> mongodb::error::Result<Option<Value>> {
+    Ok(cards(state)
+        .find_one(doc! { "_id": routing::profile_id(app_id, uid) })
+        .await?
+        .map(|c| sanitize_doc_for_wire(&c)))
+}
+
+/// Adds XP to a card in one update; MongoDB recomputes the level from the new
+/// total in the same write. Returns `(xp, level, level before)`, or `None` when
+/// the player has no card in this game. Only server functions call this.
+pub async fn add_xp(
+    state: &AppState,
+    app_id: &str,
+    uid: &str,
+    amount: i64,
+    session: Option<&mut mongodb::ClientSession>,
+) -> mongodb::error::Result<Option<(i64, i64, i64)>> {
+    let total = doc! { "$add": [{ "$ifNull": ["$xp", 0_i64] }, amount] };
+    let coll = cards(state);
+    let write = coll
+        .find_one_and_update(
+            doc! { "_id": routing::profile_id(app_id, uid) },
+            vec![
+                doc! { "$set": { "xp": { "$toLong": total }, "updatedAt": bson_now() } },
+                doc! { "$set": { "level": { "$toLong": { "$add": [
+                    { "$floor": { "$sqrt": { "$divide": ["$xp", XP_PER_LEVEL] } } },
+                    1_i64,
+                ] } } } },
+            ],
+        )
+        .return_document(ReturnDocument::After);
+    let updated = match session {
+        Some(s) => write.session(s).await?,
+        None => write.await?,
+    };
+    Ok(updated.map(|c| {
+        let xp = c.get_i64("xp").unwrap_or(amount);
+        (
+            xp,
+            c.get_i64("level").unwrap_or_else(|_| level_for(xp)),
+            level_for(xp - amount),
+        )
+    }))
+}
+
 fn no_profile_for_server_roles(player: &VerifiedPlayer) -> Result<(), ApiError> {
     if player.is_privileged() {
         return Err(ApiError::forbidden(
@@ -558,6 +615,12 @@ pub async fn ensure_indexes(db: &mongodb::Database) -> mongodb::error::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn levels_grow_with_the_square_of_xp() {
+        let levels: Vec<i64> = [0, 49, 50, 199, 200, 450, -5].map(level_for).to_vec();
+        assert_eq!(levels, [1, 1, 2, 2, 3, 4, 1]);
+    }
 
     fn player(uid: &str) -> VerifiedPlayer {
         VerifiedPlayer {

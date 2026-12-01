@@ -25,6 +25,24 @@ macro_rules! ctx_or_skip {
     };
 }
 
+const WALLET: &str =
+    "export default async ({ user, db }) => db.collection('wallets').findOne({ _id: user.id });";
+
+/// Polls until `check` yields a value (events run a moment after the move).
+async fn wait_for<T, F, Fut>(mut check: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    for _ in 0..150 {
+        if let Some(v) = check().await {
+            return v;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting for an event to run");
+}
+
 fn template(name: &str) -> &'static str {
     m_dash::functions::TEMPLATES
         .iter()
@@ -378,6 +396,7 @@ async fn functions_validate_results_and_pay_rules_winners() {
     }
     deploy(&client, base, APP, "submitRun", template("submitRun")).await;
     deploy(&client, base, APP, "payWinner", template("payWinner")).await;
+    deploy(&client, base, APP, "wallet", WALLET).await;
 
     // Players can't post to a server-written board; the function can, after checking.
     let (status, _) = call(
@@ -459,30 +478,7 @@ async fn functions_validate_results_and_pay_rules_winners() {
         assert_eq!(status, 200, "{body}");
     }
 
-    let (status, body) = invoke(
-        &client,
-        base,
-        APP,
-        "bob",
-        "payWinner",
-        json!({ "code": code }),
-    )
-    .await;
-    assert_eq!(
-        (status, body["error"].as_str()),
-        (422, Some("You didn't win that game"))
-    );
-    let (status, body) = invoke(
-        &client,
-        base,
-        APP,
-        "alice",
-        "payWinner",
-        json!({ "code": code }),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["result"], json!({ "coins": 25, "prize": 25 }));
+    // payWinner runs on room.end by itself: nobody calls it, so nobody can claim a win.
     let (status, body) = invoke(
         &client,
         base,
@@ -493,9 +489,30 @@ async fn functions_validate_results_and_pay_rules_winners() {
     )
     .await;
     assert_eq!(
-        (status, body["error"].as_str()),
-        (422, Some("Already paid for that game"))
+        (status, body["code"].as_str()),
+        (403, Some("fn_event_only")),
+        "{body}"
     );
+    let alice = wait_for(|| async {
+        let (_, w) = invoke(&client, base, APP, "alice", "wallet", Value::Null).await;
+        (w["result"]["coins"] == 25).then_some(w)
+    })
+    .await;
+    assert_eq!(alice["result"]["coins"], 25);
+    let (_, bob) = invoke(&client, base, APP, "bob", "wallet", Value::Null).await;
+    assert_eq!(bob["result"], Value::Null, "only the winner is paid");
+    let paid = wait_for(|| async {
+        let n = ctx
+            .state
+            .db
+            .collection::<Document>("function_logs")
+            .count_documents(doc! { "name": "payWinner", "via": "event", "ok": true })
+            .await
+            .unwrap();
+        (n >= 1).then_some(n)
+    })
+    .await;
+    assert_eq!(paid, 1);
 
     let (_, top) = call(
         &client,
@@ -552,7 +569,7 @@ async fn studio_deploys_runs_drafts_and_shows_logs() {
     };
 
     let (_, templates) = studio(Method::GET, "/v1/studio/function-templates".into(), None).await;
-    assert_eq!(templates["data"].as_array().unwrap().len(), 5);
+    assert_eq!(templates["data"].as_array().unwrap().len(), 6);
 
     let (status, saved) = studio(
         Method::PUT,
@@ -775,4 +792,312 @@ async fn functions_ask_ai_on_the_server_and_keep_answers_hidden() {
         body["result"],
         json!({ "stoppedAt": 2, "code": "fn_limit" })
     );
+}
+
+async fn xp_of(client: &reqwest::Client, base: &str, who: &str) -> (i64, i64) {
+    let (_, me) = call(client, base, Method::GET, "/v1/profiles/me", APP, who, None).await;
+    (
+        me["profile"]["xp"].as_i64().unwrap_or(0),
+        me["profile"]["level"].as_i64().unwrap_or(1),
+    )
+}
+
+async fn act(
+    client: &reqwest::Client,
+    base: &str,
+    code: &str,
+    who: &str,
+    action: Value,
+) -> (u16, Value) {
+    call(
+        client,
+        base,
+        Method::POST,
+        &format!("/v1/rooms/{code}/action"),
+        APP,
+        who,
+        Some(json!({ "action": action })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn game_events_run_functions_once_and_put_xp_on_player_cards() {
+    let ctx = ctx_or_skip!();
+    // A second node, so two event workers race for every record.
+    let _other_node = common::add_node(&ctx, "dash-events-b").await;
+    let client = reqwest::Client::new();
+    let base = ctx.base.as_str();
+    let db = &ctx.state.db;
+
+    call(
+        &client,
+        base,
+        Method::PUT,
+        "/v1/boards/reaction/config",
+        APP,
+        "admin:ops",
+        Some(json!({ "writer": "server" })),
+    )
+    .await;
+    deploy(&client, base, APP, "submitRun", template("submitRun")).await;
+    deploy(&client, base, APP, "awardXp", template("awardXp")).await;
+    // Pays two awards per winner, then fails its first run, so the event is
+    // retried: both awards count, once, next to awardXp's on the same event.
+    deploy(
+        &client,
+        base,
+        APP,
+        "flaky",
+        r#"export const on = "room.end";
+           export default async ({ event, db, players }) => {
+             for (const uid of event.winners) { await players.addXp(uid, 1); await players.addXp(uid, 1); }
+             const n = await db.collection("tries").findOneAndUpdate({ _id: event.id }, { $inc: { n: 1 } }, { upsert: true });
+             if (n.n === 1) throw new Error("first try fails");
+             return n.n;
+           };"#,
+    )
+    .await;
+    // Scores posted by an event's function must not raise events of their own.
+    deploy(
+        &client,
+        base,
+        APP,
+        "echo",
+        r#"export const on = "board.best";
+           export default async ({ event, boards }) => boards.submit("echo", event.score + 1, { for: event.userId });"#,
+    )
+    .await;
+    let (status, body) = call(
+        &client,
+        base,
+        Method::PUT,
+        "/v1/fn/badEvent",
+        APP,
+        "admin:ops",
+        Some(json!({ "source": "export const on = 'room.start'; export default () => 1;" })),
+    )
+    .await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (400, Some("invalid_function")),
+        "{body}"
+    );
+    let (status, body) = invoke(&client, base, APP, "alice", "awardXp", Value::Null).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (403, Some("fn_event_only")),
+        "{body}"
+    );
+
+    let (alice0, _) = xp_of(&client, base, "alice").await;
+    let (bob0, _) = xp_of(&client, base, "bob").await;
+
+    // Alice beats Bob at Tic-Tac-Toe: the winning move and the room.end records
+    // commit together, then a worker runs awardXp, payWinner-style.
+    let (_, room) = call(
+        &client,
+        base,
+        Method::POST,
+        "/v1/rooms",
+        APP,
+        "alice",
+        Some(json!({ "mode": "xp-ttt", "visibility": "private", "maxPlayers": 2, "rules": "tic-tac-toe" })),
+    )
+    .await;
+    let code = room["code"].as_str().unwrap().to_string();
+    call(
+        &client,
+        base,
+        Method::POST,
+        &format!("/v1/rooms/{code}/join"),
+        APP,
+        "bob",
+        None,
+    )
+    .await;
+    for (who, cell) in [
+        ("alice", 0),
+        ("bob", 3),
+        ("alice", 1),
+        ("bob", 4),
+        ("alice", 2),
+    ] {
+        let (status, body) = act(
+            &client,
+            base,
+            &code,
+            who,
+            json!({ "type": "move", "cell": cell }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let alice = wait_for(|| async {
+        let (xp, level) = xp_of(&client, base, "alice").await;
+        (xp == alice0 + 27).then_some((xp, level))
+    })
+    .await;
+    assert_eq!(alice.1, m_dash::profiles::level_for(alice.0));
+    assert_eq!(xp_of(&client, base, "bob").await.0, bob0 + 10);
+
+    // The retried handler ran twice for one event; awardXp still paid once.
+    let tries = wait_for(|| async {
+        let n = db
+            .collection::<Document>("function_logs")
+            .count_documents(doc! { "name": "flaky", "via": "event" })
+            .await
+            .unwrap();
+        (n >= 2).then_some(n)
+    })
+    .await;
+    assert_eq!(tries, 2);
+    let ok = db
+        .collection::<Document>("function_logs")
+        .count_documents(doc! { "name": "flaky", "ok": true })
+        .await
+        .unwrap();
+    assert_eq!(ok, 1);
+    assert_eq!(
+        xp_of(&client, base, "alice").await.0,
+        alice0 + 27,
+        "two workers, one payout"
+    );
+    assert_eq!(xp_of(&client, base, "bob").await.0, bob0 + 10);
+
+    // A new personal best raises board.best (+5); a worse time doesn't.
+    let (status, body) = invoke(
+        &client,
+        base,
+        APP,
+        "alice",
+        "submitRun",
+        json!({ "ms": 250 }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    wait_for(|| async { (xp_of(&client, base, "alice").await.0 == alice0 + 32).then_some(()) })
+        .await;
+    let (status, _) = invoke(
+        &client,
+        base,
+        APP,
+        "alice",
+        "submitRun",
+        json!({ "ms": 400 }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    // Players can post new "bests" to client boards at will, so those raise nothing.
+    for score in [1, 2, 3] {
+        let (status, _) = call(
+            &client,
+            base,
+            Method::POST,
+            "/v1/boards/free-for-all/scores",
+            APP,
+            "alice",
+            Some(json!({ "score": score })),
+        )
+        .await;
+        assert_eq!(status, 200);
+    }
+    // echo saw exactly the one best; its own write raised nothing.
+    let echoes = wait_for(|| async {
+        let n = db
+            .collection::<Document>("function_logs")
+            .count_documents(doc! { "name": "echo", "ok": true })
+            .await
+            .unwrap();
+        (n >= 1).then_some(n)
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert_eq!(echoes, 1);
+    assert_eq!(
+        db.collection::<Document>("function_logs")
+            .count_documents(doc! { "name": "echo" })
+            .await
+            .unwrap(),
+        1,
+        "no event loops"
+    );
+    assert_eq!(xp_of(&client, base, "alice").await.0, alice0 + 32);
+
+    // A node died mid-run: its claimed record's lease ran out. Another node finishes it.
+    let app_id = db
+        .collection::<Document>("functions")
+        .find_one(doc! { "name": "awardXp" })
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("appId")
+        .unwrap()
+        .to_string();
+    let bob_uid = call(
+        &client,
+        base,
+        Method::GET,
+        "/v1/profiles/me",
+        APP,
+        "bob",
+        None,
+    )
+    .await
+    .1["profile"]["userId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut stranded = m_dash::events::records(
+        &app_id,
+        "board.best",
+        "crashed-node",
+        &["awardXp".to_string()],
+        doc! { "board": "reaction", "userId": &bob_uid, "displayName": "Bob", "score": 1.0 },
+    )
+    .remove(0);
+    stranded.insert("attempts", 1_i32);
+    db.collection::<Document>(m_dash::events::EVENTS)
+        .insert_one(stranded)
+        .await
+        .unwrap();
+    wait_for(|| async { (xp_of(&client, base, "bob").await.0 == bob0 + 15).then_some(()) }).await;
+
+    // Blackjack: every settled round is its own room.end (the rulebook's end.key
+    // is the round), including rounds that settle on the deal.
+    let (_, table) = call(
+        &client,
+        base,
+        Method::POST,
+        "/v1/rooms",
+        APP,
+        "bob",
+        Some(json!({ "mode": "xp-bj", "visibility": "private", "maxPlayers": 1, "rules": "blackjack" })),
+    )
+    .await;
+    let table = table["code"].as_str().unwrap().to_string();
+    let before = xp_of(&client, base, "bob").await.0;
+    let blackjack_runs = || async {
+        db.collection::<Document>("function_logs")
+            .count_documents(
+                doc! { "name": "awardXp", "ok": true, "logs": { "$regex": "^blackjack" } },
+            )
+            .await
+            .unwrap()
+    };
+    for round in 1..=2u64 {
+        let (status, body) = act(&client, base, &table, "bob", json!("deal")).await;
+        assert_eq!(status, 200, "{body}");
+        if body["state"]["phase"] == "playing" {
+            let (status, body) = act(&client, base, &table, "bob", json!("stand")).await;
+            assert_eq!(status, 200, "{body}");
+        }
+        wait_for(|| async { (blackjack_runs().await >= round).then_some(()) }).await;
+    }
+    let gained = xp_of(&client, base, "bob").await.0 - before;
+    // Each round pays 10, or 25 for a win.
+    assert!([20, 35, 50].contains(&gained), "{gained}");
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    let runs = blackjack_runs().await;
+    assert_eq!(runs, 2, "one room.end per settled round");
 }

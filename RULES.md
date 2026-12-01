@@ -37,6 +37,8 @@ Pass `rules: "<id>"` to `mDash.ui.lobby`, `mDash.rooms.create`, or `mDash.rooms.
 
 In Blackjack the database is the dealer: `deal` shuffles a 52-card shoe with MongoDB's `$rand` into `state.secret`, deals two cards per seat and one face-up dealer card, and keeps the hole card secret. When the last seat stands or busts, the same write reveals the hole card, draws to 17, and pays out (blackjack 3:2). The shoe and the hole card never reach any browser. Each turn has a 30-second clock (`deadline`), checked against MongoDB's own `$$NOW`: once it runs out, or if the player left the room, any player may `stand` for that seat, so a closed tab never stalls the table.
 
+Every built-in rulebook declares an [`end`](#when-a-game-ends), so a game's [server functions](./FUNCTIONS.md#run-on-game-events) can pay winners or award XP when one finishes, with no code in the page.
+
 ## Write your own
 
 A rulebook for Tic-Tac-Toe without the win check:
@@ -100,7 +102,7 @@ To add the win check and draw, the built-in [`tic-tac-toe`](./rules/tic-tac-toe.
 2. **Bind.** The parameters become `$$action` inside `{ $literal: … }`, and the mover's uid becomes `$$me` the same way. A player who sends `{ cell: "$state.secret" }` gets a `400` for the wrong type, and even a declared string parameter is only ever data, never a field path or an operator.
 3. **One write.** A single `findOneAndUpdate`:
    - **filter**: this room, still open, the mover is a member, the `stateVersion` they were looking at, and `$expr` = every `require` check.
-   - **update pipeline**: settle the [seats](#seats), one `$set` stage per step (yours, then the rulebook's `after` steps), the size check, the rulebook's `status`, and `stateVersion + 1`.
+   - **update pipeline**: settle the [seats](#seats), one `$set` stage per step (yours, then the rulebook's `after` steps), the size check, the rulebook's `status` and [`end`](#when-a-game-ends), and `stateVersion + 1`.
 4. **Result.** If it matched, the new state goes back to the mover and fans out to everyone else through the normal change-stream path, projected per player. If it didn't, m-dash asks MongoDB which `require` failed first and returns its message as `422 rule_rejected`. If none failed, someone else moved first; m-dash re-reads the room and tries again.
 
 Because MongoDB evaluates the checks and writes the result in the same operation, two players racing for the same turn can't both win: exactly one move applies (the test suite fires eight copies of one move at two servers and checks that). A move that would grow `state` past 32 KB is undone inside the same write and rejected. A rule that breaks at runtime (say, `$arrayElemAt` on something that isn't an array) returns `400 rule_error` with MongoDB's message and changes nothing.
@@ -119,6 +121,7 @@ Because MongoDB evaluates the checks and writes the result in the same operation
 | `actions` | Yes | `name → { params, require, set }`. Names start with a letter; letters, digits, `_`, `-`. |
 | `after` | No | Steps appended to every action (turn advance, scoring, a dealer that plays when the last seat is done). |
 | `status` | No | An expression evaluated after every accepted move. `"open"`, `"playing"`, or `"closed"` becomes the room's status (quick match only seats players in `open` rooms; `closed` ends the room a minute later); anything else leaves it unchanged. |
+| `end` | No | `{ when, key, winners, players }`: when the game (or a round) is over and who won. Raises `room.end` for the game's [server functions](./FUNCTIONS.md#run-on-game-events). See [When a game ends](#when-a-game-ends). |
 
 ### Actions
 
@@ -185,6 +188,26 @@ Seats are chairs at the table, not positions in the member list. When a player l
 m-dash settles seats inside every move and stores them on the room as `rulesSeats`. In the game, read them as `room.seats` (one userId per seat, `null` when empty) and `room.mySeat` (your seat, `-1` when watching); the embed computes them the same way the server does, joins and leaves included.
 
 State keyed by uid (`private`, the Blackjack `seats[].uid`, the Dice Race `scores`) never depends on seats at all, which is the most robust choice for games where players come and go.
+
+### When a game ends
+
+`end` tells m-dash when a game is over and who won, so [server functions](./FUNCTIONS.md#run-on-game-events) can pay out, award XP, or record results without any code in the page:
+
+```json
+"end": {
+  "when": { "$ne": ["$state.winner", 0] },
+  "winners": { "$cond": [{ "$in": ["$state.winner", [1, 2]] }, [{ "$arrayElemAt": ["$$seats", { "$subtract": ["$state.winner", 1] }] }], []] }
+}
+```
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `when` | Yes | True once the game (or round) is over. |
+| `key` | No | Tells one end from the next. Blackjack uses `"$state.round"`, so every settled round is its own end, even when a round settles on the deal. Without it, a room ends once until `when` turns false again (a Dice Race `reset`). |
+| `winners` | No | An array of userIds. Default: none (a draw). |
+| `players` | No | An array of userIds who took part. Default: every seated player. Blackjack counts only the seats dealt into the round. |
+
+The expressions read the state after the move, with the same variables as a `set` (`$$seats`, `$$me`, …) and the same checks. MongoDB evaluates them in the same update as the move and stores the result on the room as `rulesEnd`. When `key` changes, and the game has a function listening for `room.end`, the move and the event commit in one transaction: an ended game always reaches its functions, and a rejected move never does.
 
 ### Hidden information
 
@@ -258,6 +281,6 @@ A rules room has `writePolicy: "rules"`. In it, `PUT /state` (`room.update` / `s
 | Co-op, party, drawing, casual; you trust the players | Browser JS with `room.update()` ([BEST-PRACTICES.md](./BEST-PRACTICES.md)) |
 | 30–60 Hz movement and physics | WebRTC via `room.signal`, with rules or `room.update` for checkpoints |
 | Logic aggregation expressions can't express (deep search, long simulations) | A [WASM referee](./REFEREE.md) |
-| Rewards, shops, inventories, or paying the winner after a game | A [server function](./FUNCTIONS.md) (`payWinner` reads a finished rules room and pays out once) |
+| Rewards, shops, inventories, XP, or paying the winner after a game | A [server function](./FUNCTIONS.md) on `room.end` (`payWinner` and `awardXp` run by themselves when MongoDB ends the game) |
 
 Rules have no timers: nothing happens until someone acts. For turn clocks, store a deadline in state (`{ "$add": [{ "$toLong": "$$NOW" }, 30000] }`) and let a `require` allow any player to skip a seat whose deadline passed, exactly as `blackjack` does; the page just sends that move when its own clock says the time is up.

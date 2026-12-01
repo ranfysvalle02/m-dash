@@ -27,6 +27,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let state = app::init_state(cfg.clone(), shutdown_tx.clone()).await?;
 
     tokio::spawn(stream::run_change_stream(state.clone()));
+    tokio::spawn(m_dash::events::run_worker(state.clone()));
     {
         // Replay rings outlive their last subscriber briefly so reconnects can resume.
         let hub = state.hub.clone();

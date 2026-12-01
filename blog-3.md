@@ -121,7 +121,7 @@ Deployed rulebooks live in a `room_rules` collection. Every node caches them and
 | Anything a player would cheat at: turns, cards, dice, sealed picks, a dealer | Inside MongoDB, from a rulebook |
 | Co-op, party, casual, among friends | In the browser, with `room.update()` or a host tab and the Blind Vault |
 | Logic expressions can't express | A sandboxed WASM referee |
-| Logic outside a room: rewards, shops, paying the winner | A [server function](./FUNCTIONS.md): one JS file, sandboxed, with the game's own collections |
+| Logic outside a room: rewards, shops, XP, paying the winner | A [server function](./FUNCTIONS.md): one JS file, sandboxed, with the game's own collections; add `export const on = "room.end"` and it runs by itself when MongoDB ends a game |
 
 Four rulebooks ship built in, so the most common games need no deploy at all:
 
@@ -155,11 +155,12 @@ db.rooms.findOneAndUpdate(
     { $set: { "state.turn": /* next playing seat */, "state.deadline": /* $$NOW + 30 s */ } },   // after
     { $set: { "state.secret.run": /* dealer $reduce, only when nobody is playing */ } },        // after
     { $set: { "state.phase": /* settled? */, "state.seats": /* payouts */ } },                 // after
-    { $set: { __rulesOver: { $gt: [{ $bsonSize: "$state" }, 32768] }, __rulesStatus: /* status */ } },
+    { $set: { __rulesOver: { $gt: [{ $bsonSize: "$state" }, 32768] }, __rulesStatus: /* status */,
+              __rulesEnd: /* end.when ? { key: round, winners, players } : null */ } },
     { $set: { state: { $cond: ["$__rulesOver", "$__rulesPrev", "$state"] },
               stateVersion: { $cond: ["$__rulesOver", "$stateVersion", { $add: ["$stateVersion", 1] }] },
-              status: /* rulebook status */, updatedAt: "$$NOW" } },
-    { $unset: ["__rulesPrev", "__rulesOver", "__rulesStatus"] }
+              status: /* rulebook status */, rulesEnd: "$__rulesEnd", updatedAt: "$$NOW" } },
+    { $unset: ["__rulesPrev", "__rulesOver", "__rulesStatus", "__rulesEnd"] }
   ],
   { returnDocument: "after" }
 )
@@ -168,6 +169,7 @@ db.rooms.findOneAndUpdate(
 - The size guard runs inside the pipeline: a move that would grow `state` past 32 KB restores the previous state and leaves `stateVersion` alone, which the caller detects and reports.
 - Each `$set` stage reads the state as the previous stage left it, which is why a rulebook's list of steps runs in order.
 - The post-image goes out through the rooms change stream with per-viewer projection, so the mover's response and everyone's live frame come from the same document.
+- `rulesEnd` is the rulebook's [`end`](./RULES.md#when-a-game-ends): who played and who won, decided in the same write. When its key changes (a settled round) and the game has a [function listening for `room.end`](./FUNCTIONS.md#run-on-game-events), the move runs inside a transaction that also queues the event, so payouts and XP follow every finished hand without the page reporting anything.
 
 ### Further Reading
 

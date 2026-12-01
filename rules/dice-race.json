@@ -52,5 +52,9 @@
       "require": [{ "if": { "$ne": ["$state.winner", null] }, "else": "Finish the race first" }],
       "set": { "scores": {}, "turn": null, "lastRoll": null, "winner": null }
     }
+  },
+  "end": {
+    "when": { "$ne": ["$state.winner", null] },
+    "winners": ["$state.winner"]
   }
 }

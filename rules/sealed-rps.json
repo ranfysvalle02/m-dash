@@ -44,5 +44,9 @@
         }
       ]
     }
+  },
+  "end": {
+    "when": { "$ne": ["$state.winner", 0] },
+    "winners": { "$cond": [{ "$in": ["$state.winner", [1, 2]] }, [{ "$arrayElemAt": ["$$seats", { "$subtract": ["$state.winner", 1] }] }], []] }
   }
 }

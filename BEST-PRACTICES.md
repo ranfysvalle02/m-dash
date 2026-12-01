@@ -11,7 +11,7 @@ A field guide to the patterns the starters use and the mistakes they avoid. Each
 | A quiz host, hidden roles, or table games where you trust the host | `host` + **Blind Vault** | The host's tab runs your JS (`room.host` + `room.dispatch`), while `room.deck` / `room.seal` / `room.roll` keep decks, hole cards, and dice blind on the server |
 | Logic aggregation expressions can't express | `wasm` | A sandboxed WASM referee (`room.act`); see [REFEREE.md](./REFEREE.md) |
 
-Logic that lives outside any room (daily rewards, a shop, inventories, checking a result before it reaches a leaderboard, paying a winner) goes in a **server function**: one JS file deployed in Studio → ⚡ Functions, called with `await mDash.fn("name", args)`. See [FUNCTIONS.md](./FUNCTIONS.md).
+Logic that lives outside any room (daily rewards, a shop, inventories, checking a result before it reaches a leaderboard) goes in a **server function**: one JS file deployed in Studio → ⚡ Functions, called with `await mDash.fn("name", args)`. What should happen *after* a game (paying the winner, XP, stats) goes in a function with `export const on = "room.end"`: it runs by itself when MongoDB ends a rules game, so the page doesn't report results and players can't fake them. See [FUNCTIONS.md](./FUNCTIONS.md).
 
 If a player could gain anything by cheating, use `rules`: MongoDB checks and applies every move in one atomic write, so not even the player who opened the room can bend a rule. The built-in `blackjack` rulebook even plays the dealer.
 
@@ -220,7 +220,7 @@ await mDash.subscribe("board:speedrun");
 mDash.on("board:speedrun:board.score", refreshTop);
 ```
 
-- `mode`: `best` (keep the max, or the min with `order: "asc"`), `sum` (XP), `latest`. `reset`: `never`, `daily`, `weekly` (ISO weeks), `monthly`; old periods expire on their own.
+- `mode`: `best` (keep the max, or the min with `order: "asc"`), `sum` (totals like wins), `latest`. For XP and levels, use the player's card (`players.addXp` in a function; the `awardXp` template) rather than a board. `reset`: `never`, `daily`, `weekly` (ISO weeks), `monthly`; old periods expire on their own.
 - Set `minScore`/`maxScore` to reject impossible scores, and `writer: "server"` when players must not post directly. Then submit through a [server function](./FUNCTIONS.md) that checks the result first (`ctx.boards.submit`; the `submitRun` and `payWinner` templates show it), or from a trusted worker with an owner login.
 - `publicRead: true` enables `mDash.boards.publicTop` for signed-out visitors.
 

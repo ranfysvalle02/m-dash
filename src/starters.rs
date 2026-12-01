@@ -32,9 +32,9 @@ pub struct Starter {
     /// Built-in rulebook (`rules/*.json`) the game asks for; it runs inside MongoDB,
     /// so there is nothing to deploy.
     pub rules: Option<&'static str>,
-    /// Server function template (`functions/*.js`) Studio deploys when the game
-    /// doesn't have it yet.
-    pub function: Option<&'static str>,
+    /// Server function templates (`functions/*.js`) Studio deploys when the game
+    /// doesn't have them yet.
+    pub functions: &'static [&'static str],
     /// Leaderboard Studio makes server-written, so only the function can post to it.
     pub server_board: Option<&'static str>,
     pub html: &'static str,
@@ -45,10 +45,10 @@ pub const STARTERS: &[Starter] = &[
         id: "blackjack",
         name: "Neon Blackjack",
         tagline: "Solo or up to 4 seats against a dealer that MongoDB plays. The shoe and the hole card never reach a browser, and no player's tab runs the table.",
-        features: &["rules in MongoDB", "hidden cards", "invite links"],
+        features: &["rules in MongoDB", "hidden cards", "XP & levels"],
         mode: Some("blackjack"),
         rules: Some("blackjack"),
-        function: None,
+        functions: &["awardXp"],
         server_board: None,
         html: include_str!("../starters/blackjack.html"),
     },
@@ -56,10 +56,10 @@ pub const STARTERS: &[Starter] = &[
         id: "tic-tac-toe",
         name: "Neon Tic-Tac-Toe",
         tagline: "Send a friend a link or quick-match a stranger. MongoDB checks every move and calls the winner.",
-        features: &["invite links", "quick-match", "rules in MongoDB"],
+        features: &["quick-match", "rules in MongoDB", "XP & levels"],
         mode: Some("ttt"),
         rules: Some("tic-tac-toe"),
-        function: None,
+        functions: &["awardXp"],
         server_board: None,
         html: include_str!("../starters/tic-tac-toe.html"),
     },
@@ -67,10 +67,10 @@ pub const STARTERS: &[Starter] = &[
         id: "sealed-rps",
         name: "Sealed Rock-Paper-Scissors",
         tagline: "Throws stay sealed on the server until both players lock in. Hidden state, zero trust.",
-        features: &["hidden state", "invite links", "rules in MongoDB"],
+        features: &["hidden state", "rules in MongoDB", "XP & levels"],
         mode: Some("rps"),
         rules: Some("sealed-rps"),
-        function: None,
+        functions: &["awardXp"],
         server_board: None,
         html: include_str!("../starters/sealed-rps.html"),
     },
@@ -78,10 +78,10 @@ pub const STARTERS: &[Starter] = &[
         id: "reaction-rush",
         name: "Reaction Rush",
         tagline: "Tap on green. Race friends in a party room and chat. The global leaderboard only takes times a server function has checked.",
-        features: &["server function", "live leaderboard", "party rooms"],
+        features: &["server function", "live leaderboard", "XP & levels"],
         mode: None,
         rules: None,
-        function: Some("submitRun"),
+        functions: &["submitRun", "awardXp"],
         server_board: Some("reaction"),
         html: include_str!("../starters/reaction-rush.html"),
     },
@@ -325,22 +325,32 @@ mod tests {
 
     #[test]
     fn starter_functions_are_templates_the_page_calls() {
-        for starter in STARTERS.iter().filter(|s| s.function.is_some()) {
-            let name = starter.function.unwrap();
+        for starter in STARTERS {
             assert!(
-                crate::functions::TEMPLATES.iter().any(|t| t.0 == name),
-                "{}",
+                starter.functions.contains(&"awardXp"),
+                "{} earns XP",
                 starter.id
             );
-            assert!(
-                starter.html.contains(&format!("mDash.fn(\"{name}\"")),
-                "{} must call {name}",
-                starter.id
-            );
-            let board = starter
-                .server_board
-                .expect("a function starter names its board");
-            assert!(starter.html.contains(&format!("const BOARD = \"{board}\"")));
+            for name in starter.functions {
+                let source = crate::functions::TEMPLATES
+                    .iter()
+                    .find(|t| t.0 == *name)
+                    .unwrap_or_else(|| panic!("{}: no template {name}", starter.id))
+                    .4;
+                // Event functions run on their own; the rest are called by the page.
+                if source.contains("export const on") {
+                    continue;
+                }
+                assert!(
+                    starter.html.contains(&format!("mDash.fn(\"{name}\"")),
+                    "{} must call {name}",
+                    starter.id
+                );
+                let board = starter
+                    .server_board
+                    .expect("a function starter names its board");
+                assert!(starter.html.contains(&format!("const BOARD = \"{board}\"")));
+            }
         }
     }
 

@@ -117,6 +117,7 @@ async fn boot(cfg: Arc<Config>) -> TestCtx {
         .expect("init_state failed");
 
     tokio::spawn(stream::run_change_stream(state.clone()));
+    tokio::spawn(m_dash::events::run_worker(state.clone()));
 
     let router = app::build_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
