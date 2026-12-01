@@ -555,6 +555,18 @@ pub async fn post_studio_fn_query(
     Ok((StatusCode::OK, Json(json!({ "data": out }))))
 }
 
+pub async fn get_studio_fn_collections(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if let Err(resp) = verify_builder_owns_app(&state, &headers, &id).await {
+        return Ok(resp);
+    }
+    let out = functions::studio_collections(&state, &id).await?;
+    Ok((StatusCode::OK, Json(json!({ "data": out }))))
+}
+
 #[derive(Deserialize)]
 pub struct FunctionLogsQuery {
     name: Option<String>,

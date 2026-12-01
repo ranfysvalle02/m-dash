@@ -611,7 +611,9 @@ fn trace_find(
 /// documents and index keys MongoDB examined, how many it returned, how long it
 /// took, and which index (if any) it used.
 fn summarize_explain(res: &Document) -> Value {
-    let stats = res.get_document("executionStats").ok();
+    // A `find` carries execution stats at the top level; an `aggregate` nests
+    // them inside its first `$cursor` stage. Find whichever is present.
+    let stats = find_exec_stats(res);
     let n = |key: &str| {
         stats.and_then(|s| {
             s.get(key)
@@ -623,9 +625,29 @@ fn summarize_explain(res: &Document) -> Value {
         "returned": n("nReturned"),
         "docsExamined": n("totalDocsExamined"),
         "keysExamined": n("totalKeysExamined"),
-        "ms": n("executionTimeMillis"),
+        "ms": n("executionTimeMillis").or_else(|| n("executionTimeMillisEstimate")),
         "index": find_index_name(&Bson::Document(res.clone())),
     })
+}
+
+/// Finds the first embedded `executionStats`-shaped document anywhere in an
+/// `explain` tree — the one carrying `totalDocsExamined`. For a `find` that's
+/// the top-level `executionStats`; for an `aggregate` it lives under the first
+/// `$cursor` stage.
+fn find_exec_stats(b: &Document) -> Option<&Document> {
+    fn walk(b: &Bson) -> Option<&Document> {
+        match b {
+            Bson::Document(d) => {
+                if d.contains_key("totalDocsExamined") {
+                    return Some(d);
+                }
+                d.iter().find_map(|(_, v)| walk(v))
+            }
+            Bson::Array(items) => items.iter().find_map(walk),
+            _ => None,
+        }
+    }
+    b.iter().find_map(|(_, v)| walk(v))
 }
 
 /// Searches an `explain` tree for the name of the index the winning plan used.
@@ -1264,13 +1286,14 @@ impl Host {
 
         if self.tracing() {
             let explain = self.explain_pipeline(&pipeline).await;
+            // Show the builder their own stages; the `$match`/`$replaceWith`/
+            // `$limit` wrapper that scopes the pipeline to this game is noise
+            // (and leaks the storage envelope), so flag it instead of printing it.
             self.trace(json!({
                 "op": "aggregate",
                 "collection": coll,
-                "pipeline": pipeline
-                    .iter()
-                    .map(|d| bson_to_json(&Bson::Document(d.clone())))
-                    .collect::<Vec<_>>(),
+                "pipeline": stages,
+                "scoped": true,
                 "explain": explain,
             }));
         }
@@ -2411,6 +2434,25 @@ pub async fn studio_query(
             json!({ "ok": false, "error": e.message, "code": e.code, "ms": ms, "queries": queries })
         }
     })
+}
+
+/// Lists the collection names this game has actually written to, so the Studio
+/// playground can offer a real dropdown instead of a blank text box. Backed by
+/// `db.fn_data.distinct("c", { a: <appId> })`.
+pub async fn studio_collections(state: &AppState, app_id: &str) -> Result<Value, ApiError> {
+    let values = state
+        .db
+        .collection::<Document>(DATA)
+        .distinct("c", doc! { "a": app_id })
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "mongo_error", e.to_string()))?;
+    let mut names: Vec<String> = values
+        .into_iter()
+        .filter_map(|b| b.as_str().map(str::to_string))
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(json!({ "collections": names }))
 }
 
 #[cfg(test)]

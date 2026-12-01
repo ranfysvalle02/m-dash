@@ -267,6 +267,10 @@ pub fn build_router(state: AppState) -> Router {
             post(studio::post_studio_fn_query),
         )
         .route(
+            "/v1/studio/apps/{id}/fn-collections",
+            get(studio::get_studio_fn_collections),
+        )
+        .route(
             "/v1/studio/apps/{id}/assistant",
             post(crate::assistant::post_studio_assistant),
         )

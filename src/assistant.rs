@@ -36,7 +36,7 @@ use crate::{
     functions::{self, StudioRunReq},
     rules::{self, SimulateReq},
     studio::verify_builder_owns_app,
-    vibe::{model_text, take_daily_quota},
+    vibe::{give_back_daily_quota, model_text, take_daily_quota},
 };
 
 const GENERATION_TIMEOUT: Duration = Duration::from_secs(120);
@@ -184,18 +184,38 @@ pub async fn post_studio_assistant(
     }
 
     let app_cap = state.cfg.assistant_app_daily_cap;
-    take_daily_quota(&state, &format!("assist:{app_id}"), app_cap)
+    let app_key = format!("assist:{app_id}");
+    let app_count = take_daily_quota(&state, &app_key, app_cap)
         .await?
         .ok_or_else(|| quota_exhausted(app_cap))?;
-    take_daily_quota(&state, "assist:*", state.cfg.assistant_daily_cap)
-        .await?
-        .ok_or_else(|| quota_exhausted(state.cfg.assistant_daily_cap))?;
+    let global_cap = state.cfg.assistant_daily_cap;
+    let global_count = match take_daily_quota(&state, "assist:*", global_cap).await? {
+        Some(count) => count,
+        None => {
+            // The global cap is full; don't charge this app for a turn it
+            // can't use.
+            give_back_daily_quota(&state, &app_key).await;
+            return Err(quota_exhausted(global_cap));
+        }
+    };
+    // How many turns this app has left today, across both caps.
+    let turns_left = app_cap
+        .saturating_sub(app_count)
+        .min(global_cap.saturating_sub(global_count));
 
     let system = system_prompt(&kind);
     let base = transcript(&req.messages, &req.draft);
 
-    // Round 1: propose a draft.
-    let mut proposal = generate(&state, &system, &base).await?;
+    // Round 1: propose a draft. A model/upstream failure here shouldn't cost
+    // the builder a turn, so refund what we reserved before surfacing it.
+    let mut proposal = match generate(&state, &system, &base).await {
+        Ok(proposal) => proposal,
+        Err(e) => {
+            give_back_daily_quota(&state, &app_key).await;
+            give_back_daily_quota(&state, "assist:*").await;
+            return Err(e);
+        }
+    };
     // Run it (rules always; functions only when the builder confirmed), then,
     // if it failed, let the model fix it once from the real error + trace.
     let mut ran = run_draft(&state, &app_id, &kind, &proposal, req.confirm_run).await;
@@ -234,6 +254,7 @@ pub async fn post_studio_assistant(
             "draft": draft,
             "ran": ran,
             "mql": proposal.mql_notes,
+            "turnsLeft": turns_left,
         } })),
     ))
 }

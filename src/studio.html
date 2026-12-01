@@ -212,6 +212,27 @@
       font-size: 12px;
       border-radius: 8px;
     }
+    .copy-btn {
+      height: 26px;
+      padding: 0 9px;
+      font-size: 11px;
+      border-radius: 7px;
+      opacity: 0.68;
+    }
+    .copy-btn:hover:not(:disabled) { opacity: 1; }
+    .chip-coll {
+      height: 25px;
+      padding: 0 10px;
+      font-size: 11.5px;
+      border-radius: 999px;
+      border: 1px solid rgba(42, 212, 232, 0.28);
+      background: var(--cyan-soft);
+      color: var(--cyan);
+      font-family: var(--font-mono);
+      cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+    }
+    .chip-coll:hover { border-color: rgba(42, 212, 232, 0.5); background: rgba(42, 212, 232, 0.18); transform: translateY(-1px); }
 
     /* Inputs */
     .field {
@@ -907,7 +928,9 @@
         fnLogs: [],
         fnDraft: { name: "dailyReward", access: "player", source: "", argsText: "null", result: null },
         fnQuery: { collection: "wallets", op: "aggregate", filterText: "{}", pipelineText: '[\n  { "$group": { "_id": null, "total": { "$sum": "$coins" }, "players": { "$count": {} } } }\n]', result: null },
-        assistant: { kind: "function", messages: [], input: "", busy: false, draft: null, ran: null, mql: [], open: false },
+        fnCollections: null,
+        fnCollectionsFor: null,
+        assistant: { kind: "function", messages: [], input: "", busy: false, draft: null, ran: null, mql: [], open: false, turnsLeft: null },
         rulesDraft: {
           mode: "ttt",
           text: "",
@@ -1019,6 +1042,38 @@
           toast(label);
         } catch {
           toast("Clipboard copy blocked by browser", true);
+        }
+      }
+      // One delegated listener powers every copy button rendered anywhere, so
+      // the buttons keep working across the app's frequent full re-renders.
+      document.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-copy]");
+        if (!btn) return;
+        e.preventDefault();
+        copyText(decodeURIComponent(btn.getAttribute("data-copy")), btn.getAttribute("data-copy-label") || "Copied to clipboard");
+      });
+      function copyBtn(text, label) {
+        const attrs = `data-copy="${encodeURIComponent(text)}"${label ? ` data-copy-label="${esc(label)}"` : ""}`;
+        return `<button type="button" class="btn btn-sm copy-btn" title="Copy to clipboard" ${attrs}>Copy</button>`;
+      }
+      // Renders a trace entry as a runnable mongosh one-liner. Aggregations are
+      // shown and copied as the builder's own logical pipeline; every other op
+      // reads/writes physically on the shared fn_data collection.
+      function traceToShell(q) {
+        const j = (v) => JSON.stringify(v, null, 2);
+        const target = q.op === "aggregate" ? `db.${q.collection}` : "db.fn_data";
+        switch (q.op) {
+          case "aggregate": return `${target}.aggregate(${j(q.pipeline || [])})`;
+          case "find":
+          case "findOne": return `${target}.${q.op}(${j(q.filter || {})})`;
+          case "countDocuments": return `${target}.countDocuments(${j(q.filter || {})})`;
+          case "updateOne":
+          case "updateMany":
+          case "findOneAndUpdate": return `${target}.${q.op}(${j(q.filter || {})}, ${j(q.update || {})})`;
+          case "deleteOne":
+          case "deleteMany": return `${target}.${q.op}(${j(q.filter || {})})`;
+          case "insertOne": return `${target}.insertOne(${j(q.document || {})})`;
+          default: return `${target}.${q.op}(…)`;
         }
       }
 
@@ -2327,15 +2382,20 @@ mDash.ui.lobby(document.getElementById("lobby"), {
       function renderQueryTrace(queries) {
         if (!Array.isArray(queries) || !queries.length) return "";
         const rows = queries.map((q) => {
+          const scopeNote = q.scoped
+            ? `<div class="hint" style="margin-top:6px;font-style:italic">+ m-dash scopes this to your game automatically (a <code style="font-family:var(--font-mono)">$match</code>/<code style="font-family:var(--font-mono)">$replaceWith</code> wrapper you don't write).</div>`
+            : "";
           const body = [
             renderMongoField("filter", q.filter),
             renderMongoField("pipeline", q.pipeline),
             renderMongoField("update", q.update),
             renderMongoField("document", q.document),
             renderMongoField("sort", q.sort),
+            scopeNote,
             renderExplain(q.explain),
           ].filter(Boolean).join("");
-          return `<details class="mongo-trace" style="margin-top:4px"><summary style="cursor:pointer"><code style="font-family:var(--font-mono);color:var(--cyan)">db.${esc(q.collection)}.${esc(q.op)}(…)</code></summary>${body}</details>`;
+          const copy = copyBtn(traceToShell(q), "Query copied — paste into Compass or mongosh");
+          return `<details class="mongo-trace" style="margin-top:4px"><summary style="cursor:pointer;display:flex;align-items:center;gap:8px"><code style="font-family:var(--font-mono);color:var(--cyan);flex:1;min-width:0">db.${esc(q.collection)}.${esc(q.op)}(…)</code>${copy}</summary>${body}</details>`;
         }).join("");
         return `<div style="margin-top:10px"><div class="hint" style="margin-bottom:4px">The MongoDB this actually ran — this is the query language, worth learning:</div>${rows}</div>`;
       }
@@ -2349,25 +2409,42 @@ mDash.ui.lobby(document.getElementById("lobby"), {
         }
         return `<div class="code-box" style="border-color:rgba(255,107,139,0.42)"><div style="color:var(--coral);font-weight:620;font-size:12.5px;margin-bottom:6px">✕ ${esc(r.code || "error")} · ${esc(r.ms)} ms</div><pre style="color:#ffd6df">${esc(r.error)}</pre>${trace}</div>`;
       }
+      function fnQueryToShell(q) {
+        const coll = `db.${(q.collection || "").trim() || "collection"}`;
+        if (q.op === "aggregate") return `${coll}.aggregate(${(q.pipelineText || "[]").trim()})`;
+        const filter = (q.filterText || "").trim() || "{}";
+        if (q.op === "countDocuments") return `${coll}.countDocuments(${filter})`;
+        return `${coll}.${q.op}(${filter})`;
+      }
       function renderFnQueryPanel() {
         const q = state.fnQuery;
         const isAgg = q.op === "aggregate";
+        const cols = state.fnCollections || [];
+        const loaded = Array.isArray(state.fnCollections);
         const res = q.result
           ? renderFnQueryResult(q.result)
           : `<div class="code-box"><span class="hint">Run a find or an aggregation against this game's own data, and see the result, the exact MongoDB, and its explain.</span></div>`;
+        const chips = cols.length
+          ? `<div class="hint" style="margin:0;display:flex;flex-wrap:wrap;gap:6px;align-items:center">your collections: ${cols.map((c) => `<button type="button" class="chip-coll" data-fn-coll="${esc(c)}">${esc(c)}</button>`).join("")}</div>`
+          : (loaded ? `<p class="hint" style="margin:0">No collections yet — run a function that writes data, then explore it here.</p>` : "");
+        const datalist = `<datalist id="fnQueryCollList">${cols.map((c) => `<option value="${esc(c)}"></option>`).join("")}</datalist>`;
         return `
           <div class="card" style="display:flex;flex-direction:column;gap:12px;min-width:0">
             <div class="section-title" style="margin:0">
               <h3>🍃 MongoDB Playground</h3>
-              <button class="btn btn-sm btn-cyan" id="btnRunFnQuery">Run query</button>
+              <div style="display:flex;gap:6px;align-items:center">
+                <button class="btn btn-sm copy-btn" id="btnCopyFnQuery" title="Copy this query for Compass or mongosh">Copy query</button>
+                <button class="btn btn-sm btn-cyan" id="btnRunFnQuery">Run query</button>
+              </div>
             </div>
             <p class="hint" style="margin:0">Read-only, over the same data your functions see (scoped to this game). The fastest way to get fluent in MongoDB's query and aggregation language.</p>
             <div style="display:grid;grid-template-columns:1fr 170px;gap:10px">
-              <div class="field" style="margin:0"><label>Collection</label><input class="input" id="fnQueryColl" value="${esc(q.collection)}" placeholder="wallets" /></div>
+              <div class="field" style="margin:0"><label>Collection</label><input class="input" id="fnQueryColl" list="fnQueryCollList" autocomplete="off" value="${esc(q.collection)}" placeholder="wallets" />${datalist}</div>
               <div class="field" style="margin:0"><label>Operation</label><select class="input" id="fnQueryOp">
                 ${["find", "findOne", "countDocuments", "aggregate"].map((o) => `<option value="${o}" ${q.op === o ? "selected" : ""}>${o}</option>`).join("")}
               </select></div>
             </div>
+            ${chips}
             <div class="field" id="fnQueryFilterField" style="margin:0;${isAgg ? "display:none" : ""}"><label>Filter (JSON)</label><textarea class="code-editor" id="fnQueryFilter" rows="3" spellcheck="false">${esc(q.filterText)}</textarea></div>
             <div class="field" id="fnQueryPipelineField" style="margin:0;${isAgg ? "" : "display:none"}"><label>Pipeline (JSON array of stages)</label><textarea class="code-editor" id="fnQueryPipeline" rows="6" spellcheck="false" wrap="off" style="white-space:pre;overflow-x:auto">${esc(q.pipelineText)}</textarea></div>
             <div>${res}</div>
@@ -2382,8 +2459,14 @@ mDash.ui.lobby(document.getElementById("lobby"), {
         q.pipelineText = val("fnQueryPipeline", q.pipelineText);
       }
       function bindFnQuery(app) {
+        loadFnCollections(app);
         const opSel = document.getElementById("fnQueryOp");
         if (opSel) opSel.onchange = () => { syncFnQueryFromDom(); render(); };
+        document.querySelectorAll("[data-fn-coll]").forEach((chip) => {
+          chip.onclick = () => { syncFnQueryFromDom(); state.fnQuery.collection = chip.getAttribute("data-fn-coll"); render(); };
+        });
+        const copyQ = document.getElementById("btnCopyFnQuery");
+        if (copyQ) copyQ.onclick = () => { syncFnQueryFromDom(); copyText(fnQueryToShell(state.fnQuery), "Query copied — paste into Compass or mongosh"); };
         const runBtn = document.getElementById("btnRunFnQuery");
         if (!runBtn) return;
         runBtn.onclick = async () => {
@@ -2453,7 +2536,10 @@ mDash.ui.lobby(document.getElementById("lobby"), {
             <div class="field" style="margin:0"><textarea class="code-editor" id="assistantInput" rows="2" placeholder="Ask the builder to create or change ${kind === "rule" ? "a rulebook" : "a function"}… (⌘/Ctrl+Enter to send)" ${a.busy ? "disabled" : ""}>${esc(onThisKind ? a.input : "")}</textarea></div>
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
               ${runToggle}
-              <button class="btn btn-sm btn-primary" id="btnAssistantSend" ${a.busy ? "disabled" : ""}>${a.busy ? "Thinking…" : "Send"}</button>
+              <div style="display:flex;align-items:center;gap:10px">
+                ${a.turnsLeft != null ? `<span class="hint" title="AI-builder turns left for this game today — resets at 00:00 UTC">${a.turnsLeft} left today</span>` : ""}
+                <button class="btn btn-sm btn-primary" id="btnAssistantSend" ${a.busy ? "disabled" : ""}>${a.busy ? "Thinking…" : "Send"}</button>
+              </div>
             </div>
           </div>`;
       }
@@ -2489,6 +2575,7 @@ mDash.ui.lobby(document.getElementById("lobby"), {
           a.draft = data.draft || null;
           a.ran = data.ran || null;
           a.mql = data.mql || [];
+          if (typeof data.turnsLeft === "number") a.turnsLeft = data.turnsLeft;
         } catch (err) {
           a.messages.push({ role: "assistant", content: `⚠ ${err.message}` });
         } finally {
@@ -2646,6 +2733,18 @@ mDash.ui.lobby(document.getElementById("lobby"), {
       async function loadFnLogs(app) {
         const res = await studioApi("GET", `/v1/studio/apps/${encodeURIComponent(app.id)}/functions/logs`).catch(() => ({ data: [] }));
         state.fnLogs = Array.isArray(res.data) ? res.data : [];
+      }
+
+      // Populates the playground's collection picker from the game's real data
+      // (db.fn_data.distinct("c", { a: gameId })). Fetched once per app.
+      async function loadFnCollections(app) {
+        if (state.fnCollectionsFor === app.id) return;
+        state.fnCollectionsFor = app.id;
+        state.fnCollections = null; // drop a previous app's collections while loading
+        const res = await studioApi("GET", `/v1/studio/apps/${encodeURIComponent(app.id)}/fn-collections`).catch(() => ({ data: { collections: [] } }));
+        const cols = (res.data && res.data.collections) || [];
+        state.fnCollections = Array.isArray(cols) ? cols : [];
+        render();
       }
 
       function bindFunctionsEvents(app) {

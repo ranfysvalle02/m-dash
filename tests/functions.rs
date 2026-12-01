@@ -770,6 +770,24 @@ async fn studio_runs_the_full_mql_surface_and_shows_the_query_trace() {
             .any(|s| s.get("$group").is_some()),
         "the aggregate trace keeps the $group stage: {agg}"
     );
+    // The trace shows the builder's own stages, not the m-dash scoping wrapper.
+    assert_eq!(
+        agg["scoped"], true,
+        "the aggregate trace is flagged scoped: {agg}"
+    );
+    assert!(
+        !agg["pipeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s.get("$replaceWith").is_some() || s.get("$limit").is_some()),
+        "the aggregate trace hides the $replaceWith/$limit wrapper: {agg}"
+    );
+    // Aggregate explain is now summarized from the $cursor stage's executionStats.
+    assert!(
+        agg["explain"]["docsExamined"].is_number(),
+        "the aggregate explain reports docsExamined: {agg}"
+    );
     let expr = queries
         .iter()
         .find(|q| q["op"] == "find" && q["filter"].get("$expr").is_some())
@@ -798,6 +816,28 @@ async fn studio_runs_the_full_mql_surface_and_shows_the_query_trace() {
     assert_eq!(q["data"]["ok"], true, "{q}");
     assert_eq!(q["data"]["result"], json!([{ "_id": "a", "coins": 60 }]));
     assert_eq!(q["data"]["queries"][0]["op"], "aggregate");
+    assert_eq!(q["data"]["queries"][0]["scoped"], true, "{q}");
+    assert!(
+        q["data"]["queries"][0]["explain"]["docsExamined"].is_number(),
+        "aggregate explain is populated in the playground: {q}"
+    );
+
+    // The playground's collection picker is fed by the game's real data.
+    let (status, cols) = studio(
+        Method::GET,
+        format!("/v1/studio/apps/{id}/fn-collections"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{cols}");
+    assert!(
+        cols["data"]["collections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "wallets"),
+        "fn-collections lists the game's real collections: {cols}"
+    );
 
     // A find in the playground, with an explain summary.
     let (_, q) = studio(
