@@ -7,10 +7,10 @@ A field guide to the patterns the starters use and the mistakes they avoid. Each
 | Your game | `writePolicy` | How you build it |
 | --- | --- | --- |
 | Co-op, party, drawing, trivia | `any` | Every player writes with `room.update(state => ...)` |
-| Cards, dice, hidden roles, AI dealer, quiz host | `host` + **Blind Vault** | Run game rules in host browser JS (`room.host` + `room.dispatch`), while `room.deck` / `room.seal` / `room.roll` keep decks, hole cards, and dice blind on the server |
+| Cards, dice, hidden roles, bot dealer, quiz host | `host` + **Blind Vault** | Run game rules in host browser JS (`room.host` + `room.dispatch`), while `room.deck` / `room.seal` / `room.roll` keep decks, hole cards, and dice blind on the server |
 | Public ranked PvP where even the host can't be trusted | `wasm` | Optional server-side WASM referee (`room.act`); see [REFEREE.md](./REFEREE.md) |
 
-Most games—including **Blackjack vs AI Dealer** and **Poker**—never need WASM. Use `host` + Blind Vault so you write 100% normal browser JavaScript while the server protects every hidden card and random roll.
+Most games—including **Blackjack vs a bot dealer** and **Poker**—never need WASM. Use `host` + Blind Vault so you write 100% normal browser JavaScript while the server protects every hidden card and random roll.
 
 ## 2. Rooms that never miss an update
 
@@ -61,7 +61,7 @@ await room.update((state) => {
 - Keys can't contain `.` or start with `$`. Values are stored literally, never evaluated.
 - For anything faster than a few Hz (cursors, positions), see [section 7](#7-fast-moving-data).
 
-## 5. Hidden information, Blind Vault, & AI dealers
+## 5. Hidden information, Blind Vault, & bot dealers
 
 You have two layers of hidden state:
 
@@ -69,7 +69,7 @@ You have two layers of hidden state:
 2. **Server-Blind Vault (`room.deck`, `room.seal`, `room.roll`):** Lives in `rooms.vault` on MongoDB and is **never sent to any browser—not even the host**. Ideal for Blackjack, Poker, Sealed RPS, and fair dice in ordinary front-end JS:
 
 ```js
-// Host runs game rules + AI dealer loop in plain JS; guests call room.dispatch({ type: "hit" })
+// Host runs game rules + the bot dealer in plain JS; guests call room.dispatch({ type: "hit" })
 room.host(async (action, { state, callerId, reject }) => {
   if (action.type === "deal") {
     await room.vault.run([
@@ -89,7 +89,7 @@ room.host(async (action, { state, callerId, reject }) => {
 
 - `room.seal("move", "rock")` lets any member lock in a secret pick into the Blind Vault; `room.revealSealed("move", { to: "revealed" })` flips all picks at once.
 - `room.roll({ sides: 6, count: 2, to: "lastRoll" })` rolls fair dice on the server.
-- [Neon Blackjack vs AI Dealer](./starters/blackjack.html) shows the full pattern end to end.
+- [Neon Blackjack vs a bot dealer](./starters/blackjack.html) shows the full pattern end to end.
 
 ## Players: names and avatars
 

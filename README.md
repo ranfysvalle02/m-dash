@@ -78,11 +78,11 @@ docker compose up --build
 
 ## Starter Games
 
-Three complete games, each **one HTML file** with no build step and no backend code, built on the one-tag embed. Fork one and you have a working multiplayer game in minutes.
+Four complete games, each **one HTML file** with no build step and no backend code, built on the one-tag embed. Fork one and you have a working multiplayer game in minutes.
 
 | Starter | What it shows | Room mode | Policy / Vault |
 | --- | --- | --- | --- |
-| [**Neon Blackjack vs AI Dealer**](./starters/blackjack.html) | Solo or 4-player table with a server-shuffled 52-card shoe, blind dealer hole card, and AI dealer—100% browser JS using `room.host`, `room.dispatch`, and `room.vault` | `blackjack` | `host` + Blind Vault |
+| [**Neon Blackjack vs AI Dealer**](./starters/blackjack.html) | Solo or 4-player table with a server-shuffled 52-card shoe, blind dealer hole card, and a bot dealer (plain JS, no AI key)—100% browser JS using `room.host`, `room.dispatch`, and `room.vault` | `blackjack` | `host` + Blind Vault |
 | [**Neon Tic-Tac-Toe**](./starters/tic-tac-toe.html) | Private rooms with invite links, quick-match, and a server-side WASM referee that rejects out-of-turn moves even from devtools | `ttt` | `wasm` (`tic-tac-toe`) |
 | [**Sealed Rock-Paper-Scissors**](./starters/sealed-rps.html) | Hidden state: each throw is sealed on the server and only revealed when both players lock in | `rps` | `wasm` (`sealed-rps`) |
 | [**Reaction Rush**](./starters/reaction-rush.html) | Party rooms with live standings (optimistic CAS with retry), a global leaderboard that updates for everyone, and chat | `reaction-party` | `any` |
@@ -250,7 +250,8 @@ const dash = createDash({ url: "https://m-dash.example", app: "pk_…", stash })
 ## Core Capabilities & MongoDB Guarantees
 
 - **Leaderboards (`board_configs`, `scores`):** Atomic `$max`, `$min`, `$inc`, or `$set` score upserts; `never`, `daily`, `weekly` (true ISO-8601 week), and `monthly` periods with automatic TTL expiration; `client` vs. privileged `server` (`role: "admin"`) write policies; index-backed `top`, `me`, `around`, and opt-in `publicTop` queries.
-- **Rooms, Matchmaking, & Sandboxed WASM Referees (`rooms`, `room_hooks`):** Unambiguous room codes, capacity-safe `$expr` atomic joins, FIFO `quick-match`, aggregation-pipeline host migration on leave, host kick with automatic channel eviction via `rooms` collection pre-images (`changeStreamPreAndPostImages`), optimistic `stateVersion` CAS updates (`409 version_conflict`), and **server-authoritative WebAssembly room referees (`wasmtime`)** with zero WASI, `2 MB` memory ceilings, instruction fuel metering, and execution on Tokio's blocking pool behind a bounded executor (`MDASH_WASM_CONCURRENCY`, `503 wasm_busy` when saturated).
+- **Rooms, Matchmaking, & Sandboxed WASM Referees (`rooms`, `room_hooks`):** Unambiguous room codes, capacity-safe `$expr` atomic joins, FIFO `quick-match`, aggregation-pipeline host migration on leave, host kick with automatic channel eviction via `rooms` collection pre-images (`changeStreamPreAndPostImages`), optimistic `stateVersion` CAS updates (`409 version_conflict`), the **Blind Vault** (`rooms.vault`, stripped from every wire path; each player's own cards and sealed picks projected only to them as `myVault`), and **server-authoritative WebAssembly room referees (`wasmtime`)** with zero WASI, `2 MB` memory ceilings, instruction fuel metering, and execution on Tokio's blocking pool behind a bounded executor (`MDASH_WASM_CONCURRENCY`, `503 wasm_busy` when saturated).
+- **In-game AI (`/v1/ai/ask`):** Server-held model key, platform rules ahead of each game's instructions, JSON-schema replies, a per-player rate limit, and per-game and global daily quotas (`vibe_usage` counters).
 - **Chat & Presence (`messages`, `presence`):** Global, `lobby:{mode}`, `room:{code}`, and canonical `dm:{minUid}:{maxUid}` channels with strict subscribe/read/write authorization, rate limits, cursor history, and 45-second presence leases.
 - **Player Profiles (`profiles`):** One card per player per game (display name, generated avatar, bio), seeded on first sight, validated server-side, and propagated live to rooms, presence, and leaderboards (see [above](#player-profiles--generated-avatars)).
 - **Interest-Filtered Real-Time Engine (`routing.rs`, `stream.rs`, `hub.rs`):** Each `m-dash` process runs two MongoDB change streams: a **rooms** feed with exact per-event post-images, and an **activity** feed for `scores`, `messages`, `presence`, `signals`, `ephemeral` (5s TTL cross-node broadcast relay), `room_hooks`, and `profiles`. Each feed's server-side filter is exactly what that node's players watch. Events fan out through bounded `mpsc::channel(256)` queues so slow clients never stall the watcher. See [Scaling](#scaling-without-swapping-backends).
@@ -258,7 +259,7 @@ const dash = createDash({ url: "https://m-dash.example", app: "pk_…", stash })
 
 ### Authoritative WASM Rooms
 
-Deploy a referee to a room mode (`PUT /v1/rooms/modes/{mode}/hook`, or **Studio → WASM Referees**). With `enforcePolicy: true` (default):
+Deploy a referee to a room mode (`PUT /v1/rooms/modes/{mode}/hook`, or **Studio → Server Referees (WASM)**). With `enforcePolicy: true` (default):
 
 - Every new room in that mode gets `writePolicy: "wasm"` and starts from the hook's `initialState` (or `{}`); client-supplied starting state is ignored.
 - `PUT /v1/rooms/{code}/state` returns `403`; players call `room.act(action)` (`POST /v1/rooms/{code}/action` or WS `room.action`) and the referee decides the next state.

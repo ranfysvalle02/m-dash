@@ -1353,7 +1353,7 @@ room.sync((r) => console.log("live state:", r.state));
                 <h3>3. Build custom game logic in plain JS (zero-server tutorial)</h3>
                 <button class="btn btn-sm" id="btnJumpStarters">See Blackjack Starter →</button>
               </div>
-              <p class="hint" style="margin:0 0 10px">Write all your game logic in front-end JavaScript. Use <code style="font-family:var(--font-mono);color:var(--mint)">room.sync()</code> for live updates, <code style="font-family:var(--font-mono);color:var(--mint)">room.update()</code> for conflict-free co-op writes, and <code style="font-family:var(--font-mono);color:var(--mint)">room.host()</code> + the <strong>Blind Vault</strong> when you need hidden decks, hole cards, sealed picks, or an AI dealer (invisible even to the host's DevTools!).</p>
+              <p class="hint" style="margin:0 0 10px">Write all your game logic in front-end JavaScript. Use <code style="font-family:var(--font-mono);color:var(--mint)">room.sync()</code> for live updates, <code style="font-family:var(--font-mono);color:var(--mint)">room.update()</code> for conflict-free co-op writes, and <code style="font-family:var(--font-mono);color:var(--mint)">room.host()</code> + the <strong>Blind Vault</strong> when you need hidden decks, hole cards, sealed picks, or a bot dealer (invisible even to the host's DevTools!). Bots are plain JS and need no AI key; for language features use <code style="font-family:var(--font-mono);color:var(--mint)">mDash.ai.ask()</code>.</p>
               <div class="code-box"><pre>${esc(`// Example: Blackjack vs a bot dealer in front-end JS (no WASM, no server code, no AI key)
 await mDash.auth.guest();
 const room = (await mDash.rooms.joinInvite())
@@ -1372,7 +1372,7 @@ room.host(async (action, { state, callerId, reject }) => {
   }
   if (action.type === "stand") {
     await room.deck.reveal("dealerHole", { to: "dealer.cards", append: true });
-    // AI Dealer hits to 17 using server-drawn cards:
+    // The bot dealer hits to 17 using server-drawn cards:
     while (handValue(room.state.dealer.cards) < 17) {
       await room.deck.draw("shoe", { count: 1, to: "dealer.cards", append: true });
     }
@@ -1637,7 +1637,7 @@ await room.dispatch({ type: "deal" });`)}</pre></div>
 
       // ---- Vibe coding ------------------------------------------------------
       const VIBE_IDEAS = [
-        "Blackjack vs AI dealer: solo or 4-player table with a server-shuffled deck and hidden dealer hole card using room.deck and room.host.",
+        "Blackjack vs a bot dealer: solo or 4-player table with a server-shuffled deck and hidden dealer hole card using room.deck and room.host.",
         "A 2–6 player emoji guessing game: one player picks a secret word, others guess from emoji clues, with invite links and round scores.",
         "Neon snake with a global leaderboard and a live feed of new high scores.",
         "A trivia party for up to 8 friends: the host starts rounds, everyone answers within 15 seconds, live scoreboard.",
@@ -2102,7 +2102,7 @@ await room.dispatch({ type: "deal" });`)}</pre></div>
         return `
           <div style="display:flex;flex-direction:column;gap:18px">
             <div class="banner banner-info">
-              <span><strong>Tip:</strong> Building Blackjack, Poker, dice, sealed picks, or an AI dealer? You don't need WASM—use <code style="font-family:var(--font-mono)">room.host()</code>, <code style="font-family:var(--font-mono)">room.deck</code>, <code style="font-family:var(--font-mono)">room.seal()</code>, and <code style="font-family:var(--font-mono)">room.roll()</code> in browser JS! Use a WASM referee only when even the host player must not control turn validation.</span>
+              <span><strong>Tip:</strong> Building Blackjack, Poker, dice, sealed picks, or a bot dealer? You don't need WASM—use <code style="font-family:var(--font-mono)">room.host()</code>, <code style="font-family:var(--font-mono)">room.deck</code>, <code style="font-family:var(--font-mono)">room.seal()</code>, and <code style="font-family:var(--font-mono)">room.roll()</code> in browser JS! Use a WASM referee only when even the host player must not control turn validation.</span>
             </div>
             <div class="card">
               <div class="section-title">

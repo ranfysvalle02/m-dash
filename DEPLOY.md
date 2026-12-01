@@ -47,10 +47,10 @@ Recommended:
 | Key | Value | Notes |
 | --- | --- | --- |
 | `MDASH_METRICS_TOKEN` | a long random string | Without it, `GET /metrics` is **public** |
-| `GEMINI_API_KEY` | from Google AI Studio (secret) | Enables Studio → ✨ Vibe Code. Never sent to browsers |
+| `GEMINI_API_KEY` | from Google AI Studio (secret) | Enables Studio → ✨ Vibe Code and in-game `mDash.ai.ask`. Never sent to browsers |
 | `RUST_LOG` | `info` | Request logs are JSON lines |
 
-Optional (defaults are fine): `MSTASH_PUBLIC_URL` (the m-stash URL browsers use, if different from `MSTASH_API_URL`), `MDASH_ALLOWED_ORIGINS` (CORS, default `*`; per-game origins are still enforced by m-stash), `MDASH_WASM_CONCURRENCY`, `MDASH_WASM_FUEL`, `MDASH_VIBE_MODEL`, `MDASH_VIBE_JUDGE_MODEL`, `MDASH_STREAM_*`, TTLs. The full list is in the README's *Configuration & Safety Caps* table and [`.env.example`](./.env.example).
+Optional (defaults are fine): `MSTASH_PUBLIC_URL` (the m-stash URL browsers use, if different from `MSTASH_API_URL`), `MDASH_ALLOWED_ORIGINS` (CORS, default `*`; per-game origins are still enforced by m-stash), `MDASH_WASM_CONCURRENCY`, `MDASH_WASM_FUEL`, `MDASH_VIBE_MODEL`, `MDASH_VIBE_JUDGE_MODEL`, `MDASH_AI_MODEL`, `MDASH_AI_APP_DAILY_CAP` / `MDASH_AI_DAILY_CAP` (in-game AI quotas, default 300 per game and 5,000 overall per day), `MDASH_STREAM_*`, TTLs. The full list is in the README's *Configuration & Safety Caps* table and [`.env.example`](./.env.example).
 
 `.env` is for local runs only. It is git-ignored; never commit it. In Docker, Render injects the environment and `.env` is not read.
 

@@ -2,9 +2,9 @@
 
 > **Start here: you probably don't need WASM!**
 >
-> For 90% of games—including **Blackjack vs an AI Dealer**, **Poker**, **Sealed Rock-Paper-Scissors**, **Codenames**, and **dice/party games**—you can write **100% of your game logic in plain front-end JavaScript** using `mDash`'s listen-server helpers (`room.host`, `room.dispatch`, `room.update`) and the **Server-Blind Vault** (`room.deck`, `room.seal`, `room.roll`).
+> For 90% of games—including **Blackjack vs a bot dealer**, **Poker**, **Sealed Rock-Paper-Scissors**, **Codenames**, and **dice/party games**—you can write **100% of your game logic in plain front-end JavaScript** using `mDash`'s listen-server helpers (`room.host`, `room.dispatch`, `room.update`) and the **Server-Blind Vault** (`room.deck`, `room.seal`, `room.roll`).
 >
-> **Why?** The Blind Vault stores shuffled decks, face-down hole cards, and sealed picks in `rooms.vault` on MongoDB—**never sent to any browser, not even the host's DevTools**—while your front-end JS drives turns, scoring, and AI dealer loops. See [Neon Blackjack vs AI Dealer](./starters/blackjack.html) for a complete, playable single-file example.
+> **Why?** The Blind Vault stores shuffled decks, face-down hole cards, and sealed picks in `rooms.vault` on MongoDB—**never sent to any browser, not even the host's DevTools**—while your front-end JS drives turns, scoring, and bot dealers. See [Neon Blackjack vs AI Dealer](./starters/blackjack.html) for a complete, playable single-file example.
 
 Only drop down to a **WASM Referee** (`writePolicy: "wasm"`) when *not even the host player* can be trusted to validate turns (for example, public matchmaking for ranked/stakes PvP).
 

@@ -11,7 +11,7 @@ Every generated game runs on the same platform as the starters: real player acco
 ## Turn it on
 
 ```bash
-GEMINI_API_KEY=…                          # server-side only, never sent to browsers
+GEMINI_API_KEY=…                          # server-side only, never sent to browsers (also powers mDash.ai.ask)
 MDASH_PUBLIC_URL=https://m-dash.example   # vibe coding deploys through hosting,
 MDASH_SITES_URL=https://*.play.m-dash.example   # so hosting must be on too (see HOSTING.md)
 ```
@@ -38,7 +38,7 @@ The contract in [`vibe.rs`](./src/vibe.rs) is the same API surface a human would
 - One HTML document, inline CSS and JS only, the m-dash embed tag in `<head>`.
 - Guest play via `mDash.auth.guest()` (no identity kept in the game's own storage, so Studio's 👥 2-Player Preview works), sign-in via `mStash.login`, and a setup message if `window.mDash` is missing.
 - Bots and dealers as plain game code; optional language AI through `mDash.ai.ask` with a local fallback when it is off or over quota.
-- Rooms with a lobby (quick match, private room, join by code), `?room=CODE` invite links, `room.sync()` (or subscribe-then-get), `room.update()` (or `setState` with `ifVersion` + retry on `version_conflict`), and `room.host()` / `room.dispatch()` + Blind Vault (`room.deck`, `room.seal`, `room.revealSealed`, `room.roll`) for card games, dice, and AI dealers.
+- Rooms with a lobby (quick match, private room, join by code), `?room=CODE` invite links, `room.sync()` (or subscribe-then-get), `room.update()` (or `setState` with `ifVersion` + retry on `version_conflict`), and `room.host()` / `room.dispatch()` + Blind Vault (`room.deck`, `room.seal`, `room.revealSealed`, `room.roll`) for card games, dice, and bot dealers.
 - `state.private[uid]` for hands and secret picks.
 - Profiles: show players with `mDash.avatars.url(...)` and their `displayName` inserted as text, offer a small profile editor, and key game state by `userId`/`username`, never by display name.
 - Leaderboards, chat, `resync` handling, and errors shown in the page (sign out on `401`).
