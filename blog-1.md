@@ -1,7 +1,5 @@
 # The Live Layer: Running Multiplayer on MongoDB Change Streams and Zero Redis
 
-*14 min read*
-
 Multiplayer prototypes have never been cheaper to assemble—or faster to collapse once two strangers join the same room. Teams stitch together a managed auth service, a Redis pub/sub cluster, a presence cache, and a handful of optimistic REST endpoints to ship a playable weekend demo, then spend the next six months debugging torn lobbies, ghost players, and split-brain state whenever a socket drops.
 
 Every game that grows past single-player discovers it actually needs **two distinct backends**, and trying to force one engine to impersonate the other is where systems rot.
@@ -105,7 +103,7 @@ Optimistic Compare-And-Swap (`writePolicy: "any"` or `"host"`) is ideal when pee
 
 Traditionally, moving rules off the client meant standing up a fleet of custom stateful game servers per title—destroying the multi-tenant simplicity we just earned. **`m-dash` closes that gap two ways, and neither needs a game server.**
 
-The first runs the rules inside MongoDB itself. A creator writes a JSON rulebook (each action's parameters, `require` checks, and `set` steps as aggregation expressions over `$state`) or picks a built-in one (`tic-tac-toe`, `sealed-rps`, `blackjack`, `dice-race`). Every move compiles to a single `findOneAndUpdate`: the checks become the filter's `$expr`, the state changes become an update pipeline, client parameters enter only as `$literal`, and shuffles and dice use `$rand`. MongoDB evaluates the rules and writes the result in one atomic operation, so two racing moves can't both apply, and the Blackjack dealer is literally the database. [RULES.md](./RULES.md) covers the format.
+The first runs the rules inside MongoDB itself. A creator writes a JSON rulebook (each action's parameters, `require` checks, and `set` steps as aggregation expressions over `$state`) or picks a built-in one (`tic-tac-toe`, `sealed-rps`, `blackjack`, `dice-race`). Every move compiles to a single `findOneAndUpdate`: the checks become the filter's `$expr`, the state changes become an update pipeline, client parameters enter only as `$literal`, and shuffles and dice use `$rand`. MongoDB evaluates the rules and writes the result in one atomic operation, so two racing moves can't both apply, and the Blackjack dealer is literally the database.
 
 The second, for logic aggregation expressions can't express, **embeds `wasmtime` directly inside the room mutation loop.** A creator attaches a WebAssembly referee module—either human-readable `.wat` edited live in **m-dash Studio** or a compiled `.wasm` binary from Rust, Zig, C, or AssemblyScript—to any room mode (`PUT /v1/rooms/modes/{mode}/hook`). From that instant, four invariants lock into place:
 

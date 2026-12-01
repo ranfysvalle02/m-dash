@@ -1,7 +1,5 @@
 # The Secret We Never Keep: Zero-Credential Multiplayer and the One-Tag Studio
 
-*8 min read*
-
 Every time two backend services meet, somebody reaches for a god-key.
 
 A shared `JWT_SECRET` gets copied into a second deployment's environment variables. A long-lived `sk_…` service key lands in a config map "just so the game server can verify users." Within a month, two codebases share one cryptographic blast radius, key rotation requires a coordinated maintenance window, and a single leaked `.env` compromises both player identity and live infrastructure at once.

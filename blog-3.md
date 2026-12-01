@@ -1,7 +1,5 @@
 # The Database Is the Referee: Game Rules as One Atomic MongoDB Update
 
-*9 min read*
-
 Every multiplayer game eventually asks the same question: **who decides?**
 
 When player one hits, somebody has to check it's their turn, draw the card, add it up, and decide whether they busted. If a player's browser decides, the rules hold only until someone opens devtools. If a server decides, someone has to write, deploy, scale, and babysit that server for every game they ship.
@@ -10,7 +8,7 @@ When player one hits, somebody has to check it's their turn, draw the card, add 
 
 ## Three Answers to "Who Decides?"
 
-**1. A WebAssembly referee.** Our first authoritative mode compiled a rules module and ran it in `wasmtime` on every action ([blog 1](./blog-1.md) covers it). It is fast, sandboxed, and fully authoritative. It also asks a web developer who wanted to build Blackjack to write Rust or WAT, understand a host ABI, and think about fuel budgets. Nobody we showed it to wanted to.
+**1. A WebAssembly referee.** Our first authoritative mode compiled a rules module and ran it in `wasmtime` on every action — fast, fully authoritative, and sandboxed against a bare host ABI with a strict memory and instruction-fuel budget (the appendix *The referee we kept for the hard cases* sketches how it's bounded). It also asks a web developer who wanted to build Blackjack to write Rust or WAT, understand a host ABI, and think about fuel budgets. Nobody we showed it to wanted to.
 
 **2. The host's browser.** So we moved the rules into ordinary JavaScript. One player's tab runs `room.host(handler)`, everyone else sends actions with `room.dispatch(action)`, and a server-side **Blind Vault** keeps shuffled decks and face-down cards out of every browser, including the host's. We added durable action queues and automatic host takeover so a closed tab never strands the table. It is easy to write and pleasant to use.
 
@@ -102,7 +100,7 @@ Deployed rulebooks live in a `room_rules` collection. Every node caches them and
 
 ## The Costs We Chose to Pay
 
-**Rules are expressions, not programs.** There are no loops beyond bounded `$map` and `$reduce`, no recursion, and no early return. That's a feature for safety and a cost for anything like a chess engine. Deep search and long simulations still belong in a [WASM referee](./REFEREE.md), which m-dash keeps for exactly that.
+**Rules are expressions, not programs.** There are no loops beyond bounded `$map` and `$reduce`, no recursion, and no early return. That's a feature for safety and a cost for anything like a chess engine. Deep search and long simulations still belong in a sandboxed WASM referee, which m-dash keeps for exactly that — the appendix *The referee we kept for the hard cases* covers it.
 
 **Aggregation syntax is verbose.** `{ "$arrayElemAt": ["$state.board", "$$action.cell"] }` is not `board[cell]`. Helpers and `define`s take the edge off, and generative models write this syntax fluently, but a game in a rulebook is longer than the same game in JavaScript.
 
@@ -112,7 +110,7 @@ Deployed rulebooks live in a `room_rules` collection. Every node caches them and
 
 **`$rand` is fair, not cryptographic.** It is fine for cards and dice in a game. It is not what you'd use to deal real-money poker.
 
-**There are a few sharp MongoDB edges.** A missing field is not `null`. `$arrayElemAt` with `-1` returns the last element. A conditional `set` on a nested path creates its parent even when skipped, so the compiler now requires that parent to be declared. [RULES.md](./RULES.md) lists them all, and Studio's simulator is the fastest way to find the rest.
+**There are a few sharp MongoDB edges.** A missing field is not `null`. `$arrayElemAt` with `-1` returns the last element. A conditional `set` on a nested path creates its parent even when skipped, so the compiler now requires that parent to be declared. There are a handful more like these, and Studio's simulator — which runs your move against a state you type and shows the next state — is the fastest way to find them.
 
 ## Who Decides, Now
 
@@ -121,7 +119,7 @@ Deployed rulebooks live in a `room_rules` collection. Every node caches them and
 | Anything a player would cheat at: turns, cards, dice, sealed picks, a dealer | Inside MongoDB, from a rulebook |
 | Co-op, party, casual, among friends | In the browser, with `room.update()` or a host tab and the Blind Vault |
 | Logic expressions can't express | A sandboxed WASM referee |
-| Logic outside a room: rewards, shops, XP, paying the winner | A [server function](./FUNCTIONS.md): one JS file, sandboxed, with the game's own collections; add `export const on = "room.end"` and it runs by itself when MongoDB ends a game |
+| Logic outside a room: rewards, shops, XP, paying the winner | A **server function**: one JS file, sandboxed, with the game's own collections; add `export const on = "room.end"` and it runs by itself when MongoDB ends a game |
 
 Four rulebooks ship built in, so the most common games need no deploy at all:
 
@@ -169,11 +167,14 @@ db.rooms.findOneAndUpdate(
 - The size guard runs inside the pipeline: a move that would grow `state` past 32 KB restores the previous state and leaves `stateVersion` alone, which the caller detects and reports.
 - Each `$set` stage reads the state as the previous stage left it, which is why a rulebook's list of steps runs in order.
 - The post-image goes out through the rooms change stream with per-viewer projection, so the mover's response and everyone's live frame come from the same document.
-- `rulesEnd` is the rulebook's [`end`](./RULES.md#when-a-game-ends): who played and who won, decided in the same write. When its key changes (a settled round) and the game has a [function listening for `room.end`](./FUNCTIONS.md#run-on-game-events), the move runs inside a transaction that also queues the event, so payouts and XP follow every finished hand without the page reporting anything.
+- `rulesEnd` is the rulebook's `end` block — who played and who won, decided in the same write. When its key changes (a settled round) and the game has a server function listening for `room.end`, the move runs inside a transaction that also queues the event, so payouts and XP follow every finished hand without the page reporting anything.
+
+### Appendix: the referee we kept for the hard cases
+
+A rulebook is a filter and a pipeline, which is perfect for turns, cards, and dice but can't run a chess search or a long physics rollout — there are no unbounded loops in aggregation. So m-dash keeps the WebAssembly referee from its first authoritative mode for exactly those. A creator attaches a compiled `.wasm` module (or `.wat` edited live in Studio's simulator) to a room mode; from that moment, clients in that mode can only submit *actions*, never *outcomes*, and a direct state write returns `403`. Each action instantiates the cached module into a fresh `wasmtime::Store` against a bare `Linker` with **zero WASI** — no sockets, no filesystem, no clock — bounded by a 2 MB linear-memory ceiling, a 256 KB call stack, and an instruction-fuel budget that *traps* a runaway loop instead of hanging the node. Modules compile once and are cached by SHA-256 as a pre-linked instance, so a warm Tic-Tac-Toe move runs in roughly 10 µs. It commits through the same `stateVersion` compare-and-swap and change-stream fan-out as a rulebook move — the only difference is a Turing-complete referee for the rare game that earns one. The guest module sees nothing but a narrow buffer-and-state ABI the host provides — `caller_seat`, `member_count`, `read_input`, `set_output`, `board_get`/`board_set`, `secret_*`, `private_*`, `random_u32`, and `reject` — so a referee can read the move and the board, write the next state, keep hidden cards hidden, and roll server-seeded dice, and do nothing else at all.
 
 ### Further Reading
 
-- **[RULES.md](./RULES.md)** — The rulebook format, helpers, built-ins, deploying, seats, and errors.
 - **[MongoDB Manual: Updates with Aggregation Pipeline](https://www.mongodb.com/docs/manual/tutorial/update-documents-with-aggregation-pipeline/)** — The update form every move compiles to.
 - **[MongoDB Manual: `$expr`](https://www.mongodb.com/docs/manual/reference/operator/query/expr/)** — Aggregation expressions inside a query filter, which is where `require` checks run.
 - **[MongoDB Manual: `$documents`](https://www.mongodb.com/docs/manual/reference/operator/aggregation/documents/)** — Running a pipeline on inline documents, used for deploy-time checks and Studio's simulator.
