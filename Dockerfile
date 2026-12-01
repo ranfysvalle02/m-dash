@@ -14,6 +14,7 @@ RUN mkdir -p src \
 
 COPY src ./src
 COPY starters ./starters
+COPY rules ./rules
 RUN touch src/lib.rs src/main.rs && (cargo build --release --locked 2>/dev/null || cargo build --release)
 
 FROM debian:bookworm-slim AS runtime
