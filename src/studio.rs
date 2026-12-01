@@ -20,6 +20,22 @@ use crate::{
 };
 
 const STUDIO_HTML: &str = include_str!("studio.html");
+
+/// A short hash of this build's Studio page. The page carries it, and
+/// `/v1/studio/config` reports it, so a tab left open across a deploy notices it
+/// is running old Studio code and asks to reload.
+pub fn studio_build() -> &'static str {
+    static BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BUILD.get_or_init(|| {
+        use sha2::{Digest, Sha256};
+        hex::encode(&Sha256::digest(STUDIO_HTML.as_bytes())[..6])
+    })
+}
+
+fn studio_page() -> &'static str {
+    static PAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PAGE.get_or_init(|| STUDIO_HTML.replace("__STUDIO_BUILD__", studio_build()))
+}
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub async fn get_studio_ui() -> impl IntoResponse {
@@ -34,7 +50,7 @@ pub async fn get_studio_ui() -> impl IntoResponse {
                 HeaderValue::from_static("no-cache, no-store, must-revalidate"),
             ),
         ],
-        STUDIO_HTML,
+        studio_page(),
     )
 }
 
@@ -84,6 +100,7 @@ pub async fn get_studio_config(State(state): State<AppState>) -> Result<Json<Val
     Ok(Json(json!({
         "service": "m-dash",
         "instanceId": state.cfg.instance_id,
+        "studioBuild": studio_build(),
         "mstashApiUrl": state.cfg.mstash_public_url,
         "publicUrl": state.cfg.public_url,
         "upstreamReachable": upstream_reachable,

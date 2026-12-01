@@ -167,6 +167,7 @@ pub async fn init_state(
         rules: Default::default(),
         fn_permits: Arc::new(tokio::sync::Semaphore::new(cfg.fn_concurrency)),
         fn_wake: Default::default(),
+        demo_ready: Default::default(),
         fn_listeners: Cache::builder()
             .time_to_live(Duration::from_secs(2))
             .max_capacity(20_000)

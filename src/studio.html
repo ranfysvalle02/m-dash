@@ -768,6 +768,7 @@
   <script>
     (function () {
       const SESSION_KEY = "mdash:studio:session";
+      const STUDIO_BUILD = "__STUDIO_BUILD__";
       const state = {
         config: {
           mstashApiUrl: "",
@@ -860,6 +861,34 @@
       }
 
       let toastTimer = null;
+      // A tab left open across a deploy runs old Studio code (it would, say, skip
+      // a starter's new functions). Check on focus and every few minutes.
+      let staleShown = false;
+      async function checkStudioBuild() {
+        if (staleShown || document.hidden) return;
+        try {
+          const res = await fetch("/v1/studio/config", { cache: "no-store" });
+          const cfg = await res.json();
+          if (!cfg.studioBuild || cfg.studioBuild === STUDIO_BUILD) return;
+          staleShown = true;
+          const bar = document.createElement("div");
+          bar.id = "staleStudio";
+          bar.setAttribute("role", "alert");
+          bar.style.cssText = "position:fixed;left:50%;top:14px;transform:translateX(-50%);z-index:9999;display:flex;gap:12px;align-items:center;padding:10px 14px;border-radius:12px;background:#10141c;border:1px solid rgba(0,237,100,.45);color:#eef1f7;font:14px system-ui;box-shadow:0 10px 30px rgba(0,0,0,.5)";
+          bar.append("m-dash Studio was updated. Reload to use the new version before deploying anything.");
+          const btn = document.createElement("button");
+          btn.textContent = "Reload";
+          btn.className = "btn btn-sm btn-primary";
+          btn.onclick = () => location.reload();
+          bar.append(btn);
+          document.body.append(bar);
+        } catch {
+          // Offline or mid-deploy; try again later.
+        }
+      }
+      window.addEventListener("focus", checkStudioBuild);
+      setInterval(checkStudioBuild, 3 * 60 * 1000);
+
       function toast(msg, isErr = false) {
         const root = document.getElementById("toastRoot");
         root.innerHTML = `<div class="toast ${isErr ? "err" : ""}">${esc(msg)}</div>`;

@@ -428,6 +428,9 @@ pub struct AppState {
     /// `(appId, event)` → the functions listening, briefly cached so a move
     /// doesn't query `functions` every time. Deploys clear it on this node.
     pub fn_listeners: Cache<(String, String), Arc<Vec<String>>>,
+    /// Set once this server has made sure the `MDASH_DEMO_APP_KEY` game has its
+    /// starter functions.
+    pub demo_ready: Arc<AtomicBool>,
     /// Deployed MongoDB rulebooks by `(appId, mode)`, kept fresh by the change stream.
     pub rules: Arc<crate::rules::RulesCache>,
     pub limiter: Arc<RateLimiter>,

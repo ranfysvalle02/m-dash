@@ -265,6 +265,7 @@ impl FromRequestParts<AppState> for AuthedUser {
             .unwrap_or("");
 
         let (player, identity) = verify_token_with_mstash(state, app_pk, bearer).await?;
+        crate::starters::prepare_demo(state, &player);
         let profile = profiles::resolve(state, &player, &identity).await;
         Ok(AuthedUser { player, profile })
     }

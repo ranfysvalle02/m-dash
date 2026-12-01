@@ -1503,6 +1503,50 @@ pub async fn deploy(
     Ok(fn_wire(&saved, true))
 }
 
+/// Installs a template under its own name unless the game already has a
+/// function by that name (the game's own version always wins). Returns whether
+/// it was installed. One upsert, so two servers racing install it once.
+pub async fn install_template(
+    state: &AppState,
+    app_id: &str,
+    name: &str,
+) -> Result<bool, ApiError> {
+    let (_, access, _, _, source) = TEMPLATES
+        .iter()
+        .find(|t| t.0 == name)
+        .ok_or_else(|| ApiError::internal(format!("No function template '{name}'")))?;
+    let on = check_source(source.to_string())
+        .await
+        .map_err(|e| ApiError::internal(format!("Template {name}: {e}")))?;
+    let coll = functions(state);
+    if coll
+        .count_documents(doc! { "appId": app_id })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        >= MAX_FUNCTIONS
+    {
+        return Ok(false);
+    }
+    let now = bson_now();
+    let res = coll
+        .update_one(
+            doc! { "appId": app_id, "name": name },
+            doc! { "$setOnInsert": {
+                "source": *source,
+                "access": *access,
+                "on": &on,
+                "sha256": hex::encode(Sha256::digest(source.as_bytes())),
+                "createdAt": now,
+                "updatedAt": now,
+            } },
+        )
+        .upsert(true)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    events::forget(state, app_id).await;
+    Ok(res.upserted_id.is_some())
+}
+
 pub async fn list(state: &AppState, app_id: &str) -> Result<Vec<Value>, ApiError> {
     let mut cursor = functions(state)
         .find(doc! { "appId": app_id })

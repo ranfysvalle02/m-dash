@@ -220,6 +220,56 @@ const DEMO_HTML: &str = r##"<!doctype html>
 </body>
 </html>"##;
 
+/// Installs the functions a starter uses that the game doesn't have yet (the
+/// game's own versions win). Returns the names it installed.
+pub async fn ensure_functions(
+    state: &AppState,
+    app_id: &str,
+    starter_id: &str,
+) -> Result<Vec<String>, crate::error::ApiError> {
+    let Some(starter) = STARTERS.iter().find(|s| s.id == starter_id) else {
+        return Ok(Vec::new());
+    };
+    let mut installed = Vec::new();
+    for name in starter.functions {
+        if crate::functions::install_template(state, app_id, name).await? {
+            installed.push(name.to_string());
+        }
+    }
+    Ok(installed)
+}
+
+/// The operator's public demo (`MDASH_DEMO_APP_KEY`) sets itself up: m-dash only
+/// learns a game's id when one of its players signs in, so the first demo player
+/// on each server installs the Blackjack starter's missing functions (`awardXp`)
+/// in the background. Nobody has to press anything in Studio, and a deploy that
+/// adds a starter function reaches the demo by itself.
+pub fn prepare_demo(state: &AppState, player: &crate::auth::VerifiedPlayer) {
+    if state.cfg.demo_app_key.as_deref() != Some(player.app_pk.as_str())
+        || state
+            .demo_ready
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
+    let state = state.clone();
+    let app_id = player.app_id.clone();
+    tokio::spawn(async move {
+        match ensure_functions(&state, &app_id, "blackjack").await {
+            Ok(installed) if !installed.is_empty() => {
+                tracing::info!(app = %app_id, ?installed, "demo game: installed starter functions");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(app = %app_id, "demo game setup failed (will retry): {}", e.message);
+                state
+                    .demo_ready
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+    });
+}
+
 /// `GET /demo[?app=pk_…]`: the two-player demo for a game. Without `?app=`
 /// it uses `MDASH_DEMO_APP_KEY`, the operator's public demo.
 pub async fn get_demo(State(state): State<AppState>, Query(q): Query<PlayQuery>) -> Response {

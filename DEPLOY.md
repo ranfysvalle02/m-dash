@@ -105,6 +105,8 @@ To make the bare `https://m-dash.dev/demo` (the link in the README) work too:
 
 Visitors play as guests of that game. Its rooms, players, and boards are ordinary game data, so keep it separate from games you care about.
 
+The demo game keeps itself set up: the first demo player on each server installs any function the Blackjack starter uses that the game doesn't have yet (today `awardXp`, so every settled hand pops "+10 XP"). A function you deployed under the same name always wins, and nothing needs pressing again after a deploy that adds starter functions.
+
 ## 5. Verify a deploy
 
 ```bash

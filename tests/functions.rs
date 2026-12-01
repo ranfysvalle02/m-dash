@@ -1095,9 +1095,109 @@ async fn game_events_run_functions_once_and_put_xp_on_player_cards() {
         wait_for(|| async { (blackjack_runs().await >= round).then_some(()) }).await;
     }
     let gained = xp_of(&client, base, "bob").await.0 - before;
-    // Each round pays 10, or 25 for a win.
-    assert!([20, 35, 50].contains(&gained), "{gained}");
+    // Each round pays 10, or 25 for a win plus flaky's 2 to winners.
+    assert!([20, 37, 54].contains(&gained), "{gained}");
     tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
     let runs = blackjack_runs().await;
     assert_eq!(runs, 2, "one room.end per settled round");
+}
+
+#[tokio::test]
+async fn the_demo_game_sets_itself_up_and_never_replaces_your_functions() {
+    let Some(ctx) = setup_with(|cfg| cfg.demo_app_key = Some(APP.to_string())).await else {
+        eprintln!("skipping: MDASH_TEST_MONGO_URI unset");
+        return;
+    };
+    let client = reqwest::Client::new();
+    let base = ctx.base.as_str();
+
+    // A demo player signs in: the demo game gets the Blackjack starter's awardXp.
+    let (status, _) = call(
+        &client,
+        base,
+        Method::GET,
+        "/v1/profiles/me",
+        APP,
+        "alice",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let installed = wait_for(|| async {
+        let (status, body) = call(
+            &client,
+            base,
+            Method::GET,
+            "/v1/fn/awardXp",
+            APP,
+            "admin:ops",
+            None,
+        )
+        .await;
+        (status == 200).then_some(body)
+    })
+    .await;
+    assert_eq!(installed["on"], json!(["room.end", "board.best"]));
+    assert_eq!(installed["source"], template("awardXp"));
+
+    // A game's own version always wins over the template.
+    let mine = "export const on = 'room.end'; export default () => 'mine';";
+    deploy(&client, base, APP, "awardXp", mine).await;
+    let n = m_dash::starters::ensure_functions(&ctx.state, "unused-other-game", "blackjack")
+        .await
+        .unwrap();
+    assert_eq!(
+        n,
+        vec!["awardXp".to_string()],
+        "other games install their own copy"
+    );
+    let app_id = ctx
+        .state
+        .db
+        .collection::<Document>("functions")
+        .find_one(doc! { "name": "awardXp", "source": mine })
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("appId")
+        .unwrap()
+        .to_string();
+    let again = m_dash::starters::ensure_functions(&ctx.state, &app_id, "blackjack")
+        .await
+        .unwrap();
+    assert!(again.is_empty());
+    let (_, body) = call(
+        &client,
+        base,
+        Method::GET,
+        "/v1/fn/awardXp",
+        APP,
+        "admin:ops",
+        None,
+    )
+    .await;
+    assert_eq!(body["source"], mine);
+
+    // A Studio tab can tell it's running an old build.
+    let page = client
+        .get(format!("{base}/studio"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let (_, cfg) = call(
+        &client,
+        base,
+        Method::GET,
+        "/v1/studio/config",
+        APP,
+        "alice",
+        None,
+    )
+    .await;
+    let build = cfg["studioBuild"].as_str().unwrap();
+    assert_eq!(build.len(), 12);
+    assert!(page.contains(&format!("const STUDIO_BUILD = \"{build}\";")));
 }
