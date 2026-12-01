@@ -380,10 +380,7 @@ impl UpdateSpec {
         }
         match self {
             UpdateSpec::Doc(d) => {
-                let mut on_insert = d
-                    .get_document("$setOnInsert")
-                    .cloned()
-                    .unwrap_or_default();
+                let mut on_insert = d.get_document("$setOnInsert").cloned().unwrap_or_default();
                 on_insert.insert("d._id", ObjectId::new().to_hex());
                 d.insert("$setOnInsert", on_insert);
             }
@@ -567,9 +564,7 @@ fn validate_agg_stages(stages: &[Value]) -> Result<(), String> {
         // is safe; only code-running operators are refused.
         mql::guard_no_code(body)?;
         if name == "$facet" {
-            let facets = body
-                .as_object()
-                .ok_or("$facet takes named sub-pipelines")?;
+            let facets = body.as_object().ok_or("$facet takes named sub-pipelines")?;
             for sub in facets.values() {
                 let sub = sub
                     .as_array()
@@ -618,8 +613,11 @@ fn trace_find(
 fn summarize_explain(res: &Document) -> Value {
     let stats = res.get_document("executionStats").ok();
     let n = |key: &str| {
-        stats
-            .and_then(|s| s.get(key).and_then(Bson::as_i64).or_else(|| s.get(key).and_then(|b| b.as_i32().map(i64::from))))
+        stats.and_then(|s| {
+            s.get(key)
+                .and_then(Bson::as_i64)
+                .or_else(|| s.get(key).and_then(|b| b.as_i32().map(i64::from)))
+        })
     };
     json!({
         "returned": n("nReturned"),
@@ -1030,9 +1028,17 @@ impl Host {
                 let sort_doc = sort.unwrap_or_default();
                 if self.tracing() {
                     let explain = self
-                        .explain_find(&filter, &Some(proj.clone()), &Some(sort_doc.clone()), Some(1), None)
+                        .explain_find(
+                            &filter,
+                            &Some(proj.clone()),
+                            &Some(sort_doc.clone()),
+                            Some(1),
+                            None,
+                        )
                         .await;
-                    self.trace(trace_find("findOne", coll, &filter, &proj, &sort_doc, None, None, explain));
+                    self.trace(trace_find(
+                        "findOne", coll, &filter, &proj, &sort_doc, None, None, explain,
+                    ));
                 }
                 let found = data
                     .find_one(filter)
@@ -1057,10 +1063,23 @@ impl Host {
                 let sort_doc = sort.unwrap_or_default();
                 if self.tracing() {
                     let explain = self
-                        .explain_find(&filter, &Some(proj.clone()), &Some(sort_doc.clone()), Some(limit), Some(skip))
+                        .explain_find(
+                            &filter,
+                            &Some(proj.clone()),
+                            &Some(sort_doc.clone()),
+                            Some(limit),
+                            Some(skip),
+                        )
                         .await;
                     self.trace(trace_find(
-                        "find", coll, &filter, &proj, &sort_doc, Some(limit), Some(skip), explain,
+                        "find",
+                        coll,
+                        &filter,
+                        &proj,
+                        &sort_doc,
+                        Some(limit),
+                        Some(skip),
+                        explain,
                     ));
                 }
                 let mut cursor = data
@@ -1850,10 +1869,7 @@ pub async fn execute(
     .await
     .map_err(|e| ApiError::internal(format!("Function executor failed: {e}")))?;
 
-    let queries = trace
-        .lock()
-        .map(|t| t.clone())
-        .unwrap_or_default();
+    let queries = trace.lock().map(|t| t.clone()).unwrap_or_default();
     Ok(Outcome {
         result,
         logs,
@@ -2391,7 +2407,9 @@ pub async fn studio_query(
     let queries = trace.lock().map(|t| t.clone()).unwrap_or_default();
     Ok(match out {
         Ok(result) => json!({ "ok": true, "result": result, "ms": ms, "queries": queries }),
-        Err(e) => json!({ "ok": false, "error": e.message, "code": e.code, "ms": ms, "queries": queries }),
+        Err(e) => {
+            json!({ "ok": false, "error": e.message, "code": e.code, "ms": ms, "queries": queries })
+        }
     })
 }
 
@@ -2533,16 +2551,28 @@ mod tests {
 
     #[test]
     fn expr_filters_are_scoped_to_the_document() {
-        let f = scope_filter("app", "runs", &json!({ "$expr": { "$lt": ["$at", "$cutoff"] } }))
-            .unwrap();
+        let f = scope_filter(
+            "app",
+            "runs",
+            &json!({ "$expr": { "$lt": ["$at", "$cutoff"] } }),
+        )
+        .unwrap();
         let inner = f.get_array("$and").unwrap()[0].as_document().unwrap();
-        let lt = inner.get_document("$expr").unwrap().get_array("$lt").unwrap();
+        let lt = inner
+            .get_document("$expr")
+            .unwrap()
+            .get_array("$lt")
+            .unwrap();
         assert_eq!(lt[0].as_str().unwrap(), "$d.at");
         assert_eq!(lt[1].as_str().unwrap(), "$d.cutoff");
         // Code and context escapes are still refused inside $expr.
         assert!(
-            scope_filter("app", "c", &json!({ "$expr": { "$function": { "body": "1" } } }))
-                .is_err()
+            scope_filter(
+                "app",
+                "c",
+                &json!({ "$expr": { "$function": { "body": "1" } } })
+            )
+            .is_err()
         );
         assert!(scope_filter("app", "c", &json!({ "$expr": { "$eq": ["$$ROOT", 1] } })).is_err());
     }
@@ -2621,9 +2651,7 @@ mod tests {
             .is_ok()
         );
         // A join hidden inside a $facet sub-pipeline is still refused.
-        assert!(
-            validate_agg_stages(&[json!({ "$facet": { "a": [{ "$lookup": {} }] } })]).is_err()
-        );
+        assert!(validate_agg_stages(&[json!({ "$facet": { "a": [{ "$lookup": {} }] } })]).is_err());
         for bad in [
             json!({ "$lookup": { "from": "other" } }),
             json!({ "$unionWith": "c" }),
@@ -2631,7 +2659,10 @@ mod tests {
             json!({ "$merge": {} }),
             json!({ "$match": { "$expr": { "$where": "1" } } }),
         ] {
-            assert!(validate_agg_stages(std::slice::from_ref(&bad)).is_err(), "{bad}");
+            assert!(
+                validate_agg_stages(std::slice::from_ref(&bad)).is_err(),
+                "{bad}"
+            );
         }
     }
 

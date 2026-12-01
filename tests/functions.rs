@@ -752,7 +752,10 @@ async fn studio_runs_the_full_mql_surface_and_shows_the_query_trace() {
     .await;
     assert_eq!(status, 200, "{run}");
     assert_eq!(run["data"]["ok"], true, "{run}");
-    assert_eq!(run["data"]["result"]["totals"], json!({ "coins": 100, "players": 2 }));
+    assert_eq!(
+        run["data"]["result"]["totals"],
+        json!({ "coins": 100, "players": 2 })
+    );
     assert_eq!(run["data"]["result"]["overspent"], json!(["b"]));
     assert_eq!(run["data"]["result"]["aCoins"], 60);
 
@@ -800,12 +803,17 @@ async fn studio_runs_the_full_mql_surface_and_shows_the_query_trace() {
     let (_, q) = studio(
         Method::POST,
         format!("/v1/studio/apps/{id}/fn-query"),
-        Some(json!({ "collection": "wallets", "op": "find", "filter": { "coins": { "$gte": 60 } } })),
+        Some(
+            json!({ "collection": "wallets", "op": "find", "filter": { "coins": { "$gte": 60 } } }),
+        ),
     )
     .await;
     assert_eq!(q["data"]["ok"], true, "{q}");
     assert_eq!(q["data"]["result"].as_array().unwrap().len(), 2);
-    assert!(q["data"]["queries"][0]["explain"]["docsExamined"].is_number(), "{q}");
+    assert!(
+        q["data"]["queries"][0]["explain"]["docsExamined"].is_number(),
+        "{q}"
+    );
 
     // The playground cannot write or reach other games' data.
     for pipeline in [

@@ -202,7 +202,10 @@ pub async fn post_studio_assistant(
     if run_failed(&ran) {
         let fix = format!(
             "{base}\n\nYour draft was run and FAILED. Fix it and reply with the full corrected draft.\n{}",
-            fenced("run_result", &ran.as_ref().map(ToString::to_string).unwrap_or_default())
+            fenced(
+                "run_result",
+                &ran.as_ref().map(ToString::to_string).unwrap_or_default()
+            )
         );
         if let Ok(fixed) = generate(&state, &system, &fix).await {
             let reran = run_draft(&state, &app_id, &kind, &fixed, req.confirm_run).await;
@@ -280,10 +283,12 @@ async fn run_draft(
         args: parse_json(&proposal.sample_args).unwrap_or(Value::Null),
         source: Some(proposal.source.clone()),
     };
-    Some(match functions::studio_run(state, app_id, &name, req).await {
-        Ok(v) => v,
-        Err(e) => json!({ "ok": false, "error": e.message, "code": e.code }),
-    })
+    Some(
+        match functions::studio_run(state, app_id, &name, req).await {
+            Ok(v) => v,
+            Err(e) => json!({ "ok": false, "error": e.message, "code": e.code }),
+        },
+    )
 }
 
 async fn generate(state: &AppState, system: &str, user: &str) -> Result<Proposal, ApiError> {
@@ -345,7 +350,11 @@ fn system_prompt(kind: &str) -> String {
          {contract}\n\n\
          REFERENCE GUIDE (authoritative):\n{guide}\n\n\
          EXAMPLES THAT FOLLOW EVERY RULE:\n{examples}",
-        what = if kind == "rule" { "rulebook as a JSON string" } else { "function module source" },
+        what = if kind == "rule" {
+            "rulebook as a JSON string"
+        } else {
+            "function module source"
+        },
     )
 }
 
@@ -414,7 +423,9 @@ fn transcript(messages: &[ChatMsg], draft: &Option<DraftIn>) -> String {
         && let Some(src) = d.source.as_deref().filter(|s| !s.trim().is_empty())
     {
         let src: String = src.chars().take(MAX_DRAFT_CHARS).collect();
-        out.push_str("\n\nThe builder's current draft (revise this unless they ask for something new):\n");
+        out.push_str(
+            "\n\nThe builder's current draft (revise this unless they ask for something new):\n",
+        );
         out.push_str(&fenced("current_draft", &src));
     }
     out

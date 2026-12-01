@@ -102,7 +102,9 @@ fn guard(v: &Value, depth: usize, check_vars: bool) -> Result<(), String> {
 pub fn rewrite_paths(v: &Value, prefix: &str) -> Value {
     match v {
         Value::String(s) => Value::String(rewrite_path_str(s, prefix)),
-        Value::Array(items) => Value::Array(items.iter().map(|i| rewrite_paths(i, prefix)).collect()),
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|i| rewrite_paths(i, prefix)).collect())
+        }
         Value::Object(map) => {
             // `$literal` wraps data; copy it verbatim so "$x" inside it stays text.
             if map.len() == 1 && map.contains_key("$literal") {
