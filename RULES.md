@@ -17,6 +17,8 @@ mDash.ui.lobby(document.getElementById("lobby"), {
 
 That is the whole multiplayer part of [Neon Tic-Tac-Toe](./starters/tic-tac-toe.html). Open devtools and call `room.act("move", { cell: 0 })` out of turn, or try to write the board directly: MongoDB refuses both.
 
+Don't want to write the JSON by hand? Studio's **🤖 Rules Builder AI** (📜 Game Rules tab, when the m-dash has a model key) turns a plain-words description — "two-player Connect Four", "a dice game, first to 50" — into a complete rulebook, simulates it safely on a scratch room, fixes it from the real error, and shows the MongoDB behind each check so you learn as you go. *Use this draft →* drops it into the editor; you review and Deploy.
+
 - [Use a built-in rulebook](#built-in-rulebooks)
 - [Write your own in five minutes](#write-your-own)
 - [How a move runs](#how-a-move-runs)

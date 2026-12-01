@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>m-dash Studio — Player two has entered the game</title>
-  <meta name="description" content="Player two has entered the game. Rooms, game rules that run inside MongoDB, leaderboards, and live fan-out on the MongoDB you already run—no Redis, no game server, one script tag." />
+  <meta name="description" content="m-dash turns the MongoDB you already run into a complete multiplayer backend: real-time rooms, cheat-proof game rules the database referees, leaderboards, and server functions — added to any page with one script tag. No Redis, no game server." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Crect width='24' height='24' rx='6' fill='%23090F13'/%3E%3Ccircle cx='6.5' cy='15.5' r='3' fill='%2300ED64'/%3E%3Ccircle cx='17.5' cy='8.5' r='3' fill='%232AD4E8'/%3E%3Cpath d='M9 13.8L12.2 11.8L11.4 9.8L15 10.2' stroke='%23EDF4F7' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   <style>
     :root {
@@ -520,6 +520,28 @@
       line-height: 1.62;
       color: #d7e8f0;
     }
+    .mongo-trace {
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm, 8px);
+      background: rgba(42, 212, 232, 0.05);
+      padding: 7px 10px;
+    }
+    .mongo-trace > summary {
+      list-style: none;
+      font-size: 12.5px;
+    }
+    .mongo-trace > summary::-webkit-details-marker { display: none; }
+    .mongo-trace > summary::before { content: "▸ "; color: var(--cyan); }
+    .mongo-trace[open] > summary::before { content: "▾ "; }
+    .mongo-trace pre {
+      margin: 0;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.55;
+      color: #d7e8f0;
+      white-space: pre;
+      overflow-x: auto;
+    }
     .code-caption {
       font-size: 12px;
       color: var(--text-secondary);
@@ -736,6 +758,99 @@
       margin: 0 auto 20px;
     }
     .hidden { display: none !important; }
+
+    /* ============================================================
+       Motion & polish — subtle, consistent micro-interactions that
+       make the Studio feel responsive without ever getting noisy.
+       All of it is disabled under prefers-reduced-motion.
+       ============================================================ */
+    :root {
+      --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+      --ease-soft: cubic-bezier(0.4, 0, 0.2, 1);
+    }
+
+    /* Buttons: a gentle lift on hover, a crisp press on click. */
+    .btn { transition: background 0.16s var(--ease-soft), border-color 0.16s var(--ease-soft), box-shadow 0.2s var(--ease-soft), transform 0.12s var(--ease-soft); }
+    .btn:hover:not(:disabled) { transform: translateY(-1px); }
+    .btn:active:not(:disabled) { transform: translateY(0) scale(0.985); }
+
+    /* Cards and stats: lift and brighten their edge on hover. */
+    .card, .stat-card {
+      transition: border-color 0.2s var(--ease-soft), box-shadow 0.25s var(--ease-soft), transform 0.2s var(--ease-soft);
+    }
+    .stat-card:hover {
+      transform: translateY(-2px);
+      border-color: var(--border-strong);
+      box-shadow: 0 14px 34px rgba(0, 0, 0, 0.32);
+    }
+
+    /* Tabs: smooth color/background, and the active pill settles in. */
+    .tab-btn { transition: color 0.16s var(--ease-soft), background 0.16s var(--ease-soft), border-color 0.16s var(--ease-soft), transform 0.12s var(--ease-soft); }
+    .tab-btn:active { transform: scale(0.97); }
+    .tab-btn.active { animation: pillSettle 0.22s var(--ease-out); }
+    @keyframes pillSettle {
+      from { transform: translateY(1px) scale(0.98); opacity: 0.7; }
+      to { transform: none; opacity: 1; }
+    }
+
+    /* Tab content: a soft rise, played only when the tab really changes. */
+    .tab-panel.tab-enter { animation: tabIn 0.26s var(--ease-out) both; }
+    @keyframes tabIn {
+      from { opacity: 0; transform: translateY(10px); }
+      to { opacity: 1; transform: none; }
+    }
+
+    /* Segmented controls and sidebar items: fluid transitions. */
+    .seg button { transition: background 0.16s var(--ease-soft), color 0.16s var(--ease-soft); }
+    .game-item { transition: background 0.16s var(--ease-soft), border-color 0.16s var(--ease-soft), transform 0.14s var(--ease-soft); }
+    .game-item:hover { transform: translateX(2px); }
+
+    /* Chips, pills, banners: settle their borders smoothly. */
+    .chip, .mono-pill, .status-pill { transition: border-color 0.16s var(--ease-soft), background 0.16s var(--ease-soft), color 0.16s var(--ease-soft); }
+
+    /* The MongoDB query trace: a quiet reveal and a rotating caret. */
+    .mongo-trace { transition: background 0.16s var(--ease-soft), border-color 0.16s var(--ease-soft); }
+    .mongo-trace:hover { border-color: rgba(42, 212, 232, 0.3); }
+    .mongo-trace > summary::before { display: inline-block; transition: transform 0.18s var(--ease-soft); content: "▸ "; color: var(--cyan); }
+    .mongo-trace[open] > summary::before { content: "▸ "; transform: rotate(90deg); }
+    .mongo-trace[open] > *:not(summary) { animation: traceIn 0.2s var(--ease-out) both; }
+    @keyframes traceIn {
+      from { opacity: 0; transform: translateY(-3px); }
+      to { opacity: 1; transform: none; }
+    }
+
+    /* Inputs: a slightly springier focus ring. */
+    .input, .code-editor, .seg, select { transition: border-color 0.16s var(--ease-soft), box-shadow 0.18s var(--ease-soft), background 0.16s var(--ease-soft); }
+
+    /* Modals: the backdrop fades, the dialog rises and scales into place. */
+    .modal-backdrop { animation: backdropIn 0.18s var(--ease-soft) both; }
+    @keyframes backdropIn { from { opacity: 0; } to { opacity: 1; } }
+    .modal { animation: modalIn 0.24s var(--ease-out) both; }
+    @keyframes modalIn {
+      from { opacity: 0; transform: translateY(14px) scale(0.975); }
+      to { opacity: 1; transform: none; }
+    }
+
+    /* The live status dot gently breathes so "online" reads as alive. */
+    .dot:not(.offline):not(.paused) { animation: pulseDot 2.4s var(--ease-soft) infinite; }
+    @keyframes pulseDot {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(0, 237, 100, 0.5); }
+      55% { box-shadow: 0 0 0 5px rgba(0, 237, 100, 0); }
+    }
+
+    /* The brand mark lifts a touch on hover — a small sign of life. */
+    .brand-mark { transition: transform 0.2s var(--ease-out), box-shadow 0.2s var(--ease-out); }
+    .brand:hover .brand-mark { transform: translateY(-1px) rotate(-3deg); box-shadow: 0 0 30px rgba(0, 237, 100, 0.22); }
+
+    /* Respect the OS setting: no motion means no motion. */
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.001ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.001ms !important;
+        scroll-behavior: auto !important;
+      }
+    }
   </style>
   <script src="/mdash-embed.js" data-no-auto="true"></script>
 </head>
@@ -791,6 +906,8 @@
         fnTemplates: [],
         fnLogs: [],
         fnDraft: { name: "dailyReward", access: "player", source: "", argsText: "null", result: null },
+        fnQuery: { collection: "wallets", op: "aggregate", filterText: "{}", pipelineText: '[\n  { "$group": { "_id": null, "total": { "$sum": "$coins" }, "players": { "$count": {} } } }\n]', result: null },
+        assistant: { kind: "function", messages: [], input: "", busy: false, draft: null, ran: null, mql: [], open: false },
         rulesDraft: {
           mode: "ttt",
           text: "",
@@ -1301,11 +1418,14 @@ room.sync((r) => console.log("live state:", r.state));
         el.innerHTML = `
           ${statusHtml}
           <span class="status-pill">${esc(builder.email || "creator")} · <strong style="color:var(--mint)">${esc(plan)}</strong></span>
-          <button class="btn btn-sm" id="btnClaimModal">Claim Sandbox</button>
+          <button class="btn btn-sm" id="btnHowItWorksTop" title="A quick tour of rooms, rules, leaderboards, functions, and your keys">How it works</button>
+          <button class="btn btn-sm" id="btnClaimModal" title="Turn an ephemeral sandbox game into a permanent one, keeping its pk_ key">Claim Sandbox</button>
           <button class="btn btn-sm btn-primary" id="btnNewGameModal">+ New Game</button>
           <button class="btn btn-sm" id="btnSignOut">Sign out</button>
         `;
 
+        const howTop = document.getElementById("btnHowItWorksTop");
+        if (howTop) howTop.onclick = () => { state.modal = "how-it-works"; renderModal(); };
         document.getElementById("btnNewGameModal").onclick = () => {
           state.modal = "new-game";
           renderModal();
@@ -1331,7 +1451,9 @@ room.sync((r) => console.log("live state:", r.state));
             <div class="hero-head">
               <div class="hero-eyebrow"><span class="dot"></span> Live multiplayer · Zero Redis · One binary</div>
               <h1>Player two has entered the game.</h1>
-              <p>Rooms, game rules that run inside MongoDB, leaderboards, and live fan-out on the MongoDB you already run. Sign in to mint a <code style="font-family:var(--font-mono);color:var(--mint)">pk_</code> and ship.</p>
+              <p>Every multiplayer game needs the same plumbing: live rooms, a referee players can't cheat, leaderboards, and a little server code. m-dash gives you all of it on the MongoDB you already run — added to any page with one script tag. No Redis, no game server, nothing new to operate.</p>
+              <p style="margin-top:10px">Create a free builder account below and your first game gets a <strong>publishable key</strong> — a public <code style="font-family:var(--font-mono);color:var(--mint)" title="A publishable key is a public id for your game, like pk_live_ab12…. It's safe to put in your page's HTML. The matching secret sk_ key stays on your server and is never stored by m-dash.">pk_…</code> id that's safe to ship in your HTML — and you're live in minutes.</p>
+              <button type="button" class="btn btn-sm" id="btnHowItWorks" style="margin-top:14px">How m-dash works →</button>
             </div>
             <div class="card">
               ${canSignup ? `
@@ -2186,6 +2308,229 @@ mDash.ui.lobby(document.getElementById("lobby"), {
         `;
       }
 
+      // --- MongoDB query trace (shown in Run, the Playground, and the AI builder) ---
+      function renderMongoField(label, val) {
+        if (val === undefined || val === null) return "";
+        return `<div style="margin-top:6px"><div class="hint" style="margin-bottom:2px">${esc(label)}</div><pre style="margin:0">${esc(JSON.stringify(val, null, 2))}</pre></div>`;
+      }
+      function renderExplain(ex) {
+        if (!ex) return "";
+        const parts = [];
+        if (ex.index) parts.push(`index <strong style="color:var(--mint)">${esc(ex.index)}</strong>`);
+        else parts.push(`<strong style="color:var(--coral)">COLLSCAN</strong> (no index)`);
+        if (ex.docsExamined != null) parts.push(`${esc(ex.docsExamined)} docs examined`);
+        if (ex.keysExamined != null) parts.push(`${esc(ex.keysExamined)} keys`);
+        if (ex.returned != null) parts.push(`${esc(ex.returned)} returned`);
+        if (ex.ms != null) parts.push(`${esc(ex.ms)} ms`);
+        return `<div class="hint" style="margin-top:6px">explain · ${parts.join(" · ")}</div>`;
+      }
+      function renderQueryTrace(queries) {
+        if (!Array.isArray(queries) || !queries.length) return "";
+        const rows = queries.map((q) => {
+          const body = [
+            renderMongoField("filter", q.filter),
+            renderMongoField("pipeline", q.pipeline),
+            renderMongoField("update", q.update),
+            renderMongoField("document", q.document),
+            renderMongoField("sort", q.sort),
+            renderExplain(q.explain),
+          ].filter(Boolean).join("");
+          return `<details class="mongo-trace" style="margin-top:4px"><summary style="cursor:pointer"><code style="font-family:var(--font-mono);color:var(--cyan)">db.${esc(q.collection)}.${esc(q.op)}(…)</code></summary>${body}</details>`;
+        }).join("");
+        return `<div style="margin-top:10px"><div class="hint" style="margin-bottom:4px">The MongoDB this actually ran — this is the query language, worth learning:</div>${rows}</div>`;
+      }
+
+      // --- MongoDB playground (read-only find/aggregate against the game's data) ---
+      function renderFnQueryResult(r) {
+        const trace = renderQueryTrace(r.queries);
+        if (r.ok) {
+          const count = Array.isArray(r.result) ? `${r.result.length} doc${r.result.length === 1 ? "" : "s"} · ` : "";
+          return `<div class="code-box" style="border-color:rgba(0,237,100,0.35)"><div style="color:var(--mint);font-weight:620;font-size:12.5px;margin-bottom:6px">✓ ${count}${esc(r.ms)} ms</div><pre>${esc(JSON.stringify(r.result, null, 2))}</pre>${trace}</div>`;
+        }
+        return `<div class="code-box" style="border-color:rgba(255,107,139,0.42)"><div style="color:var(--coral);font-weight:620;font-size:12.5px;margin-bottom:6px">✕ ${esc(r.code || "error")} · ${esc(r.ms)} ms</div><pre style="color:#ffd6df">${esc(r.error)}</pre>${trace}</div>`;
+      }
+      function renderFnQueryPanel() {
+        const q = state.fnQuery;
+        const isAgg = q.op === "aggregate";
+        const res = q.result
+          ? renderFnQueryResult(q.result)
+          : `<div class="code-box"><span class="hint">Run a find or an aggregation against this game's own data, and see the result, the exact MongoDB, and its explain.</span></div>`;
+        return `
+          <div class="card" style="display:flex;flex-direction:column;gap:12px;min-width:0">
+            <div class="section-title" style="margin:0">
+              <h3>🍃 MongoDB Playground</h3>
+              <button class="btn btn-sm btn-cyan" id="btnRunFnQuery">Run query</button>
+            </div>
+            <p class="hint" style="margin:0">Read-only, over the same data your functions see (scoped to this game). The fastest way to get fluent in MongoDB's query and aggregation language.</p>
+            <div style="display:grid;grid-template-columns:1fr 170px;gap:10px">
+              <div class="field" style="margin:0"><label>Collection</label><input class="input" id="fnQueryColl" value="${esc(q.collection)}" placeholder="wallets" /></div>
+              <div class="field" style="margin:0"><label>Operation</label><select class="input" id="fnQueryOp">
+                ${["find", "findOne", "countDocuments", "aggregate"].map((o) => `<option value="${o}" ${q.op === o ? "selected" : ""}>${o}</option>`).join("")}
+              </select></div>
+            </div>
+            <div class="field" id="fnQueryFilterField" style="margin:0;${isAgg ? "display:none" : ""}"><label>Filter (JSON)</label><textarea class="code-editor" id="fnQueryFilter" rows="3" spellcheck="false">${esc(q.filterText)}</textarea></div>
+            <div class="field" id="fnQueryPipelineField" style="margin:0;${isAgg ? "" : "display:none"}"><label>Pipeline (JSON array of stages)</label><textarea class="code-editor" id="fnQueryPipeline" rows="6" spellcheck="false" wrap="off" style="white-space:pre;overflow-x:auto">${esc(q.pipelineText)}</textarea></div>
+            <div>${res}</div>
+          </div>`;
+      }
+      function syncFnQueryFromDom() {
+        const q = state.fnQuery;
+        const val = (id, fb) => { const el = document.getElementById(id); return el ? el.value : fb; };
+        q.collection = val("fnQueryColl", q.collection);
+        q.op = val("fnQueryOp", q.op);
+        q.filterText = val("fnQueryFilter", q.filterText);
+        q.pipelineText = val("fnQueryPipeline", q.pipelineText);
+      }
+      function bindFnQuery(app) {
+        const opSel = document.getElementById("fnQueryOp");
+        if (opSel) opSel.onchange = () => { syncFnQueryFromDom(); render(); };
+        const runBtn = document.getElementById("btnRunFnQuery");
+        if (!runBtn) return;
+        runBtn.onclick = async () => {
+          syncFnQueryFromDom();
+          const q = state.fnQuery;
+          const body = { collection: (q.collection || "").trim(), op: q.op };
+          try {
+            if (q.op === "aggregate") body.pipeline = JSON.parse(q.pipelineText || "[]");
+            else body.filter = q.filterText.trim() ? JSON.parse(q.filterText) : {};
+          } catch (err) {
+            return toast(`JSON error: ${err.message}`, true);
+          }
+          runBtn.disabled = true;
+          try {
+            const res = await studioApi("POST", `/v1/studio/apps/${encodeURIComponent(app.id)}/fn-query`, body);
+            state.fnQuery.result = res.data;
+            render();
+          } catch (err) {
+            toast(err.message, true);
+          } finally {
+            runBtn.disabled = false;
+          }
+        };
+      }
+
+      // --- AI builder (shared by the Functions and Rules tabs) ---
+      function renderAssistantRan(ran) {
+        const trace = renderQueryTrace(ran.queries);
+        if (ran.ok) {
+          const payload = ran.result !== undefined ? ran.result : (ran.state !== undefined ? ran.state : ran);
+          return `<div class="code-box" style="margin-top:8px;border-color:rgba(0,237,100,0.3)"><div class="hint" style="margin-bottom:4px">✓ the AI ran it${ran.ms != null ? ` · ${esc(ran.ms)} ms` : ""}</div><pre style="max-height:180px;overflow:auto">${esc(JSON.stringify(payload, null, 2))}</pre>${trace}</div>`;
+        }
+        return `<div class="code-box" style="margin-top:8px;border-color:rgba(255,107,139,0.42)"><div style="color:var(--coral);font-size:12.5px;margin-bottom:4px">✕ ${esc(ran.code || ran.kind || "error")} — the AI saw this and tried to fix it</div><pre style="color:#ffd6df;max-height:160px;overflow:auto">${esc(ran.error || "Rejected")}</pre>${trace}</div>`;
+      }
+      function renderAssistant(kind) {
+        const a = state.assistant;
+        const title = kind === "rule" ? "🤖 Rules Builder AI" : "🤖 Function Builder AI";
+        const enabled = state.config && state.config.assistant && state.config.assistant.enabled;
+        if (!enabled) {
+          return `<div class="card"><div class="section-title" style="margin:0 0 6px"><h3>${title}</h3></div><p class="hint" style="margin:0">Set <code style="font-family:var(--font-mono);color:var(--mint)">GEMINI_API_KEY</code> on this m-dash to turn on the AI builder — it writes and fixes ${kind === "rule" ? "rulebooks" : "functions"} grounded in the m-dash guides, runs them for you, and teaches the MongoDB query language as it goes.</p></div>`;
+        }
+        const onThisKind = a.kind === kind;
+        const msgs = (onThisKind && a.messages.length)
+          ? a.messages.map((m) => `<div style="margin:6px 0"><div class="hint">${m.role === "assistant" ? "AI builder" : "You"}</div><div style="white-space:pre-wrap;font-size:13px;color:${m.role === "assistant" ? "var(--text)" : "var(--text-secondary)"}">${esc(m.content)}</div></div>`).join("")
+          : `<p class="hint" style="margin:0">Describe what you want in plain words${kind === "rule" ? ' — "two-player Connect Four", "a dice game, first to 50"' : ' — "a daily login streak with a bonus every 7 days", "a shop that can\'t go negative"'} — and I\'ll write it, run it, and show you the MongoDB behind it.</p>`;
+        const mql = (onThisKind && (a.mql || []).length) ? `<div style="margin-top:8px">${a.mql.map((n) => `<details class="mongo-trace" style="margin-top:4px"><summary style="cursor:pointer"><strong style="color:var(--cyan)">${esc(n.title)}</strong></summary>${n.query ? `<pre style="margin:6px 0 0">${esc(n.query)}</pre>` : ""}<div class="hint" style="margin-top:4px">${esc(n.note)}</div></details>`).join("")}</div>` : "";
+        const draft = (onThisKind && a.draft && a.draft.source) ? `
+          <div class="code-box" style="margin-top:8px;border-color:rgba(0,237,100,0.3)">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
+              <span style="color:var(--mint);font-weight:620;font-size:12.5px">Proposed ${esc(a.draft.kind)}${a.draft.name ? `: ${esc(a.draft.name)}` : ""}</span>
+              <button class="btn btn-sm btn-primary" id="btnAssistantUse">Use this draft →</button>
+            </div>
+            <pre style="max-height:260px;overflow:auto">${esc(a.draft.source)}</pre>
+          </div>` : "";
+        const ran = (onThisKind && a.ran) ? renderAssistantRan(a.ran) : "";
+        const runToggle = kind === "function"
+          ? `<label class="hint" style="display:flex;align-items:center;gap:6px;cursor:pointer;margin:0"><input type="checkbox" id="assistantRun" ${a.confirmRun ? "checked" : ""}/> also run the draft against real data</label>`
+          : `<span class="hint" style="margin:0">Rule drafts are simulated safely — nothing is written.</span>`;
+        return `
+          <div class="card" style="display:flex;flex-direction:column;gap:10px">
+            <div class="section-title" style="margin:0">
+              <h3>${title}</h3>
+              ${(onThisKind && a.messages.length) ? `<button class="btn btn-sm" id="btnAssistantClear">Clear chat</button>` : ""}
+            </div>
+            <div style="max-height:340px;overflow:auto">${msgs}</div>
+            ${mql}${draft}${ran}
+            <div class="field" style="margin:0"><textarea class="code-editor" id="assistantInput" rows="2" placeholder="Ask the builder to create or change ${kind === "rule" ? "a rulebook" : "a function"}… (⌘/Ctrl+Enter to send)" ${a.busy ? "disabled" : ""}>${esc(onThisKind ? a.input : "")}</textarea></div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+              ${runToggle}
+              <button class="btn btn-sm btn-primary" id="btnAssistantSend" ${a.busy ? "disabled" : ""}>${a.busy ? "Thinking…" : "Send"}</button>
+            </div>
+          </div>`;
+      }
+      async function sendAssistant(app, kind) {
+        const a = state.assistant;
+        const text = (a.input || "").trim();
+        if (!text || a.busy) return;
+        if (a.kind !== kind) { a.messages = []; a.draft = null; a.ran = null; a.mql = []; }
+        a.kind = kind;
+        a.messages.push({ role: "user", content: text });
+        a.input = "";
+        a.busy = true;
+        render();
+        let draft = null;
+        if (a.draft && a.draft.source) {
+          draft = { name: a.draft.name, source: a.draft.source };
+        } else if (kind === "rule") {
+          syncRulesDraftFromDom();
+          draft = { name: state.rulesDraft.mode, source: state.rulesDraft.text };
+        } else {
+          syncFnDraftFromDom();
+          draft = { name: state.fnDraft.name, source: state.fnDraft.source };
+        }
+        try {
+          const res = await studioApi("POST", `/v1/studio/apps/${encodeURIComponent(app.id)}/assistant`, {
+            kind,
+            messages: a.messages,
+            draft,
+            confirmRun: !!a.confirmRun,
+          });
+          const data = res.data || {};
+          a.messages.push({ role: "assistant", content: data.reply || "(no reply)" });
+          a.draft = data.draft || null;
+          a.ran = data.ran || null;
+          a.mql = data.mql || [];
+        } catch (err) {
+          a.messages.push({ role: "assistant", content: `⚠ ${err.message}` });
+        } finally {
+          a.busy = false;
+          render();
+        }
+      }
+      function bindAssistant(app, kind) {
+        const input = document.getElementById("assistantInput");
+        const runChk = document.getElementById("assistantRun");
+        const sync = () => {
+          if (input) state.assistant.input = input.value;
+          if (runChk) state.assistant.confirmRun = runChk.checked;
+        };
+        const send = document.getElementById("btnAssistantSend");
+        if (send) send.onclick = () => { sync(); sendAssistant(app, kind); };
+        if (input) input.onkeydown = (e) => {
+          if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); sync(); sendAssistant(app, kind); }
+        };
+        if (runChk) runChk.onchange = sync;
+        const clear = document.getElementById("btnAssistantClear");
+        if (clear) clear.onclick = () => { Object.assign(state.assistant, { messages: [], draft: null, ran: null, mql: [] }); render(); };
+        const use = document.getElementById("btnAssistantUse");
+        if (use) use.onclick = () => {
+          const d = state.assistant.draft;
+          if (!d || !d.source) return;
+          if (d.kind === "rule") {
+            state.rulesDraft.text = d.source;
+            if (d.sampleState) state.rulesDraft.simStateText = d.sampleState;
+            if (d.sampleAction) state.rulesDraft.simActionText = d.sampleAction;
+            state.activeTab = "rules";
+            toast("Draft loaded into the rulebook editor. Review it, then Deploy to Mode.");
+          } else {
+            Object.assign(state.fnDraft, { name: d.name || state.fnDraft.name, access: d.access || "player", source: d.source, result: null });
+            if (d.sampleArgs) state.fnDraft.argsText = d.sampleArgs;
+            state.activeTab = "functions";
+            toast("Draft loaded into the function editor. Review it, then Deploy.");
+          }
+          render();
+        };
+      }
+
       function renderFunctionsTab() {
         const d = state.fnDraft;
         const isEventFn = /export\s+const\s+on\s*=/.test(d.source || "");
@@ -2210,14 +2555,15 @@ mDash.ui.lobby(document.getElementById("lobby"), {
           : `<span class="hint">No calls yet. Every call (from players, admins, or Run here) shows up for 3 days.</span>`;
         const result = d.result
           ? d.result.ok
-            ? `<div class="code-box" style="border-color:rgba(0,237,100,0.35)"><div style="color:var(--mint);font-weight:620;font-size:12.5px;margin-bottom:6px">✓ RETURNED · ${esc(d.result.ms)} ms · ${esc(d.result.ops)} ctx calls</div><pre>${esc(JSON.stringify(d.result.result, null, 2))}</pre>${(d.result.logs || []).length ? `<pre class="hint">${esc(d.result.logs.join("\n"))}</pre>` : ""}</div>`
-            : `<div class="code-box" style="border-color:rgba(255,107,139,0.42)"><div style="color:var(--coral);font-weight:620;font-size:12.5px;margin-bottom:6px">✕ ${esc(d.result.code || d.result.kind)} · ${esc(d.result.ms)} ms</div><pre style="color:#ffd6df">${esc(d.result.error)}</pre>${(d.result.logs || []).length ? `<pre class="hint">${esc(d.result.logs.join("\n"))}</pre>` : ""}</div>`
-          : `<div class="code-box"><span class="hint">Run shows what the function returns, its logs, and its time.</span></div>`;
+            ? `<div class="code-box" style="border-color:rgba(0,237,100,0.35)"><div style="color:var(--mint);font-weight:620;font-size:12.5px;margin-bottom:6px">✓ RETURNED · ${esc(d.result.ms)} ms · ${esc(d.result.ops)} ctx calls</div><pre>${esc(JSON.stringify(d.result.result, null, 2))}</pre>${(d.result.logs || []).length ? `<pre class="hint">${esc(d.result.logs.join("\n"))}</pre>` : ""}${renderQueryTrace(d.result.queries)}</div>`
+            : `<div class="code-box" style="border-color:rgba(255,107,139,0.42)"><div style="color:var(--coral);font-weight:620;font-size:12.5px;margin-bottom:6px">✕ ${esc(d.result.code || d.result.kind)} · ${esc(d.result.ms)} ms</div><pre style="color:#ffd6df">${esc(d.result.error)}</pre>${(d.result.logs || []).length ? `<pre class="hint">${esc(d.result.logs.join("\n"))}</pre>` : ""}${renderQueryTrace(d.result.queries)}</div>`
+          : `<div class="code-box"><span class="hint">Run shows what the function returns, its logs, its time — and the exact MongoDB it ran.</span></div>`;
         return `
           <div style="display:flex;flex-direction:column;gap:18px">
             <div class="banner banner-info">
-              <span><strong>Server code without a server.</strong> A function is one JavaScript file: ${mono("export default async function ({ user, args, db, rooms, boards, players, ai, log }) { … }")}. Players call it with ${mono('await mDash.fn("dailyReward")')}; it runs on m-dash with ${mono("user")} already verified, and ${mono("db.collection(\"wallets\")")} is this game's own data in MongoDB (findOne, find, insertOne, updateOne, findOneAndUpdate, deleteOne, …). Add ${mono('export const on = "room.end"')} (or ${mono('"board.best"')}) and it runs by itself when a rules game ends or a player beats their best on a server-written board, like ${mono("awardXp")}, which puts XP on every player's card. Use it for rewards, shops, inventories, XP, AI trivia whose answers stay on the server, and checking results before they reach a ${mono('writer: "server"')} leaderboard. Each call gets ${esc(fnCfg.timeoutMs || 2000)} ms, 32 MB, and 50 ctx calls, with no network.</span>
+              <span><strong>Server code without a server.</strong> A function is one JavaScript file: ${mono("export default async function ({ user, args, db, rooms, boards, players, ai, log }) { … }")}. Players call it with ${mono('await mDash.fn("dailyReward")')}; it runs on m-dash with ${mono("user")} already verified, and ${mono("db.collection(\"wallets\")")} is this game's own data in MongoDB (findOne, find, insertOne, updateOne, findOneAndUpdate, deleteOne, and now ${mono("aggregate")}). Add ${mono('export const on = "room.end"')} (or ${mono('"board.best"')}) and it runs by itself when a rules game ends or a player beats their best on a server-written board, like ${mono("awardXp")}, which puts XP on every player's card. Use it for rewards, shops, inventories, XP, AI trivia whose answers stay on the server, and checking results before they reach a ${mono('writer: "server"')} leaderboard. Each call gets ${esc(fnCfg.timeoutMs || 2000)} ms, 32 MB, and 50 ctx calls, with no network.</span>
             </div>
+            ${renderAssistant("function")}
             <div class="card">
               <div class="section-title">
                 <h3>Deployed Functions (${state.functions.length})</h3>
@@ -2280,6 +2626,7 @@ mDash.ui.lobby(document.getElementById("lobby"), {
                 </div>
               </div>
             </div>
+            ${renderFnQueryPanel()}
           </div>
         `;
       }
@@ -2302,6 +2649,8 @@ mDash.ui.lobby(document.getElementById("lobby"), {
       }
 
       function bindFunctionsEvents(app) {
+        bindAssistant(app, "function");
+        bindFnQuery(app);
         document.querySelectorAll("[data-fn-tpl]").forEach((btn) => {
           btn.onclick = () => {
             const tpl = state.fnTemplates.find((t) => t.name === btn.getAttribute("data-fn-tpl"));
@@ -2405,6 +2754,7 @@ mDash.ui.lobby(document.getElementById("lobby"), {
             <div class="banner banner-info">
               <span><strong>The database is the referee.</strong> A rulebook is JSON: each action lists its ${mono("params")}, the ${mono("require")} checks that must pass (with the message players see), and what to ${mono("set")}, written as MongoDB expressions over ${mono("$state")}. Every ${mono('room.act("move", { cell: 4 })')} becomes one atomic MongoDB update: no host, no game server, nothing to cheat. ${mono("state.secret")} never reaches any browser; ${mono("state.private[uid]")} reaches only that player.</span>
             </div>
+            ${renderAssistant("rule")}
             <div class="card">
               <div class="section-title">
                 <h3>Deployed Rules (${state.rules.length})</h3>
@@ -2499,6 +2849,7 @@ mDash.ui.lobby(document.getElementById("lobby"), {
       }
 
       function bindRulesEvents(app) {
+        bindAssistant(app, "rule");
         const parse = (text, what) => {
           try {
             return JSON.parse(text);
@@ -2878,22 +3229,24 @@ mDash.ui.lobby(document.getElementById("lobby"), {
                 <button type="button" class="tab-btn ${state.activeTab === "vibe" ? "active" : ""}" data-tab="vibe">✨ Vibe Code</button>
                 <button type="button" class="tab-btn ${state.activeTab === "starters" ? "active" : ""}" data-tab="starters">Starter Games</button>
                 <button type="button" class="tab-btn ${state.activeTab === "hosting" ? "active" : ""}" data-tab="hosting">Hosting</button>
-                <button type="button" class="tab-btn ${state.activeTab === "rules" ? "active" : ""}" data-tab="rules">📜 Game Rules</button>
-                <button type="button" class="tab-btn ${state.activeTab === "functions" ? "active" : ""}" data-tab="functions">⚡ Functions</button>
+                <button type="button" class="tab-btn ${state.activeTab === "rules" ? "active" : ""}" data-tab="rules" title="Write cheat-proof game rules as JSON. Every move is one atomic MongoDB update, so the database is the referee.">📜 Game Rules</button>
+                <button type="button" class="tab-btn ${state.activeTab === "functions" ? "active" : ""}" data-tab="functions" title="Server code without a server: rewards, shops, XP, checking results. Plus a MongoDB playground and an AI builder.">⚡ Functions</button>
                 <button type="button" class="tab-btn ${state.activeTab === "wasm" ? "active" : ""}" data-tab="wasm">Advanced: WASM</button>
                 <button type="button" class="tab-btn ${state.activeTab === "bench" ? "active" : ""}" data-tab="bench">Live Testbench</button>
                 <button type="button" class="tab-btn ${state.activeTab === "access" ? "active" : ""}" data-tab="access">Origins & Access</button>
               </div>
 
-              ${state.activeTab === "embed" ? renderEmbedTab(app) : ""}
-              ${state.activeTab === "vibe" ? renderVibeTab(app) : ""}
-              ${state.activeTab === "starters" ? renderStartersTab(app) : ""}
-              ${state.activeTab === "hosting" ? `<div id="hostingRoot">${renderHostingBody(app)}</div>` : ""}
-              ${state.activeTab === "rules" ? renderRulesTab() : ""}
-              ${state.activeTab === "functions" ? renderFunctionsTab() : ""}
-              ${state.activeTab === "wasm" ? renderWasmTab() : ""}
-              ${state.activeTab === "bench" ? renderTestbenchTab(app) : ""}
-              ${state.activeTab === "access" ? renderAccessTab(app) : ""}
+              <div class="tab-panel" id="tabPanel">
+                ${state.activeTab === "embed" ? renderEmbedTab(app) : ""}
+                ${state.activeTab === "vibe" ? renderVibeTab(app) : ""}
+                ${state.activeTab === "starters" ? renderStartersTab(app) : ""}
+                ${state.activeTab === "hosting" ? `<div id="hostingRoot">${renderHostingBody(app)}</div>` : ""}
+                ${state.activeTab === "rules" ? renderRulesTab() : ""}
+                ${state.activeTab === "functions" ? renderFunctionsTab() : ""}
+                ${state.activeTab === "wasm" ? renderWasmTab() : ""}
+                ${state.activeTab === "bench" ? renderTestbenchTab(app) : ""}
+                ${state.activeTab === "access" ? renderAccessTab(app) : ""}
+              </div>
             </section>
           </div>
         `;
@@ -2926,6 +3279,52 @@ mDash.ui.lobby(document.getElementById("lobby"), {
           return;
         }
 
+        if (state.modal === "how-it-works") {
+          const mono = (t) => `<code style="font-family:var(--font-mono);color:var(--mint)">${esc(t)}</code>`;
+          root.innerHTML = `
+            <div class="modal-backdrop" id="howBg">
+              <div class="modal" style="max-width:660px;max-height:86vh;overflow:auto">
+                <h3>How m-dash works</h3>
+                <p class="hint" style="margin:0 0 18px">m-dash is one small server that sits in front of the MongoDB you already run and gives any web page a complete multiplayer backend. You add it with a single script tag — ${mono('<script src="…/mdash.js">')} — and call it from the browser as ${mono("mDash")}. There's no second database, no Redis, and no game server to keep alive.</p>
+
+                <div style="display:flex;flex-direction:column;gap:12px">
+                  <div class="code-box" style="border-color:rgba(0,237,100,0.25)">
+                    <div style="color:var(--mint);font-weight:620;font-size:13px;margin-bottom:4px">🎮 Rooms — where players meet</div>
+                    <span class="hint">A room is a shared space with a short join code. Players join, and everyone sees the same live state over a WebSocket. ${mono('mDash.ui.lobby()')} gives you matchmaking and a room out of the box; ${mono("room.update()")} shares state for casual and co-op games.</span>
+                  </div>
+                  <div class="code-box" style="border-color:rgba(0,237,100,0.25)">
+                    <div style="color:var(--mint);font-weight:620;font-size:13px;margin-bottom:4px">📜 Rules — the database is the referee</div>
+                    <span class="hint">For competitive games you write the rules as a small JSON <strong>rulebook</strong>. Every move — ${mono('room.act("move", { cell: 4 })')} — becomes one atomic MongoDB update that checks and applies the move. No player's browser is in charge, so there's nothing to cheat, and hidden info like a deck never reaches the wrong player.</span>
+                  </div>
+                  <div class="code-box" style="border-color:rgba(0,237,100,0.25)">
+                    <div style="color:var(--mint);font-weight:620;font-size:13px;margin-bottom:4px">🏆 Leaderboards — ranked scores, kept honest</div>
+                    <span class="hint">Submit scores and read tops with ${mono("mDash.boards")}. Mark a board <em>server-written</em> and only your own server code can post to it, so a result is checked before it ever ranks.</span>
+                  </div>
+                  <div class="code-box" style="border-color:rgba(0,237,100,0.25)">
+                    <div style="color:var(--mint);font-weight:620;font-size:13px;margin-bottom:4px">⚡ Functions — server code without a server</div>
+                    <span class="hint">A function is one JavaScript file for logic that lives outside a room — daily rewards, shops, XP, checking results. Players call it with ${mono('mDash.fn("dailyReward")')}; it runs on m-dash with the player verified and this game's MongoDB at hand, using the real query language (find, aggregate, ${mono("$expr")}, pipelines). The 🤖 AI builder can write and fix both functions and rulebooks for you.</span>
+                  </div>
+                </div>
+
+                <div class="banner banner-info" style="margin:18px 0 0">
+                  <span><strong>Two keys, one public and one secret.</strong> Each game has a <strong>publishable key</strong> (${mono("pk_…")}) — a public id, safe to put in your page's HTML, that tells m-dash which game a request belongs to. It also has a <strong>secret key</strong> (${mono("sk_…")}) for trusted server-to-server calls; that one stays on your machine and m-dash never stores it. When you create a game below, you'll get both — copy the ${mono("sk_")} somewhere safe, because it's shown only once.</span>
+                </div>
+
+                <div class="modal-actions">
+                  <button class="btn" id="btnHowClose">Close</button>
+                  ${state.session ? `<button class="btn btn-primary" id="btnHowNewGame">+ New Game</button>` : ""}
+                </div>
+              </div>
+            </div>
+          `;
+          const close = () => { state.modal = null; renderModal(); };
+          document.getElementById("btnHowClose").onclick = close;
+          document.getElementById("howBg").onclick = (ev) => { if (ev.target.id === "howBg") close(); };
+          const newGame = document.getElementById("btnHowNewGame");
+          if (newGame) newGame.onclick = () => { state.modal = "new-game"; renderModal(); };
+          return;
+        }
+
         if (state.modal === "new-game") {
           const myOrigin = window.location.origin;
           const defaultOrigins = Array.from(new Set([myOrigin, "http://localhost:5173", "http://localhost:3000"])).join(", ");
@@ -2933,7 +3332,7 @@ mDash.ui.lobby(document.getElementById("lobby"), {
             <div class="modal-backdrop" id="modalBg">
               <div class="modal">
                 <h3>Create a new game</h3>
-                <p class="hint" style="margin:0 0 16px">Provisions an isolated m-stash app with its own <code style="font-family:var(--font-mono);color:var(--mint)">pk_</code> and live m-dash namespace.</p>
+                <p class="hint" style="margin:0 0 16px">Sets up a fresh, isolated game with its own data and its own keys: a public <code style="font-family:var(--font-mono);color:var(--mint)" title="A publishable key is a public id for your game — safe to ship in your page's HTML — that tells m-dash which game a request belongs to.">pk_…</code> for your page, and a one-time secret <code style="font-family:var(--font-mono);color:var(--coral)" title="The secret key is for trusted server-to-server calls. Keep it on your server; m-dash never stores it and shows it only once.">sk_…</code> for server-side calls (shown once). <button type="button" id="btnWhatAreKeys" style="background:none;border:none;color:var(--cyan);cursor:pointer;padding:0;font:inherit">What are these?</button></p>
                 <form id="createGameForm">
                   <div class="field">
                     <label>Game Title</label>
@@ -2967,6 +3366,8 @@ mDash.ui.lobby(document.getElementById("lobby"), {
             }
           };
           document.getElementById("btnCancelModal").onclick = () => { state.modal = null; renderModal(); };
+          const whatKeys = document.getElementById("btnWhatAreKeys");
+          if (whatKeys) whatKeys.onclick = () => { state.modal = "how-it-works"; renderModal(); };
           document.getElementById("createGameForm").onsubmit = async (ev) => {
             ev.preventDefault();
             const btn = document.getElementById("btnCreateSubmit");
@@ -3122,6 +3523,16 @@ mDash.ui.lobby(document.getElementById("lobby"), {
       }
 
       function bindWorkspaceEvents() {
+        // Play the tab-switch entrance only when the tab actually changed, so
+        // routine re-renders (deploys, runs, live pulse) never flash.
+        const panel = document.getElementById("tabPanel");
+        if (panel && state._renderedTab !== state.activeTab) {
+          panel.classList.remove("tab-enter");
+          void panel.offsetWidth; // restart the animation
+          panel.classList.add("tab-enter");
+          state._renderedTab = state.activeTab;
+        }
+
         const emptyCreate = document.getElementById("btnEmptyCreate");
         if (emptyCreate) emptyCreate.onclick = () => { state.modal = "new-game"; renderModal(); };
         const emptyClaim = document.getElementById("btnEmptyClaim");
@@ -3823,6 +4234,8 @@ mDash.ui.lobby(document.getElementById("lobby"), {
               render();
             };
           });
+          const howBtn = document.getElementById("btnHowItWorks");
+          if (howBtn) howBtn.onclick = () => { state.modal = "how-it-works"; renderModal(); };
           const form = document.getElementById("authForm");
           if (form) {
             form.onsubmit = async (ev) => {

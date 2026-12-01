@@ -28,7 +28,7 @@ use bson::{Bson, Document, doc, oid::ObjectId};
 use futures_util::TryStreamExt;
 use mongodb::{
     Collection,
-    options::{FindOneAndUpdateOptions, ReturnDocument},
+    options::{FindOneAndUpdateOptions, ReturnDocument, UpdateModifications},
 };
 use rquickjs::{CatchResultExt, CaughtError, Context, Function, Module, Promise, Runtime};
 use serde::Deserialize;
@@ -40,7 +40,7 @@ use crate::{
     avatars, boards,
     config::{AppState, bson_after, bson_now},
     error::ApiError,
-    events, profiles, routing,
+    events, mql, profiles, routing,
     rules::json_to_bson,
     vibe::take_daily_quota,
 };
@@ -59,6 +59,33 @@ const MAX_DOCS_PER_GAME: i64 = 25_000;
 const MAX_OPS: u32 = 50;
 const MAX_FIND: i64 = 100;
 const MAX_SKIP: u64 = 10_000;
+/// Stages an `aggregate` pipeline may use, and how many it may have.
+const MAX_PIPELINE_STAGES: usize = 40;
+const ALLOWED_STAGES: [&str; 20] = [
+    "$match",
+    "$project",
+    "$set",
+    "$addFields",
+    "$unset",
+    "$group",
+    "$sort",
+    "$limit",
+    "$skip",
+    "$unwind",
+    "$count",
+    "$facet",
+    "$bucket",
+    "$bucketAuto",
+    "$sortByCount",
+    "$sample",
+    "$setWindowFields",
+    "$fill",
+    "$replaceWith",
+    "$replaceRoot",
+];
+/// Stages in an update pipeline (`[ { $set: … } ]`).
+const UPDATE_PIPELINE_OPS: [&str; 3] = ["$set", "$addFields", "$unset"];
+const MAX_UPDATE_STAGES: usize = 16;
 const MAX_LOG_LINES: usize = 50;
 const MAX_LOG_LINE: usize = 500;
 const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
@@ -177,6 +204,7 @@ const PRELUDE: &str = r#"
     return Object.freeze({
       findOne: (filter = {}, options = {}) => call("findOne", { coll, filter, options }),
       find: (filter = {}, options = {}) => call("find", { coll, filter, options }),
+      aggregate: (pipeline = []) => call("aggregate", { coll, pipeline }),
       countDocuments: (filter = {}, options = {}) => call("countDocuments", { coll, filter, options }),
       insertOne: (doc) => call("insertOne", { coll, doc }),
       updateOne: (filter, update, options = {}) => call("updateOne", { coll, filter, update, options }),
@@ -303,6 +331,14 @@ pub(crate) fn translate_filter(v: &Value, depth: usize) -> Result<Document, Stri
                         .collect::<Result<Vec<_>, _>>()?;
                     out.insert(k.clone(), parts);
                 }
+                "$expr" => {
+                    // An aggregation expression over this game's own fields: guard
+                    // it, then move every field path under `d.` so it reads the
+                    // stored document, never the envelope (`a`, `c`).
+                    mql::guard_expr(val)?;
+                    let rewritten = mql::rewrite_paths(val, "d");
+                    out.insert("$expr", json_to_bson(&rewritten));
+                }
                 "$comment" => {}
                 _ => return Err(format!("{k} isn't allowed at the top of a filter")),
             }
@@ -328,16 +364,84 @@ pub(crate) fn scope_filter(app_id: &str, coll: &str, filter: &Value) -> Result<D
     Ok(out)
 }
 
-/// Update operators only (no replacements or pipelines), every path under `d.`.
-pub(crate) fn translate_update(v: &Value) -> Result<Document, String> {
-    let obj = v.as_object().filter(|o| !o.is_empty()).ok_or(
-        "An update is an object of operators like { $inc: { coins: 1 } } (replacements and pipelines aren't supported)",
-    )?;
+/// A translated update: either operators (`{ $inc: … }`) or an aggregation
+/// pipeline (`[ { $set: … } ]`). Both keep every path under `d.`.
+pub(crate) enum UpdateSpec {
+    Doc(Document),
+    Pipeline(Vec<Document>),
+}
+
+impl UpdateSpec {
+    /// On an upsert with no `_id` in the filter, give the new document an id, the
+    /// way `insertOne` does. For a pipeline, fill it only when it's missing.
+    fn ensure_insert_id(&mut self, inject: bool) {
+        if !inject {
+            return;
+        }
+        match self {
+            UpdateSpec::Doc(d) => {
+                let mut on_insert = d
+                    .get_document("$setOnInsert")
+                    .cloned()
+                    .unwrap_or_default();
+                on_insert.insert("d._id", ObjectId::new().to_hex());
+                d.insert("$setOnInsert", on_insert);
+            }
+            UpdateSpec::Pipeline(stages) => {
+                stages.insert(
+                    0,
+                    doc! { "$set": { "d._id": { "$ifNull": ["$d._id", ObjectId::new().to_hex()] } } },
+                );
+            }
+        }
+    }
+
+    /// The update as JSON, for Studio's query trace.
+    fn to_trace(&self) -> Value {
+        match self {
+            UpdateSpec::Doc(d) => bson_to_json(&Bson::Document(d.clone())),
+            UpdateSpec::Pipeline(stages) => Value::Array(
+                stages
+                    .iter()
+                    .map(|d| bson_to_json(&Bson::Document(d.clone())))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+impl From<UpdateSpec> for UpdateModifications {
+    fn from(u: UpdateSpec) -> Self {
+        match u {
+            UpdateSpec::Doc(d) => UpdateModifications::from(d),
+            UpdateSpec::Pipeline(s) => UpdateModifications::from(s),
+        }
+    }
+}
+
+/// An update, with every field path moved under `d.`. Operators or a pipeline.
+pub(crate) fn translate_update(v: &Value) -> Result<UpdateSpec, String> {
+    match v {
+        Value::Array(stages) => translate_update_pipeline(stages).map(UpdateSpec::Pipeline),
+        Value::Object(_) => translate_update_doc(v).map(UpdateSpec::Doc),
+        _ => Err(
+            "An update is an object of operators like { $inc: { coins: 1 } } or a pipeline like [ { $set: … } ]"
+                .into(),
+        ),
+    }
+}
+
+/// Classic update operators (`$set`, `$inc`, …).
+fn translate_update_doc(v: &Value) -> Result<Document, String> {
+    let obj = v
+        .as_object()
+        .filter(|o| !o.is_empty())
+        .ok_or("An update is an object of operators like { $inc: { coins: 1 } }")?;
     let mut out = Document::new();
     for (op, fields) in obj {
         if !UPDATE_OPS.contains(&op.as_str()) {
             return Err(format!(
-                "'{op}' isn't a supported update operator (use {})",
+                "'{op}' isn't a supported update operator (use {}, or a pipeline like [ {{ $set: … }} ])",
                 UPDATE_OPS.join(", ")
             ));
         }
@@ -367,6 +471,177 @@ pub(crate) fn translate_update(v: &Value) -> Result<Document, String> {
         out.insert(op.clone(), inner);
     }
     Ok(out)
+}
+
+/// An update written as an aggregation pipeline, so a new value can be computed
+/// from the document's other fields in one atomic write. Each stage's field
+/// paths (both the keys it writes and the paths its expressions read) move under
+/// `d.`, so the stage can only touch this game's own document.
+fn translate_update_pipeline(stages: &[Value]) -> Result<Vec<Document>, String> {
+    if stages.is_empty() || stages.len() > MAX_UPDATE_STAGES {
+        return Err(format!(
+            "An update pipeline has 1 to {MAX_UPDATE_STAGES} stages"
+        ));
+    }
+    let mut out = Vec::with_capacity(stages.len());
+    for stage in stages {
+        let obj = stage
+            .as_object()
+            .filter(|o| o.len() == 1)
+            .ok_or("Each update-pipeline stage is one operator like { $set: { … } }")?;
+        let (op, body) = obj.iter().next().expect("one key");
+        if !UPDATE_PIPELINE_OPS.contains(&op.as_str()) {
+            return Err(format!(
+                "'{op}' isn't allowed in an update pipeline (use {})",
+                UPDATE_PIPELINE_OPS.join(", ")
+            ));
+        }
+        if op == "$unset" {
+            let paths: Vec<Bson> = match body {
+                Value::String(s) => vec![unset_path(s)?],
+                Value::Array(items) => items
+                    .iter()
+                    .map(|i| {
+                        i.as_str()
+                            .ok_or("$unset takes a field path or a list of them".to_string())
+                            .and_then(unset_path)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                _ => return Err("$unset takes a field path or a list of them".into()),
+            };
+            out.push(doc! { "$unset": paths });
+            continue;
+        }
+        // $set / $addFields: { path: expression }. Normalize both to $set.
+        let fields = body
+            .as_object()
+            .filter(|f| !f.is_empty())
+            .ok_or_else(|| format!("{op} takes an object of field paths"))?;
+        let mut inner = Document::new();
+        for (path, expr) in fields {
+            check_path(path, false)?;
+            if path == "_id" || path.starts_with("_id.") {
+                return Err("_id can't change in an update pipeline".into());
+            }
+            mql::guard_expr(expr)?;
+            let rewritten = mql::rewrite_paths(expr, "d");
+            inner.insert(format!("d.{path}"), json_to_bson(&rewritten));
+        }
+        out.push(doc! { "$set": inner });
+    }
+    Ok(out)
+}
+
+fn unset_path(path: &str) -> Result<Bson, String> {
+    check_path(path, false)?;
+    if path == "_id" || path.starts_with("_id.") {
+        return Err("_id can't be unset".into());
+    }
+    Ok(Bson::String(format!("d.{path}")))
+}
+
+/// Validates every stage of an author's aggregation pipeline: only known,
+/// single-collection stages, and no code or context-escaping anywhere (including
+/// inside `$facet` sub-pipelines). Cross-collection stages (`$lookup`,
+/// `$unionWith`, `$out`, `$merge`, …) are absent from the allowlist, so a
+/// function's aggregation can only ever read its own game's documents.
+fn validate_agg_stages(stages: &[Value]) -> Result<(), String> {
+    if stages.len() > MAX_PIPELINE_STAGES {
+        return Err(format!(
+            "An aggregation has at most {MAX_PIPELINE_STAGES} stages"
+        ));
+    }
+    for stage in stages {
+        let obj = stage
+            .as_object()
+            .filter(|o| o.len() == 1)
+            .ok_or("Each pipeline stage is one operator like { $match: { … } }")?;
+        let (name, body) = obj.iter().next().expect("one key");
+        if !ALLOWED_STAGES.contains(&name.as_str()) {
+            return Err(format!(
+                "Stage '{name}' isn't available in functions (supported: {})",
+                ALLOWED_STAGES.join(", ")
+            ));
+        }
+        // After `$replaceWith: "$d"` the stream is the bare document, so `$$ROOT`
+        // is safe; only code-running operators are refused.
+        mql::guard_no_code(body)?;
+        if name == "$facet" {
+            let facets = body
+                .as_object()
+                .ok_or("$facet takes named sub-pipelines")?;
+            for sub in facets.values() {
+                let sub = sub
+                    .as_array()
+                    .ok_or("Each $facet value is a pipeline (an array of stages)")?;
+                validate_agg_stages(sub)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A query-trace entry for a `find`/`findOne`, as Studio shows it.
+#[allow(clippy::too_many_arguments)]
+fn trace_find(
+    op: &str,
+    coll: &str,
+    filter: &Document,
+    projection: &Document,
+    sort: &Document,
+    limit: Option<i64>,
+    skip: Option<u64>,
+    explain: Option<Value>,
+) -> Value {
+    let mut entry = json!({
+        "op": op,
+        "collection": coll,
+        "filter": bson_to_json(&Bson::Document(filter.clone())),
+        "projection": bson_to_json(&Bson::Document(projection.clone())),
+        "explain": explain,
+    });
+    if !sort.is_empty() {
+        entry["sort"] = bson_to_json(&Bson::Document(sort.clone()));
+    }
+    if let Some(l) = limit {
+        entry["limit"] = json!(l);
+    }
+    if let Some(s) = skip.filter(|s| *s > 0) {
+        entry["skip"] = json!(s);
+    }
+    entry
+}
+
+/// Pulls the numbers builders care about out of an `explain` document: how many
+/// documents and index keys MongoDB examined, how many it returned, how long it
+/// took, and which index (if any) it used.
+fn summarize_explain(res: &Document) -> Value {
+    let stats = res.get_document("executionStats").ok();
+    let n = |key: &str| {
+        stats
+            .and_then(|s| s.get(key).and_then(Bson::as_i64).or_else(|| s.get(key).and_then(|b| b.as_i32().map(i64::from))))
+    };
+    json!({
+        "returned": n("nReturned"),
+        "docsExamined": n("totalDocsExamined"),
+        "keysExamined": n("totalKeysExamined"),
+        "ms": n("executionTimeMillis"),
+        "index": find_index_name(&Bson::Document(res.clone())),
+    })
+}
+
+/// Searches an `explain` tree for the name of the index the winning plan used.
+fn find_index_name(b: &Bson) -> Option<String> {
+    match b {
+        Bson::Document(d) => {
+            if let Ok(name) = d.get_str("indexName") {
+                return Some(name.to_string());
+            }
+            d.iter().find_map(|(_, v)| find_index_name(v))
+        }
+        Bson::Array(items) => items.iter().find_map(find_index_name),
+        _ => None,
+    }
 }
 
 fn check_doc_keys(v: &Value, depth: usize) -> Result<(), String> {
@@ -601,6 +876,9 @@ struct Host {
     /// How many `players.addXp` calls this run made per player, so every award in
     /// a run has its own once-key and a retry, making the same calls, matches them.
     xp_calls: std::sync::Mutex<std::collections::HashMap<String, u32>>,
+    /// Studio-only: the MongoDB query (and `explain`) behind each `ctx.db` call,
+    /// so builders can see exactly what their code runs. Empty for players.
+    trace: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
 }
 
 impl Host {
@@ -644,6 +922,68 @@ impl Host {
         }
     }
 
+    /// Whether this run should capture the query trace (Studio only).
+    fn tracing(&self) -> bool {
+        self.caller.via == "studio"
+    }
+
+    /// Records the MongoDB behind one `ctx.db` call so Studio can show it.
+    fn trace(&self, entry: Value) {
+        if self.tracing()
+            && let Ok(mut t) = self.trace.lock()
+            && t.len() < MAX_OPS as usize
+        {
+            t.push(entry);
+        }
+    }
+
+    /// `explain` for a `find`, summarized. Best-effort: `None` on any error, so a
+    /// trace never fails a run.
+    async fn explain_find(
+        &self,
+        filter: &Document,
+        projection: &Option<Document>,
+        sort: &Option<Document>,
+        limit: Option<i64>,
+        skip: Option<u64>,
+    ) -> Option<Value> {
+        if !self.tracing() {
+            return None;
+        }
+        let mut find_cmd = doc! { "find": DATA, "filter": filter.clone() };
+        if let Some(p) = projection {
+            find_cmd.insert("projection", p.clone());
+        }
+        if let Some(s) = sort {
+            find_cmd.insert("sort", s.clone());
+        }
+        if let Some(l) = limit {
+            find_cmd.insert("limit", l);
+        }
+        if let Some(s) = skip {
+            find_cmd.insert("skip", s as i64);
+        }
+        self.run_explain(doc! { "explain": find_cmd, "verbosity": "executionStats" })
+            .await
+    }
+
+    /// `explain` for an aggregation pipeline, summarized. Best-effort.
+    async fn explain_pipeline(&self, pipeline: &[Document]) -> Option<Value> {
+        if !self.tracing() {
+            return None;
+        }
+        let cmd = doc! {
+            "explain": { "aggregate": DATA, "pipeline": pipeline.to_vec(), "cursor": {} },
+            "verbosity": "executionStats",
+        };
+        self.run_explain(cmd).await
+    }
+
+    async fn run_explain(&self, cmd: Document) -> Option<Value> {
+        let res = self.state.db.run_command(cmd).await.ok()?;
+        Some(summarize_explain(&res))
+    }
+
     async fn run(&self, req: Value) -> Result<Value, HostError> {
         let op = req
             .get("op")
@@ -656,6 +996,7 @@ impl Host {
             "ai.ask" => self.ask_ai(req).await,
             "players.get" => self.player_card(&req).await,
             "players.addXp" => self.add_xp(&req).await,
+            "aggregate" => self.aggregate(&req).await,
             _ => self.collection_op(&op, &req).await,
         }
     }
@@ -685,10 +1026,18 @@ impl Host {
 
         match op {
             "findOne" => {
+                let proj = projection.unwrap_or_else(|| doc! { "d": 1 });
+                let sort_doc = sort.unwrap_or_default();
+                if self.tracing() {
+                    let explain = self
+                        .explain_find(&filter, &Some(proj.clone()), &Some(sort_doc.clone()), Some(1), None)
+                        .await;
+                    self.trace(trace_find("findOne", coll, &filter, &proj, &sort_doc, None, None, explain));
+                }
                 let found = data
                     .find_one(filter)
-                    .projection(projection.unwrap_or_else(|| doc! { "d": 1 }))
-                    .sort(sort.unwrap_or_default())
+                    .projection(proj)
+                    .sort(sort_doc)
                     .await
                     .map_err(mongo_err)?;
                 Ok(unwrap_data(found))
@@ -704,10 +1053,20 @@ impl Host {
                     .and_then(Value::as_u64)
                     .unwrap_or(0)
                     .min(MAX_SKIP);
+                let proj = projection.unwrap_or_else(|| doc! { "d": 1 });
+                let sort_doc = sort.unwrap_or_default();
+                if self.tracing() {
+                    let explain = self
+                        .explain_find(&filter, &Some(proj.clone()), &Some(sort_doc.clone()), Some(limit), Some(skip))
+                        .await;
+                    self.trace(trace_find(
+                        "find", coll, &filter, &proj, &sort_doc, Some(limit), Some(skip), explain,
+                    ));
+                }
                 let mut cursor = data
                     .find(filter)
-                    .projection(projection.unwrap_or_else(|| doc! { "d": 1 }))
-                    .sort(sort.unwrap_or_default())
+                    .projection(proj)
+                    .sort(sort_doc)
                     .limit(limit)
                     .skip(skip)
                     .await
@@ -724,6 +1083,14 @@ impl Host {
                     .and_then(Value::as_u64)
                     .unwrap_or(10_000)
                     .clamp(1, 10_000);
+                if self.tracing() {
+                    self.trace(json!({
+                        "op": "countDocuments",
+                        "collection": coll,
+                        "filter": bson_to_json(&Bson::Document(filter.clone())),
+                        "limit": limit,
+                    }));
+                }
                 let n = data
                     .count_documents(filter)
                     .limit(limit)
@@ -734,6 +1101,13 @@ impl Host {
             "insertOne" => {
                 let (id, body) =
                     prepare_insert(req.get("doc").unwrap_or(&Value::Null)).map_err(bad)?;
+                if self.tracing() {
+                    self.trace(json!({
+                        "op": "insertOne",
+                        "collection": coll,
+                        "document": bson_to_json(&Bson::Document(body.clone())),
+                    }));
+                }
                 self.check_storage().await?;
                 data.insert_one(doc! {
                     "a": &self.app_id,
@@ -753,14 +1127,16 @@ impl Host {
                     self.check_storage().await?;
                     // An upsert without an _id in the filter would create a document
                     // with no id; give it one, as insertOne does.
-                    if filter_src.get("_id").is_none() {
-                        let mut on_insert = update
-                            .get_document("$setOnInsert")
-                            .cloned()
-                            .unwrap_or_default();
-                        on_insert.insert("d._id", ObjectId::new().to_hex());
-                        update.insert("$setOnInsert", on_insert);
-                    }
+                    update.ensure_insert_id(filter_src.get("_id").is_none());
+                }
+                if self.tracing() {
+                    self.trace(json!({
+                        "op": op,
+                        "collection": coll,
+                        "filter": bson_to_json(&Bson::Document(filter.clone())),
+                        "update": update.to_trace(),
+                        "upsert": upsert,
+                    }));
                 }
                 if op == "findOneAndUpdate" {
                     let before =
@@ -811,6 +1187,13 @@ impl Host {
                 }))
             }
             "deleteOne" | "deleteMany" => {
+                if self.tracing() {
+                    self.trace(json!({
+                        "op": op,
+                        "collection": coll,
+                        "filter": bson_to_json(&Bson::Document(filter.clone())),
+                    }));
+                }
                 let res = if op == "deleteOne" {
                     data.delete_one(filter).await
                 } else {
@@ -822,6 +1205,68 @@ impl Host {
             }
             other => Err(bad(format!("Unknown database operation '{other}'"))),
         }
+    }
+
+    /// `db.collection(c).aggregate(pipeline)`: the full aggregation framework over
+    /// this game's own documents. The author's stages run against the unwrapped
+    /// document (after a scoped `$match` and `$replaceWith: "$d"`), so they write
+    /// ordinary MongoDB with no envelope to think about, and can never reach
+    /// another game's data or any collection outside `fn_data`.
+    async fn aggregate(&self, req: &Value) -> Result<Value, HostError> {
+        let coll = req.get("coll").and_then(Value::as_str).unwrap_or_default();
+        if !valid_name(coll, 64) {
+            return Err(bad(
+                "Collection names are 1..64 letters, digits, '_' or '-', starting with a letter",
+            ));
+        }
+        let stages = req
+            .get("pipeline")
+            .and_then(Value::as_array)
+            .ok_or_else(|| bad("aggregate(pipeline) takes an array of stages"))?;
+        if stages.len() > MAX_PIPELINE_STAGES {
+            return Err(bad(format!(
+                "An aggregation has at most {MAX_PIPELINE_STAGES} stages"
+            )));
+        }
+        validate_agg_stages(stages).map_err(bad)?;
+        let mut pipeline = vec![
+            doc! { "$match": { "a": &self.app_id, "c": coll } },
+            doc! { "$replaceWith": "$d" },
+        ];
+        for stage in stages {
+            pipeline.push(
+                json_to_bson(stage)
+                    .as_document()
+                    .cloned()
+                    .ok_or_else(|| bad("Each pipeline stage is an object"))?,
+            );
+        }
+        pipeline.push(doc! { "$limit": MAX_FIND });
+
+        if self.tracing() {
+            let explain = self.explain_pipeline(&pipeline).await;
+            self.trace(json!({
+                "op": "aggregate",
+                "collection": coll,
+                "pipeline": pipeline
+                    .iter()
+                    .map(|d| bson_to_json(&Bson::Document(d.clone())))
+                    .collect::<Vec<_>>(),
+                "explain": explain,
+            }));
+        }
+        let mut cursor = self
+            .data()
+            .aggregate(pipeline)
+            .max_time(self.state.cfg.fn_timeout)
+            .allow_disk_use(false)
+            .await
+            .map_err(mongo_err)?;
+        let mut out = Vec::new();
+        while let Some(d) = cursor.try_next().await.map_err(mongo_err)? {
+            out.push(bson_to_json(&Bson::Document(d)));
+        }
+        Ok(Value::Array(out))
     }
 
     /// A room in this game, with its full state (functions are the game's own code).
@@ -1054,6 +1499,8 @@ pub struct Outcome {
     pub logs: Vec<String>,
     pub ops: u32,
     pub ms: u64,
+    /// The MongoDB queries this run made, captured for Studio only.
+    pub queries: Vec<Value>,
 }
 
 impl Outcome {
@@ -1064,6 +1511,7 @@ impl Outcome {
             logs: Vec::new(),
             ops: 0,
             ms: 0,
+            queries: Vec::new(),
         }
     }
 }
@@ -1335,12 +1783,14 @@ pub async fn execute(
     let started = Instant::now();
     let first_deadline = started + state.cfg.fn_timeout;
     let handle = tokio::runtime::Handle::current();
+    let trace = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let host = Host {
         state: state.clone(),
         app_id: app_id.to_string(),
         caller,
         once_scope,
         xp_calls: Default::default(),
+        trace: std::sync::Arc::clone(&trace),
     };
     let ops = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let counter = ops.clone();
@@ -1400,11 +1850,16 @@ pub async fn execute(
     .await
     .map_err(|e| ApiError::internal(format!("Function executor failed: {e}")))?;
 
+    let queries = trace
+        .lock()
+        .map(|t| t.clone())
+        .unwrap_or_default();
     Ok(Outcome {
         result,
         logs,
         ops: ops.load(std::sync::atomic::Ordering::Relaxed).min(MAX_OPS),
         ms: started.elapsed().as_millis() as u64,
+        queries,
     })
 }
 
@@ -1629,10 +2084,12 @@ fn failure_wire(f: &Failure) -> (&'static str, String, Option<String>) {
 /// The outcome as Studio shows it.
 pub fn outcome_wire(o: &Outcome) -> Value {
     match &o.result {
-        Ok(v) => json!({ "ok": true, "result": v, "logs": o.logs, "ops": o.ops, "ms": o.ms }),
+        Ok(v) => {
+            json!({ "ok": true, "result": v, "logs": o.logs, "ops": o.ops, "ms": o.ms, "queries": o.queries })
+        }
         Err(f) => {
             let (kind, message, code) = failure_wire(f);
-            json!({ "ok": false, "kind": kind, "error": message, "code": code, "logs": o.logs, "ops": o.ops, "ms": o.ms })
+            json!({ "ok": false, "kind": kind, "error": message, "code": code, "logs": o.logs, "ops": o.ops, "ms": o.ms, "queries": o.queries })
         }
     }
 }
@@ -1881,6 +2338,63 @@ pub async fn studio_run(
     Ok(outcome_wire(&outcome))
 }
 
+#[derive(Deserialize)]
+pub struct StudioQueryReq {
+    pub collection: String,
+    /// "find" (default), "findOne", "countDocuments", or "aggregate".
+    pub op: Option<String>,
+    #[serde(default)]
+    pub filter: Value,
+    #[serde(default)]
+    pub pipeline: Value,
+    #[serde(default)]
+    pub options: Value,
+}
+
+/// Studio's MongoDB playground: runs one read-only query against the game's data
+/// and returns the result together with the exact MongoDB it ran and its
+/// `explain` summary, so builders can see and learn the query language. Writes
+/// are not possible here; it only reads.
+pub async fn studio_query(
+    state: &AppState,
+    app_id: &str,
+    req: StudioQueryReq,
+) -> Result<Value, ApiError> {
+    let op = req.op.as_deref().unwrap_or("find");
+    if !matches!(op, "find" | "findOne" | "countDocuments" | "aggregate") {
+        return Err(ApiError::bad_request(
+            "op must be find, findOne, countDocuments, or aggregate",
+        ));
+    }
+    if !valid_name(req.collection.trim(), 64) {
+        return Err(ApiError::bad_request(
+            "collection is 1..64 letters, digits, '_' or '-', starting with a letter",
+        ));
+    }
+    let trace = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let host = Host {
+        state: state.clone(),
+        app_id: app_id.to_string(),
+        caller: Caller::studio(),
+        once_scope: None,
+        xp_calls: Default::default(),
+        trace: std::sync::Arc::clone(&trace),
+    };
+    let msg = if op == "aggregate" {
+        json!({ "op": "aggregate", "coll": req.collection, "pipeline": req.pipeline })
+    } else {
+        json!({ "op": op, "coll": req.collection, "filter": req.filter, "options": req.options })
+    };
+    let started = Instant::now();
+    let out = host.run(msg).await;
+    let ms = started.elapsed().as_millis() as u64;
+    let queries = trace.lock().map(|t| t.clone()).unwrap_or_default();
+    Ok(match out {
+        Ok(result) => json!({ "ok": true, "result": result, "ms": ms, "queries": queries }),
+        Err(e) => json!({ "ok": false, "error": e.message, "code": e.code, "ms": ms, "queries": queries }),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2008,7 +2522,6 @@ mod tests {
 
         for bad in [
             json!({ "$where": "true" }),
-            json!({ "$expr": { "$eq": ["$a", "x"] } }),
             json!({ "x": { "$elemMatch": { "$where": "1" } } }),
             json!({ "$set": 1 }),
             json!({ "x.$y": 1 }),
@@ -2019,13 +2532,31 @@ mod tests {
     }
 
     #[test]
+    fn expr_filters_are_scoped_to_the_document() {
+        let f = scope_filter("app", "runs", &json!({ "$expr": { "$lt": ["$at", "$cutoff"] } }))
+            .unwrap();
+        let inner = f.get_array("$and").unwrap()[0].as_document().unwrap();
+        let lt = inner.get_document("$expr").unwrap().get_array("$lt").unwrap();
+        assert_eq!(lt[0].as_str().unwrap(), "$d.at");
+        assert_eq!(lt[1].as_str().unwrap(), "$d.cutoff");
+        // Code and context escapes are still refused inside $expr.
+        assert!(
+            scope_filter("app", "c", &json!({ "$expr": { "$function": { "body": "1" } } }))
+                .is_err()
+        );
+        assert!(scope_filter("app", "c", &json!({ "$expr": { "$eq": ["$$ROOT", 1] } })).is_err());
+    }
+
+    #[test]
     fn updates_only_touch_the_document_body() {
-        let u = translate_update(&json!({
+        let UpdateSpec::Doc(u) = translate_update(&json!({
             "$inc": { "coins": -5, "items.sword": 1 },
             "$rename": { "old": "new" },
             "$push": { "log": { "$each": [1], "$slice": -10 } },
         }))
-        .unwrap();
+        .unwrap() else {
+            panic!("expected an operator update");
+        };
         let inc = u.get_document("$inc").unwrap();
         assert!(inc.contains_key("d.coins") && inc.contains_key("d.items.sword"));
         assert_eq!(
@@ -2034,13 +2565,73 @@ mod tests {
         );
         for bad in [
             json!({ "coins": 5 }),
-            json!([{ "$set": { "x": 1 } }]),
             json!({ "$set": { "_id": "x" } }),
             json!({ "$rename": { "x": "_id" } }),
             json!({ "$set": { "$where": 1 } }),
             json!({ "$out": "x" }),
         ] {
             assert!(translate_update(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn pipeline_updates_rewrite_paths_and_refuse_code() {
+        let UpdateSpec::Pipeline(stages) = translate_update(&json!([
+            { "$set": { "total": { "$add": ["$coins", "$bonus"] } } },
+            { "$unset": "bonus" },
+        ]))
+        .unwrap() else {
+            panic!("expected a pipeline update");
+        };
+        let add = stages[0]
+            .get_document("$set")
+            .unwrap()
+            .get_document("d.total")
+            .unwrap()
+            .get_array("$add")
+            .unwrap();
+        assert_eq!(add[0].as_str().unwrap(), "$d.coins");
+        assert_eq!(add[1].as_str().unwrap(), "$d.bonus");
+        assert_eq!(
+            stages[1].get_array("$unset").unwrap()[0].as_str().unwrap(),
+            "d.bonus"
+        );
+        for bad in [
+            json!([]),
+            json!([{ "$set": { "_id": 1 } }]),
+            json!([{ "$where": {} }]),
+            json!([{ "$set": { "x": { "$function": { "body": "1" } } } }]),
+            json!([{ "$replaceWith": "$$ROOT" }]),
+        ] {
+            assert!(translate_update(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn aggregate_stays_in_one_game_and_refuses_code() {
+        assert!(
+            validate_agg_stages(&[json!({ "$group": { "_id": "$tier", "n": { "$sum": 1 } } })])
+                .is_ok()
+        );
+        assert!(
+            validate_agg_stages(&[
+                json!({ "$match": { "coins": { "$gt": 0 } } }),
+                json!({ "$sort": { "coins": -1 } }),
+            ])
+            .is_ok()
+        );
+        // A join hidden inside a $facet sub-pipeline is still refused.
+        assert!(
+            validate_agg_stages(&[json!({ "$facet": { "a": [{ "$lookup": {} }] } })]).is_err()
+        );
+        for bad in [
+            json!({ "$lookup": { "from": "other" } }),
+            json!({ "$unionWith": "c" }),
+            json!({ "$out": "x" }),
+            json!({ "$merge": {} }),
+            json!({ "$match": { "$expr": { "$where": "1" } } }),
+        ] {
+            assert!(validate_agg_stages(std::slice::from_ref(&bad)).is_err(), "{bad}");
         }
     }
 

@@ -115,6 +115,10 @@ pub async fn get_studio_config(State(state): State<AppState>) -> Result<Json<Val
             "model": state.cfg.ai_model,
             "appDailyCap": state.cfg.ai_app_daily_cap,
         },
+        "assistant": {
+            "enabled": state.cfg.gemini_api_key.is_some(),
+            "model": state.cfg.assistant_model,
+        },
         "functions": {
             "timeoutMs": state.cfg.fn_timeout.as_millis() as u64,
             "appDailyCap": state.cfg.fn_app_daily_cap,
@@ -535,6 +539,19 @@ pub async fn post_studio_run_function(
         return Ok(resp);
     }
     let out = functions::studio_run(&state, &id, &name, req).await?;
+    Ok((StatusCode::OK, Json(json!({ "data": out }))))
+}
+
+pub async fn post_studio_fn_query(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<functions::StudioQueryReq>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if let Err(resp) = verify_builder_owns_app(&state, &headers, &id).await {
+        return Ok(resp);
+    }
+    let out = functions::studio_query(&state, &id, req).await?;
     Ok((StatusCode::OK, Json(json!({ "data": out }))))
 }
 

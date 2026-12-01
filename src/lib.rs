@@ -1,5 +1,6 @@
 pub mod ai;
 pub mod app;
+pub mod assistant;
 pub mod auth;
 pub mod avatars;
 pub mod boards;
@@ -14,6 +15,7 @@ pub mod host;
 pub mod hub;
 pub mod limits;
 pub mod metrics;
+pub mod mql;
 pub mod presence;
 pub mod profiles;
 pub mod projection;

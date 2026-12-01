@@ -42,6 +42,9 @@ When MongoDB ends a game of Tic-Tac-Toe, Blackjack, or Sealed RPS, the players' 
 - [What a function receives](#what-a-function-receives)
 - [Run on game events](#run-on-game-events)
 - [The database](#the-database)
+- [Aggregations](#aggregations)
+- [See the query, learn MQL](#see-the-query-learn-mql)
+- [The AI builder](#the-ai-builder)
 - [Errors](#errors)
 - [Limits](#limits)
 - [How it stays safe](#how-it-stays-safe)
@@ -121,6 +124,7 @@ Each game gets its own collections, created the first time you write to them. Do
 | --- | --- |
 | `findOne(filter, { projection, sort })` | The document, or `null` |
 | `find(filter, { projection, sort, limit, skip })` | An array (at most 100; `skip` up to 10,000) |
+| `aggregate(pipeline)` | An array (at most 100). A single-collection [aggregation pipeline](#aggregations) over this game's own documents |
 | `countDocuments(filter, { limit })` | A number (counts up to 10,000) |
 | `insertOne(doc)` | `{ insertedId }` |
 | `updateOne(filter, update, { upsert })` | `{ matchedCount, modifiedCount, upserted }` |
@@ -130,10 +134,10 @@ Each game gets its own collections, created the first time you write to them. Do
 
 Filters and updates are ordinary MongoDB:
 
-- **Filters**: field conditions with query operators (`$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`, `$exists`, `$regex`, `$elemMatch`, `$size`, `$all`, …) combined with `$and`, `$or`, and `$nor`.
-- **Updates**: `$set`, `$unset`, `$inc`, `$mul`, `$min`, `$max`, `$push` (with `$each`, `$slice`, `$sort`), `$addToSet`, `$pull`, `$pullAll`, `$pop`, `$rename`, `$setOnInsert`, `$currentDate`, and the positional `$` / `$[]`.
+- **Filters**: field conditions with query operators (`$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`, `$exists`, `$regex`, `$elemMatch`, `$size`, `$all`, …) combined with `$and`, `$or`, and `$nor`, plus **`$expr`** — an aggregation expression over the same document's own fields, for when a check compares two of a document's fields (`{ $expr: { $lt: ["$spent", "$budget"] } }`).
+- **Updates**: the update operators `$set`, `$unset`, `$inc`, `$mul`, `$min`, `$max`, `$push` (with `$each`, `$slice`, `$sort`), `$addToSet`, `$pull`, `$pullAll`, `$pop`, `$rename`, `$setOnInsert`, `$currentDate`, and the positional `$` / `$[]`; **or an aggregation pipeline** of `$set` / `$addFields` / `$unset` stages, so a new value can be computed from the document's current one (`[{ $set: { coins: { $multiply: ["$coins", 2] } } }]`).
 
-Not supported: `$where`, `$expr`, `$function`, `$accumulator`, `$jsonSchema`, `$text`, aggregation pipelines, replacement documents, and changing `_id`.
+Not supported: `$where`, `$function`, `$accumulator`, `$jsonSchema`, `$text`, replacement documents, and changing `_id`. Inside `$expr` and pipelines, the whole-document variables `$$ROOT` and `$$CURRENT` are refused in filters (they'd reach past the document's body), and code operators are refused everywhere.
 
 **Atomic patterns.** Each method is one MongoDB operation, so put the condition in the filter and let MongoDB decide:
 
@@ -165,6 +169,45 @@ Upserts work as in MongoDB: put `_id` in the filter to upsert by id (the dailyRe
 Dates are stored as you send them: `Date.now()` (a number) or `new Date().toISOString()` (a string) both work and sort correctly. Values read back from `rooms.get` give dates as ISO strings.
 
 Collection names are 1–64 letters, digits, `_`, or `-`, starting with a letter. Nothing indexes your fields yet, so keep collections small per game, or key documents by the id you look them up by (`_id: user.id`), which is indexed.
+
+## Aggregations
+
+`db.collection(name).aggregate(pipeline)` runs a MongoDB aggregation over this game's documents and returns an array (at most 100). This is how you answer questions about your data — totals, leaderboards, histograms, per-day counts — in the database instead of pulling documents into the function and looping:
+
+```js
+// The top 5 spenders, computed in MongoDB.
+const top = await db.collection("wallets").aggregate([
+  { $match: { coins: { $gt: 0 } } },
+  { $sort: { coins: -1 } },
+  { $limit: 5 },
+  { $project: { _id: 1, coins: 1 } },
+]);
+```
+
+```js
+// One document with the whole economy's shape.
+const [summary] = await db.collection("wallets").aggregate([
+  { $group: { _id: null, players: { $sum: 1 }, coins: { $sum: "$coins" }, richest: { $max: "$coins" } } },
+  { $project: { _id: 0, players: 1, coins: 1, richest: 1 } },
+]);
+```
+
+Supported stages: `$match`, `$project`, `$set` / `$addFields`, `$unset`, `$group`, `$sort`, `$limit`, `$skip`, `$unwind`, `$count`, `$facet`, `$bucket`, `$bucketAuto`, `$sortByCount`, `$sample`, `$setWindowFields`, `$fill`, `$replaceWith`, `$replaceRoot` (up to 40 stages). You write the pipeline over the bare document — `"$coins"`, not `"$d.coins"` — exactly as you'd write it against a normal collection; m-dash scopes it to your game and strips the envelope for you.
+
+The stages that reach other collections — `$lookup`, `$unionWith`, `$graphLookup` — and the ones that write — `$out`, `$merge` — are refused, because a function only ever sees its own game's data. Code operators (`$function`, `$accumulator`, `$where`) are refused too.
+
+## See the query, learn MQL
+
+m-dash is a fast way to get fluent in MongoDB's query language, because it shows you the real thing:
+
+- **The MongoDB Playground** (⚡ Functions tab) runs a read-only `find`, `findOne`, `countDocuments`, or `aggregate` against this game's data and shows the result, the exact MongoDB it ran, and its `explain` — how many documents and index keys MongoDB examined, how many it returned, and which index (if any) it used.
+- **Every Run** of a function lists the MongoDB each `db` call turned into, with the same `explain` summary, under *The MongoDB this actually ran*. The filter you wrote with field names becomes the filter MongoDB saw, scoped to your game, so you can see how `$expr`, a pipeline update, or an aggregation is really expressed.
+
+Reading those traces is the point: the queries you learn here are plain MongoDB and work anywhere MongoDB does.
+
+## The AI builder
+
+The **🤖 Function Builder AI** (⚡ Functions tab, when the m-dash has a model key) writes and fixes functions for you. Describe what you want in plain words — "a daily login streak with a bonus every 7 days", "a shop that can't go negative" — and it proposes a complete function, grounded in this guide and the shipped templates, with short notes on the MongoDB it used so you learn as you go. It can run the draft against real data (when you ask it to) and repair it from the real error, and *Use this draft →* drops it into the editor for you to review and Deploy. It never deploys on its own. The same builder writes [rulebooks](./RULES.md) from the 📜 Game Rules tab. See [DEPLOY.md](./DEPLOY.md) for the model key and daily caps.
 
 ## Errors
 
@@ -238,7 +281,7 @@ A function is code the game's creator wrote, run on behalf of players who might 
 
 **A function can't escape its sandbox.** Every call gets a brand-new [QuickJS-NG](https://quickjs-ng.github.io/quickjs/) runtime (embedded through [`rquickjs`](https://github.com/DelSkayn/rquickjs)) on a dedicated thread, with a memory cap, a stack cap, and an interrupt that stops the code at the deadline, even in the middle of `while (true) {}`. The runtime has standard JavaScript and nothing else. The only way out is `ctx`, and every `ctx` call is a JSON message that m-dash validates before acting on it. The sandbox is thrown away when the call ends.
 
-**A game can't touch another game's data.** There is no database handle inside the sandbox. All games share one collection, `fn_data`, where each document is `{ a: gameId, c: collection, d: yourDocument }`. m-dash writes `a` and `c` into every filter itself and moves every field the function names under `d.`, so a function can match, update, or project only the inside of its own documents. A filter like `{ a: "other-game" }` matches the field `d.a`, and an update like `$set: { a: … }` sets `d.a`. Operators that run code or read other fields (`$where`, `$expr`, `$function`, pipelines) are refused before MongoDB sees them. MongoDB itself enforces the document size with a collection validator, so even a `$push` loop can't grow a document past the cap.
+**A game can't touch another game's data.** There is no database handle inside the sandbox. All games share one collection, `fn_data`, where each document is `{ a: gameId, c: collection, d: yourDocument }`. m-dash writes `a` and `c` into every filter itself and moves every field the function names under `d.`, so a function can match, update, or project only the inside of its own documents. A filter like `{ a: "other-game" }` matches the field `d.a`, and an update like `$set: { a: … }` sets `d.a`. The same rewrite runs inside `$expr`, aggregation-pipeline updates, and `aggregate` pipelines: field paths you write (`"$coins"`) are moved under `d.`, an aggregation is wrapped in `$match`/`$replaceWith` stages that pin it to this game before your stages ever run, and the whole-document variables `$$ROOT` / `$$CURRENT` (in filters), the code operators `$where` / `$function` / `$accumulator`, the cross-collection stages `$lookup` / `$unionWith` / `$graphLookup`, and the writing stages `$out` / `$merge` are all refused before MongoDB sees them. MongoDB itself enforces the document size with a collection validator, so even a `$push` loop can't grow a document past the cap.
 
 **Players can only do what the function allows.** Players never get direct access to `fn_data`; the function is the only way in, and `user` is the verified caller. Mark a function **admin only** and players get `403`; only game admins (owner logins) and Studio can call it. `rooms.get` shows a function the room's hidden state so it can check results, which means a function that returns `rooms.get(code)` to a player hands them the secrets. Return only what the player should see.
 

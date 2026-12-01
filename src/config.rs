@@ -73,6 +73,11 @@ pub struct Config {
     /// In-game AI calls per day across all games / per game.
     pub ai_daily_cap: u32,
     pub ai_app_daily_cap: u32,
+    /// Model behind Studio's rule/function builder assistant.
+    pub assistant_model: String,
+    /// Assistant turns per day across all games / per game.
+    pub assistant_daily_cap: u32,
+    pub assistant_app_daily_cap: u32,
     /// Wall-clock limit for one server function call.
     pub fn_timeout: Duration,
     /// Server function calls running at once per process.
@@ -204,6 +209,13 @@ impl Config {
             .unwrap_or_else(|| vibe_model.clone());
         let ai_daily_cap = cap("MDASH_AI_DAILY_CAP", 5_000);
         let ai_app_daily_cap = cap("MDASH_AI_APP_DAILY_CAP", 300);
+        let assistant_model = std::env::var("MDASH_ASSISTANT_MODEL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vibe_model.clone());
+        let assistant_daily_cap = cap("MDASH_ASSISTANT_DAILY_CAP", vibe_daily_cap);
+        let assistant_app_daily_cap = cap("MDASH_ASSISTANT_APP_DAILY_CAP", vibe_app_daily_cap);
         let fn_timeout = parse_duration_env("MDASH_FN_TIMEOUT", 2)
             .clamp(Duration::from_millis(100), Duration::from_secs(30));
         let fn_concurrency = std::env::var("MDASH_FN_CONCURRENCY")
@@ -251,6 +263,9 @@ impl Config {
             ai_model,
             ai_daily_cap,
             ai_app_daily_cap,
+            assistant_model,
+            assistant_daily_cap,
+            assistant_app_daily_cap,
             fn_timeout,
             fn_concurrency,
             fn_app_daily_cap,

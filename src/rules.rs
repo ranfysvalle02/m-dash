@@ -226,10 +226,7 @@ pub fn json_to_bson(v: &Value) -> Bson {
 fn check_reference(s: &str) -> Result<(), String> {
     if let Some(var) = s.strip_prefix("$$") {
         let name = var.split('.').next().unwrap_or("");
-        if matches!(
-            name,
-            "ROOT" | "CURRENT" | "USER_ROLES" | "CLUSTER_TIME" | "SEARCH_META"
-        ) {
+        if crate::mql::FORBIDDEN_VARS.contains(&name) {
             return Err(format!(
                 "'$${name}' isn't available in rules; read the room with $state… and $members…"
             ));

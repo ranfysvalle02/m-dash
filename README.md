@@ -442,6 +442,8 @@ How to read it:
 | `MDASH_VIBE_APP_DAILY_CAP` / `MDASH_VIBE_DAILY_CAP` | No | `40` / `500` | Generations per game per day / across all games per day |
 | `MDASH_AI_MODEL` | No | `MDASH_VIBE_MODEL` | Model behind `mDash.ai.ask` |
 | `MDASH_AI_APP_DAILY_CAP` / `MDASH_AI_DAILY_CAP` | No | `300` / `5000` | In-game AI calls per game per day / across all games per day (plus 6-call bursts per player, refilling one every 5 s) |
+| `MDASH_ASSISTANT_MODEL` | No | `MDASH_VIBE_MODEL` | Model behind the 🤖 AI builder for functions and rules |
+| `MDASH_ASSISTANT_APP_DAILY_CAP` / `MDASH_ASSISTANT_DAILY_CAP` | No | `40` / `500` | AI-builder turns per game per day / across all games per day |
 | `MDASH_HOST_STALE` | No | `15s` | A room host whose heartbeat is older than this is replaced by the next player (only hosts that have been pulsing, i.e. using `room.host` / `room.sync` in host rooms) |
 | `MDASH_WS_PING` | No | `15s` | WebSocket ping cadence. Browsers answer pings even in throttled background tabs, so a host's live socket keeps its heartbeat fresh; a socket silent for two pings plus 5 s counts as gone |
 | `MDASH_FN_TIMEOUT` | No | `2s` | Wall-clock limit per server function call, including time waiting on MongoDB (whole seconds, up to 30) |

@@ -688,6 +688,144 @@ async fn studio_deploys_runs_drafts_and_shows_logs() {
 }
 
 #[tokio::test]
+async fn studio_runs_the_full_mql_surface_and_shows_the_query_trace() {
+    let ctx = ctx_or_skip!();
+    let client = reqwest::Client::new();
+    let base = ctx.base.as_str();
+
+    let signup: Value = client
+        .post(format!("{base}/v1/studio/auth/signup"))
+        .json(&json!({ "email": "mql@miami.dev", "password": "miami-nights-password" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = signup["token"].as_str().unwrap();
+    let created: Value = client
+        .post(format!("{base}/v1/studio/apps"))
+        .bearer_auth(token)
+        .json(&json!({ "slug": "mql-lab", "displayName": "MQL Lab" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["data"]["id"].as_str().unwrap();
+    let studio = |method: Method, path: String, body: Option<Value>| {
+        let client = client.clone();
+        async move {
+            let mut r = client
+                .request(method, format!("{base}{path}"))
+                .bearer_auth(token);
+            if let Some(b) = body {
+                r = r.json(&b);
+            }
+            let res = r.send().await.unwrap();
+            (res.status().as_u16(), res.json::<Value>().await.unwrap())
+        }
+    };
+
+    // One draft exercises aggregate, an `$expr` filter, and a pipeline update.
+    let source = r#"export default async ({ db }) => {
+        const w = db.collection('wallets');
+        await w.insertOne({ _id: 'a', coins: 30, spent: 10 });
+        await w.insertOne({ _id: 'b', coins: 70, spent: 80 });
+        const [totals] = await w.aggregate([
+          { $group: { _id: null, coins: { $sum: '$coins' }, players: { $sum: 1 } } },
+          { $project: { _id: 0, coins: 1, players: 1 } },
+        ]);
+        const overspent = (await w.find({ $expr: { $gt: ['$spent', '$coins'] } }))
+          .map((d) => d._id)
+          .sort();
+        await w.updateOne({ _id: 'a' }, [{ $set: { coins: { $multiply: ['$coins', 2] } } }]);
+        const a = await w.findOne({ _id: 'a' });
+        return { totals, overspent, aCoins: a.coins };
+      }"#;
+    let (status, run) = studio(
+        Method::POST,
+        format!("/v1/studio/apps/{id}/functions/mqlDraft/run"),
+        Some(json!({ "source": source })),
+    )
+    .await;
+    assert_eq!(status, 200, "{run}");
+    assert_eq!(run["data"]["ok"], true, "{run}");
+    assert_eq!(run["data"]["result"]["totals"], json!({ "coins": 100, "players": 2 }));
+    assert_eq!(run["data"]["result"]["overspent"], json!(["b"]));
+    assert_eq!(run["data"]["result"]["aCoins"], 60);
+
+    // The query trace shows the real MongoDB each op ran, with explain numbers.
+    let queries = run["data"]["queries"].as_array().unwrap();
+    let agg = queries.iter().find(|q| q["op"] == "aggregate").unwrap();
+    assert!(
+        agg["pipeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s.get("$group").is_some()),
+        "the aggregate trace keeps the $group stage: {agg}"
+    );
+    let expr = queries
+        .iter()
+        .find(|q| q["op"] == "find" && q["filter"].get("$expr").is_some())
+        .expect("the $expr find is in the trace");
+    assert!(
+        expr["explain"]["docsExamined"].is_number(),
+        "the find has an explain summary: {expr}"
+    );
+
+    // The read-only MongoDB playground returns data, its MongoDB, and explain.
+    let (status, q) = studio(
+        Method::POST,
+        format!("/v1/studio/apps/{id}/fn-query"),
+        Some(json!({
+            "collection": "wallets",
+            "op": "aggregate",
+            "pipeline": [
+                { "$sort": { "coins": -1 } },
+                { "$limit": 1 },
+                { "$project": { "_id": 1, "coins": 1 } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{q}");
+    assert_eq!(q["data"]["ok"], true, "{q}");
+    assert_eq!(q["data"]["result"], json!([{ "_id": "a", "coins": 60 }]));
+    assert_eq!(q["data"]["queries"][0]["op"], "aggregate");
+
+    // A find in the playground, with an explain summary.
+    let (_, q) = studio(
+        Method::POST,
+        format!("/v1/studio/apps/{id}/fn-query"),
+        Some(json!({ "collection": "wallets", "op": "find", "filter": { "coins": { "$gte": 60 } } })),
+    )
+    .await;
+    assert_eq!(q["data"]["ok"], true, "{q}");
+    assert_eq!(q["data"]["result"].as_array().unwrap().len(), 2);
+    assert!(q["data"]["queries"][0]["explain"]["docsExamined"].is_number(), "{q}");
+
+    // The playground cannot write or reach other games' data.
+    for pipeline in [
+        json!([{ "$merge": "wallets" }]),
+        json!([{ "$lookup": { "from": "fn_data", "localField": "_id", "foreignField": "_id", "as": "x" } }]),
+        json!([{ "$group": { "_id": { "$function": { "body": "function(){return 1}", "args": [], "lang": "js" } } } }]),
+    ] {
+        let (status, q) = studio(
+            Method::POST,
+            format!("/v1/studio/apps/{id}/fn-query"),
+            Some(json!({ "collection": "wallets", "op": "aggregate", "pipeline": pipeline })),
+        )
+        .await;
+        assert_eq!(status, 200, "{q}");
+        assert_eq!(q["data"]["ok"], false, "refused: {q}");
+        assert_eq!(q["data"]["code"], "bad_request", "{q}");
+    }
+}
+
+#[tokio::test]
 async fn functions_ask_ai_on_the_server_and_keep_answers_hidden() {
     // AI off: the trivia template falls back to its built-in questions.
     let ctx = ctx_or_skip!();

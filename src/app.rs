@@ -263,6 +263,14 @@ pub fn build_router(state: AppState) -> Router {
             post(studio::post_studio_run_function),
         )
         .route(
+            "/v1/studio/apps/{id}/fn-query",
+            post(studio::post_studio_fn_query),
+        )
+        .route(
+            "/v1/studio/apps/{id}/assistant",
+            post(crate::assistant::post_studio_assistant),
+        )
+        .route(
             "/v1/studio/apps/{id}/rules",
             get(studio::get_studio_app_rules),
         )
