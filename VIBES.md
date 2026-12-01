@@ -38,6 +38,7 @@ The contract in [`vibe.rs`](./src/vibe.rs) is the same API surface a human would
 - One HTML document, inline CSS and JS only, the m-dash embed tag in `<head>`.
 - Guest play via `mDash.auth.guest()` (no identity kept in the game's own storage, so Studio's 👥 2-Player Preview works), sign-in via `mStash.login`, and a setup message if `window.mDash` is missing.
 - Bots and dealers as plain game code; optional language AI through `mDash.ai.ask` with a local fallback when it is off or over quota.
+- The drop-in lobby (`mDash.ui.lobby`) and profile button, host-run rules with `room.host` / `room.dispatch`, and one hard rule the reviewer also enforces: **room state is readable by every player**, so decks, upcoming cards, and secret picks live only in the Blind Vault (`room.deck`, `room.seal`) until they are revealed.
 - Rooms with a lobby (quick match, private room, join by code), `?room=CODE` invite links, `room.sync()` (or subscribe-then-get), `room.update()` (or `setState` with `ifVersion` + retry on `version_conflict`), and `room.host()` / `room.dispatch()` + Blind Vault (`room.deck`, `room.seal`, `room.revealSealed`, `room.roll`) for card games, dice, and bot dealers.
 - `state.private[uid]` for hands and secret picks.
 - Profiles: show players with `mDash.avatars.url(...)` and their `displayName` inserted as text, offer a small profile editor, and key game state by `userId`/`username`, never by display name.

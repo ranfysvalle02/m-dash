@@ -1421,6 +1421,7 @@ await room.dispatch({ type: "deal" });`)}</pre></div>
               <div class="starter-actions">
                 <button class="btn btn-sm btn-primary" data-starter-play="${esc(s.id)}">▶ Play</button>
                 <button class="btn btn-sm btn-cyan" data-starter-split="${esc(s.id)}">👥 2-Player Preview</button>
+                ${s.id === "blackjack" ? `<button class="btn btn-sm" data-starter-demo="${esc(s.id)}" title="A public page: two players side by side, no sign-up">🔗 Demo link</button>` : ""}
                 <button class="btn btn-sm btn-cyan" data-starter-codepen="${esc(s.id)}">Open in CodePen</button>
                 <button class="btn btn-sm" data-starter-download="${esc(s.id)}">Download .html</button>
                 ${hostingEnabled() ? `<button class="btn btn-sm" data-starter-host="${esc(s.id)}">🚀 Host ${esc(hostingDays())} days</button>` : ""}
@@ -2731,6 +2732,20 @@ await room.dispatch({ type: "deal" });`)}</pre></div>
                 hint: "Each pane is its own guest. Open a private room on one side and the other joins automatically, or quick-match on both.",
                 pairInvites: true,
               });
+              render();
+            } catch (err) {
+              toast(err.message, true);
+            }
+          };
+        });
+        document.querySelectorAll("[data-starter-demo]").forEach((btn) => {
+          btn.onclick = async () => {
+            const starter = starterById(btn.getAttribute("data-starter-demo"));
+            try {
+              await prepareStarter(app, starter, window.location.origin);
+              const link = `${window.location.origin}/demo?app=${encodeURIComponent(app.publishableKey)}`;
+              await copyText(link, "Copied your public demo link: two players, one window, no sign-up");
+              window.open(link, "_blank", "noopener");
               render();
             } catch (err) {
               toast(err.message, true);

@@ -500,7 +500,15 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
       const nextInLine = members.find((m) => m.userId !== room.hostId);
       const isHost = room.hostId === uid;
       if (!isHost && nextInLine?.userId !== uid && pendingDispatches === 0) return;
-      const res = await request("POST", `/v1/rooms/${code}/pulse`);
+      // Over the socket, the server keeps beating for this tab while the browser
+      // answers pings, so a host in a background tab (throttled timers) stays host.
+      let res;
+      try {
+        res = await send({ op: "room.pulse", code });
+      } catch (err) {
+        if (err && err.code) throw err;
+        res = await request("POST", `/v1/rooms/${code}/pulse`);
+      }
       if (res.hostId) {
         room.hostId = res.hostId;
         noteHost(res.hostId);
@@ -758,6 +766,7 @@ const MDASH_CORE_JS: &str = r##"function createDash({ url, app, stash }) {
         hostHandler = null;
         syncing = 0;
         maybeStopPulse();
+        if (ws) send({ op: "room.unhost", code }).catch(() => {});
         if (invitedCode() === code) clearInvite();
         return request("POST", `/v1/rooms/${code}/leave`);
       },

@@ -71,6 +71,7 @@ pub async fn setup_with(tweak: impl FnOnce(&mut Config)) -> Option<TestCtx> {
         admin_cache_ttl: Duration::from_secs(1),
         room_ttl: Duration::from_secs(1800),
         host_stale: Duration::from_secs(15),
+        ws_ping_every: Duration::from_secs(15),
         chat_room_ttl: Duration::from_secs(3600),
         chat_global_ttl: Duration::from_secs(3600),
         metrics_token: String::new(),

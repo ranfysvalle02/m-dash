@@ -4,7 +4,7 @@
 
 [![Two players at one Blackjack table, side by side](./docs/demo.jpg)](https://m-dash.dev/demo)
 
-**[▶ Try the live demo](https://m-dash.dev/demo)**: two real players in one window, no sign-up. Deal a hand, then close one side: the other player takes over as host and the hand plays on.
+**[▶ Try the live demo](https://m-dash.dev/demo)**: two real players in one window, no sign-up. Deal a hand, then close one side: the other player takes over as host and the hand plays on. Running your own m-dash? Studio → Starter Games → Neon Blackjack → **🔗 Demo link** gives you the same page for your game at `/demo?app=pk_…`.
 
 ```html
 <script src="https://your-m-dash.example/mdash-embed.js" data-app-key="pk_…" data-persist="session"></script>
@@ -36,7 +36,7 @@ That is a complete multiplayer card game minus your `render()`. Open the link in
 | Play with friends | `rooms.create` / `quickMatch` / `joinInvite`, `room.pinInvite()` | Atomic seats, invite links, quick-match, host migration |
 | Live state | `room.sync(render)`, `room.update(fn)` | Ordered fan-out, conflict-free retries, catch-up after reconnects |
 | Cards, dice, secret picks | `room.deck.*`, `room.seal()`, `room.roll()` | A **Blind Vault** on the server: not even the host's devtools can peek |
-| Game rules in the browser | `room.host(rules)`, `room.dispatch(action)` | Queues every action on the server; if the host's tab vanishes, another player takes over and the queue carries on |
+| Game rules in the browser | `room.host(rules)`, `room.dispatch(action)` | Queues every action on the server; if the host's tab closes or its connection dies, another player takes over and the queue carries on. A host in a background tab stays host |
 | A bot or dealer to play against | Plain JS in `room.host(...)` | Nothing extra. Bots are free and instant ([Blackjack](./starters/blackjack.html) has one) |
 | Language AI (trivia host, judge, NPCs) | `await mDash.ai.ask(prompt, { schema })` | Holds the model key, caps usage per player and per game |
 | Leaderboards, chat, presence | `mDash.boards.*`, `room.chat()`, `mDash.presence.*` | Ranked, periodic boards; channels; 45 s presence leases |
@@ -89,9 +89,9 @@ Four complete games, each **one HTML file** with no build step and no backend co
 | Starter | What it shows | Room mode | Policy / Vault |
 | --- | --- | --- | --- |
 | [**Neon Blackjack vs AI Dealer**](./starters/blackjack.html) | Solo or 4-player table on the drop-in `mDash.ui.lobby`, a server-shuffled shoe with a blind hole card, a bot dealer (plain JS, no AI key), and host takeover: close the host's tab mid-hand and the table plays on | `blackjack` | `host` + Blind Vault |
-| [**Neon Tic-Tac-Toe**](./starters/tic-tac-toe.html) | Private rooms with invite links, quick-match, and a server-side WASM referee that rejects out-of-turn moves even from devtools | `ttt` | `wasm` (`tic-tac-toe`) |
-| [**Sealed Rock-Paper-Scissors**](./starters/sealed-rps.html) | Hidden state: each throw is sealed on the server and only revealed when both players lock in | `rps` | `wasm` (`sealed-rps`) |
-| [**Reaction Rush**](./starters/reaction-rush.html) | Party rooms with live standings (optimistic CAS with retry), a global leaderboard that updates for everyone, and chat | `reaction-party` | `any` |
+| [**Neon Tic-Tac-Toe**](./starters/tic-tac-toe.html) | The drop-in lobby plus a server-side WASM referee that rejects out-of-turn moves even from devtools, in about 170 lines | `ttt` | `wasm` (`tic-tac-toe`) |
+| [**Sealed Rock-Paper-Scissors**](./starters/sealed-rps.html) | The drop-in lobby plus hidden state: each throw is sealed on the server and only revealed when both players lock in | `rps` | `wasm` (`sealed-rps`) |
+| [**Reaction Rush**](./starters/reaction-rush.html) | Solo-first: a global leaderboard that updates for everyone, chat, and optional party rooms with live standings (`room.update`), using the drop-in profile button and invite panel | `reaction-party` | `any` |
 
 Every starter opens on a **lobby**: ⚡ quick match, ＋ create a private room, or join by code. A private room puts `?room=CODE` in the address bar, so the page's own URL is the invite link: send it to a friend and they land straight in your room.
 
@@ -361,7 +361,7 @@ How to read it:
 - `GET /.well-known/m-dash.json`, `GET /v1/studio/config` — Service & upstream discovery
 - `GET /v1/studio/integration.md?app=pk_…&name=…` — Tailored AI coding agent guide
 - `GET /v1/studio/starters`, `GET /play/{id}?app=pk_…` — Starter game catalog and hosted, playable starters
-- `GET /demo` — Public two-player Blackjack demo (needs `MDASH_DEMO_APP_KEY`)
+- `GET /demo[?app=pk_…]` — Two-player Blackjack demo for a game (without `?app=`, the operator's `MDASH_DEMO_APP_KEY`)
 - `GET /v1/studio/apps/{id}/sites`, `PUT|DELETE /v1/studio/apps/{id}/sites/{name}`, `GET /` on `{id}.<sites zone>` — 5-day game hosting
 - `POST /v1/studio/apps/{id}/vibe`, `GET /v1/studio/apps/{id}/vibe/jobs/{job}` — Vibe coding jobs (generate → audit → AI review → repair → deploy)
 - `/v1/studio/auth/{signup,login}`, `/v1/studio/me`, `/v1/studio/apps`, `/v1/studio/apps/claim`, `/v1/studio/apps/{id}`, `/v1/studio/apps/{id}/{owner,rotate-secret,pulse}`, `/v1/studio/wasm-templates`, `/v1/studio/apps/{id}/hooks[/{mode}[/simulate]]` — Stateless Studio control-plane bridge + WASM referee editor & simulator
@@ -369,7 +369,7 @@ How to read it:
 ### Gameplay Runtime (`X-M-Stash-App: pk_…` + `Authorization: Bearer <jwt>`)
 - **Leaderboards:** `PUT|GET /v1/boards/{board}/config`, `POST /v1/boards/{board}/scores`, `GET /v1/boards/{board}/{top,me,around}`, `GET /v1/public/boards/{board}/top?app=pk_…`
 - **Rooms, Blind Vault & WASM Referees:** `POST|GET /v1/rooms`, `POST /v1/rooms/quick-match`, `PUT|GET|DELETE /v1/rooms/modes/{mode}/hook`, `GET /v1/rooms/{code}` (`mDash.rooms.get`), `POST /v1/rooms/{code}/{join,leave,kick,action,status,vault}`, `PUT /v1/rooms/{code}/state`
-- **Host authority (`room.host` / `room.dispatch`):** `POST /v1/rooms/{code}/pulse` (host heartbeat; other members' takeover check), `POST /v1/rooms/{code}/intents` (queue an action), `POST /v1/rooms/{code}/intents/next` (host claims the oldest), `POST /v1/rooms/{code}/intents/{id}/done`, `GET /v1/rooms/{code}/intents/{id}` (sender reads the outcome)
+- **Host authority (`room.host` / `room.dispatch`):** `POST /v1/rooms/{code}/pulse` or WebSocket `room.pulse` (host heartbeat; other members' takeover check; over the socket, the server keeps beating for the host while the socket answers pings), `POST /v1/rooms/{code}/intents` (queue an action), `POST /v1/rooms/{code}/intents/next` (host claims the oldest), `POST /v1/rooms/{code}/intents/{id}/done`, `GET /v1/rooms/{code}/intents/{id}` (sender reads the outcome)
 - **In-game AI:** `POST /v1/ai/ask` (`mDash.ai.ask`): `{ prompt, system?, schema?, json?, temperature?, maxTokens? }` → `{ text, json?, usage }`
 - **Chat & Presence:** `GET|POST /v1/chat/{channel}/messages`, `PUT|GET /v1/presence`
 - **Profiles & Avatars:** `GET|PATCH /v1/profiles/me`, `GET /v1/profiles?ids=…&usernames=…`, `GET /v1/avatars` (styles and code format); live `profile.updated` events on the `profiles` channel
@@ -419,7 +419,8 @@ How to read it:
 | `MDASH_AI_MODEL` | No | `MDASH_VIBE_MODEL` | Model behind `mDash.ai.ask` |
 | `MDASH_AI_APP_DAILY_CAP` / `MDASH_AI_DAILY_CAP` | No | `300` / `5000` | In-game AI calls per game per day / across all games per day (plus 6-call bursts per player, refilling one every 5 s) |
 | `MDASH_HOST_STALE` | No | `15s` | A room host whose heartbeat is older than this is replaced by the next player (only hosts that have been pulsing, i.e. using `room.host` / `room.sync` in host rooms) |
-| `MDASH_DEMO_APP_KEY` | No | unset (`/demo` off) | Game key (`pk_…`) behind the public `/demo` page; its game must allow this m-dash's origin |
+| `MDASH_WS_PING` | No | `15s` | WebSocket ping cadence. Browsers answer pings even in throttled background tabs, so a host's live socket keeps its heartbeat fresh; a socket silent for two pings plus 5 s counts as gone |
+| `MDASH_DEMO_APP_KEY` | No | unset | Game key (`pk_…`) behind `/demo` when no `?app=` is given; its game must allow this m-dash's origin |
 | `MDASH_STREAM_FILTER` | No | `interest` | `interest` filters each node's change streams to what its players watch; `all` watches everything |
 | `MDASH_STREAM_REBUILD_MS` | No | `150` | Minimum time between change-stream filter rebuilds |
 | `MDASH_STREAM_FILTER_MAX_KEYS` | No | `5000` | Exact rooms/boards/channels per filter before it widens to whole apps |

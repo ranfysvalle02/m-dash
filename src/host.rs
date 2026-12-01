@@ -33,7 +33,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    auth::AuthedUser,
+    auth::{AuthedUser, VerifiedPlayer},
     config::{AppState, bson_after, bson_now},
     db::extract_member_uids,
     error::ApiError,
@@ -152,31 +152,58 @@ pub async fn post_pulse(
     AuthedUser { player, .. }: AuthedUser,
     Path(code): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let code = code.to_uppercase();
+    Ok(Json(
+        pulse_room(&state, &player, &code.to_uppercase()).await?,
+    ))
+}
+
+/// Keeps the heartbeats of rooms a live WebSocket hosts fresh. Browsers answer
+/// WebSocket pings even while a background tab's timers are throttled, so a
+/// host that merely switched tabs is never replaced; a closed tab or a dead
+/// connection stops the beat and the takeover follows.
+pub async fn beat_hosted_rooms(state: &AppState, app_id: &str, host_uid: &str, codes: &[String]) {
+    if codes.is_empty() {
+        return;
+    }
+    let ids: Vec<String> = codes.iter().map(|c| routing::room_id(app_id, c)).collect();
+    let _ = heartbeats(state)
+        .update_many(
+            doc! { "_id": { "$in": ids }, "hostId": host_uid },
+            doc! { "$set": { "seenAt": bson_now(), "expiresAt": bson_after(HEARTBEAT_TTL) } },
+        )
+        .await;
+}
+
+/// One pulse (HTTP or WebSocket): beats for the host, takeover check for others.
+pub async fn pulse_room(
+    state: &AppState,
+    player: &VerifiedPlayer,
+    code: &str,
+) -> Result<Value, ApiError> {
     let rl_key = format!("pulse:{}:{}", player.app_id, player.uid);
     if !state.limiter.allow(&rl_key, 10.0, 1.0) {
         return Err(ApiError::too_many("Pulse rate limit exceeded"));
     }
-    let room = member_room(&state, &player.app_id, &code, &player.uid).await?;
+    let room = member_room(state, &player.app_id, code, &player.uid).await?;
     let host = room.get_str("hostId").unwrap_or("").to_string();
     if is_closed(&room) {
-        return Ok(Json(
+        return Ok(
             json!({ "hostId": host, "isHost": host == player.uid, "tookOver": false, "pending": 0 }),
-        ));
+        );
     }
 
     if host == player.uid {
-        beat(&state, &player.app_id, &code, &player.uid).await?;
-        let pending = claimable_count(&state, &player.app_id, &code, &player.uid).await?;
-        return Ok(Json(
+        beat(state, &player.app_id, code, &player.uid).await?;
+        let pending = claimable_count(state, &player.app_id, code, &player.uid).await?;
+        return Ok(
             json!({ "hostId": host, "isHost": true, "tookOver": false, "pending": pending }),
-        ));
+        );
     }
 
     // Only a host that has been pulsing can go stale; one that never pulsed
     // (a client not using the SDK's host loop) is never replaced.
-    let hb = heartbeats(&state)
-        .find_one(doc! { "_id": routing::room_id(&player.app_id, &code) })
+    let hb = heartbeats(state)
+        .find_one(doc! { "_id": routing::room_id(&player.app_id, code) })
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
     let stale = hb.is_some_and(|hb| {
@@ -186,9 +213,7 @@ pub async fn post_pulse(
                 .is_ok_and(|t| *t < bson_before(state.cfg.host_stale))
     });
     if !stale {
-        return Ok(Json(
-            json!({ "hostId": host, "isHost": false, "tookOver": false, "pending": 0 }),
-        ));
+        return Ok(json!({ "hostId": host, "isHost": false, "tookOver": false, "pending": 0 }));
     }
 
     let took = state
@@ -196,7 +221,7 @@ pub async fn post_pulse(
         .collection::<Document>("rooms")
         .find_one_and_update(
             doc! {
-                "_id": routing::room_id(&player.app_id, &code),
+                "_id": routing::room_id(&player.app_id, code),
                 "hostId": &host,
                 "members.userId": &player.uid,
                 "status": { "$ne": "closed" },
@@ -217,29 +242,29 @@ pub async fn post_pulse(
 
     match took {
         Some(_) => {
-            beat(&state, &player.app_id, &code, &player.uid).await?;
-            let pending = claimable_count(&state, &player.app_id, &code, &player.uid).await?;
-            Ok(Json(json!({
+            beat(state, &player.app_id, code, &player.uid).await?;
+            let pending = claimable_count(state, &player.app_id, code, &player.uid).await?;
+            Ok(json!({
                 "hostId": player.uid,
                 "isHost": true,
                 "tookOver": true,
                 "previousHostId": host,
                 "pending": pending,
-            })))
+            }))
         }
         // Another member won the race; report whoever hosts now.
         None => {
-            let now_host = member_room(&state, &player.app_id, &code, &player.uid)
+            let now_host = member_room(state, &player.app_id, code, &player.uid)
                 .await?
                 .get_str("hostId")
                 .unwrap_or("")
                 .to_string();
-            Ok(Json(json!({
+            Ok(json!({
                 "hostId": now_host,
                 "isHost": now_host == player.uid,
                 "tookOver": false,
                 "pending": 0,
-            })))
+            }))
         }
     }
 }

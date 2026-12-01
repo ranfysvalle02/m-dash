@@ -42,6 +42,8 @@ pub struct Config {
     pub room_ttl: Duration,
     /// A host whose heartbeat is older than this can be replaced by another member.
     pub host_stale: Duration,
+    /// WebSocket ping cadence; a socket silent for two pings plus 5 s is dead.
+    pub ws_ping_every: Duration,
     pub chat_room_ttl: Duration,
     pub chat_global_ttl: Duration,
     pub metrics_token: String,
@@ -99,6 +101,7 @@ impl Config {
         let admin_cache_ttl = parse_duration_env("MDASH_ADMIN_CACHE_TTL", 10);
         let room_ttl = parse_duration_env("MDASH_ROOM_TTL", 30 * 60);
         let host_stale = parse_duration_env("MDASH_HOST_STALE", 15);
+        let ws_ping_every = parse_duration_env("MDASH_WS_PING", 15);
         let chat_room_ttl = parse_duration_env("MDASH_CHAT_ROOM_TTL", 24 * 3600);
         let chat_global_ttl = parse_duration_env("MDASH_CHAT_GLOBAL_TTL", 168 * 3600);
         let metrics_token = std::env::var("MDASH_METRICS_TOKEN").unwrap_or_default();
@@ -212,6 +215,7 @@ impl Config {
             admin_cache_ttl,
             room_ttl,
             host_stale,
+            ws_ping_every,
             chat_room_ttl,
             chat_global_ttl,
             metrics_token,

@@ -2638,6 +2638,103 @@ async fn silent_hosts_are_replaced_and_queued_actions_survive_the_takeover() {
     );
 }
 
+#[tokio::test]
+async fn a_live_socket_keeps_its_host_and_a_silent_one_is_replaced() {
+    let Some(ctx) = setup_with(|cfg| {
+        cfg.host_stale = Duration::from_millis(1500);
+        cfg.ws_ping_every = Duration::from_millis(500);
+    })
+    .await
+    else {
+        return;
+    };
+    let client = reqwest::Client::new();
+    let room: Value = req(&client, Method::POST, &ctx.base, "/v1/rooms", APP_A, "alice")
+        .json(&json!({ "mode": "cards", "visibility": "private", "maxPlayers": 2, "writePolicy": "host" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code = room["code"].as_str().unwrap().to_string();
+    let alice = room["hostId"].as_str().unwrap().to_string();
+    req(
+        &client,
+        Method::POST,
+        &ctx.base,
+        &format!("/v1/rooms/{code}/join"),
+        APP_A,
+        "bob",
+    )
+    .send()
+    .await
+    .unwrap();
+    let bob_pulse = || async {
+        req(
+            &client,
+            Method::POST,
+            &ctx.base,
+            &format!("/v1/rooms/{code}/pulse"),
+            APP_A,
+            "bob",
+        )
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()
+    };
+
+    // Alice pulses once over her socket, then her page goes quiet (a throttled
+    // background tab): no more pulses, but the socket keeps answering pings.
+    let mut ws = ws_subscribed(&ctx.base, "alice", &[format!("room:{code}")]).await;
+    ws.send(Message::Text(
+        json!({ "id": "p", "op": "room.pulse", "code": code })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(expect_ws_reply(&mut ws, "p").await["data"]["isHost"], true);
+    let reading = tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            // Reading lets the client answer the server's pings.
+            let _ = tokio::time::timeout(Duration::from_millis(200), ws.next()).await;
+        }
+        ws
+    });
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let p = bob_pulse().await;
+        assert_eq!(
+            p["hostId"],
+            alice.as_str(),
+            "a host whose socket is alive must stay host: {p}"
+        );
+    }
+
+    // Now the socket stops answering (open, but silent): after two missed pings
+    // plus the grace period and the stale window, Bob takes over.
+    let _silent = reading.await.unwrap();
+    let mut took = Value::Null;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let p = bob_pulse().await;
+        if p["tookOver"] == true {
+            took = p;
+            break;
+        }
+    }
+    assert_eq!(
+        took["previousHostId"],
+        alice.as_str(),
+        "a silent socket must not keep the room"
+    );
+}
+
 // --------------------------- WebSocket helpers -----------------------------
 
 async fn next_ws_json(

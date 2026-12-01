@@ -50,7 +50,7 @@ Recommended:
 | `GEMINI_API_KEY` | from Google AI Studio (secret) | Enables Studio → ✨ Vibe Code and in-game `mDash.ai.ask`. Never sent to browsers |
 | `RUST_LOG` | `info` | Request logs are JSON lines |
 
-Optional (defaults are fine): `MSTASH_PUBLIC_URL` (the m-stash URL browsers use, if different from `MSTASH_API_URL`), `MDASH_ALLOWED_ORIGINS` (CORS, default `*`; per-game origins are still enforced by m-stash), `MDASH_WASM_CONCURRENCY`, `MDASH_WASM_FUEL`, `MDASH_VIBE_MODEL`, `MDASH_VIBE_JUDGE_MODEL`, `MDASH_AI_MODEL`, `MDASH_AI_APP_DAILY_CAP` / `MDASH_AI_DAILY_CAP` (in-game AI quotas, default 300 per game and 5,000 overall per day), `MDASH_HOST_STALE` (host takeover, default 15 s), `MDASH_DEMO_APP_KEY` (see *The public demo*), `MDASH_STREAM_*`, TTLs. The full list is in the README's *Configuration & Safety Caps* table and [`.env.example`](./.env.example).
+Optional (defaults are fine): `MSTASH_PUBLIC_URL` (the m-stash URL browsers use, if different from `MSTASH_API_URL`), `MDASH_ALLOWED_ORIGINS` (CORS, default `*`; per-game origins are still enforced by m-stash), `MDASH_WASM_CONCURRENCY`, `MDASH_WASM_FUEL`, `MDASH_VIBE_MODEL`, `MDASH_VIBE_JUDGE_MODEL`, `MDASH_AI_MODEL`, `MDASH_AI_APP_DAILY_CAP` / `MDASH_AI_DAILY_CAP` (in-game AI quotas, default 300 per game and 5,000 overall per day), `MDASH_HOST_STALE` (host takeover, default 15 s), `MDASH_WS_PING` (WebSocket pings that keep background-tab hosts alive, default 15 s), `MDASH_DEMO_APP_KEY` (see *The public demo*), `MDASH_STREAM_*`, TTLs. The full list is in the README's *Configuration & Safety Caps* table and [`.env.example`](./.env.example).
 
 `.env` is for local runs only. It is git-ignored; never commit it. In Docker, Render injects the environment and `.env` is not read.
 
@@ -96,9 +96,11 @@ m-dash holds no identity of its own: builders and players are m-stash accounts, 
 
 ### The public demo (`/demo`)
 
-`https://m-dash.dev/demo` shows two players at one Blackjack table, side by side, with no sign-up. To turn it on:
+`/demo?app=pk_…` shows two players at one Blackjack table, side by side, with no sign-up, for any game. In Studio, **Starter Games → Neon Blackjack → 🔗 Demo link** allows this origin for the game's player logins and copies the link, so it works without any server setup.
 
-1. In Studio, create a game for it (for example "m-dash demo") and press **▶ Play** on Neon Blackjack once. That allows `https://m-dash.dev` for its player logins.
+To make the bare `https://m-dash.dev/demo` (the link in the README) work too:
+
+1. In Studio, create a game for it (for example "m-dash demo") and press **🔗 Demo link** on Neon Blackjack once.
 2. Set `MDASH_DEMO_APP_KEY` to that game's `pk_…` on the Render service and redeploy.
 
 Visitors play as guests of that game. Its rooms, players, and boards are ordinary game data, so keep it separate from games you care about.

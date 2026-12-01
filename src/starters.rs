@@ -212,17 +212,26 @@ const DEMO_HTML: &str = r##"<!doctype html>
 </body>
 </html>"##;
 
-/// `GET /demo`: the public two-player demo, when `MDASH_DEMO_APP_KEY` is set.
-pub async fn get_demo(State(state): State<AppState>) -> Response {
-    let Some(pk) = state
-        .cfg
-        .demo_app_key
-        .as_deref()
-        .filter(|pk| is_valid_app_key(pk))
-    else {
+/// `GET /demo[?app=pk_…]`: the two-player demo for a game. Without `?app=`
+/// it uses `MDASH_DEMO_APP_KEY`, the operator's public demo.
+pub async fn get_demo(State(state): State<AppState>, Query(q): Query<PlayQuery>) -> Response {
+    let requested = q.app.as_deref();
+    if requested.is_some_and(|pk| !is_valid_app_key(pk)) {
+        return html_page(
+            StatusCode::BAD_REQUEST,
+            "That isn't a valid game key (pk_…).",
+        );
+    }
+    let Some(pk) = requested.or_else(|| {
+        state
+            .cfg
+            .demo_app_key
+            .as_deref()
+            .filter(|pk| is_valid_app_key(pk))
+    }) else {
         return html_page(
             StatusCode::NOT_FOUND,
-            "The public demo is off on this m-dash. Set MDASH_DEMO_APP_KEY to a game key (see DEPLOY.md).",
+            "No demo here yet. Open /demo?app=pk_… with your game key (Studio → Starter Games → Neon Blackjack → 🔗 Demo link), or set MDASH_DEMO_APP_KEY (see DEPLOY.md).",
         );
     };
     let origin = state

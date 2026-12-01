@@ -73,32 +73,16 @@
     .row input { flex: 1; }
     .join { display: flex; gap: 8px; flex: 1; }
     .join input { text-transform: uppercase; letter-spacing: 0.2em; }
-    .me-chip { display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px 4px 4px; border-radius: 999px; font-size: 13px; background: var(--panel); }
     .avatar { border-radius: 50%; vertical-align: middle; flex: none; }
     .tag { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
-    .profile { display: grid; gap: 12px; }
-    .avatars { display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; }
-    @media (max-width: 420px) { .avatars { grid-template-columns: repeat(4, 1fr); } }
-    .avatars button { padding: 3px; border-radius: 50%; line-height: 0; }
-    .avatars button[aria-pressed="true"] { border-color: var(--cyan); box-shadow: 0 0 0 2px var(--cyan); }
-    .avatars img { width: 100%; height: auto; }
     [hidden] { display: none !important; }
   </style>
 </head>
 <body>
   <main class="app">
-    <div class="brand"><span><b>m-dash</b> starter</span><button class="me-chip" id="who" type="button" hidden aria-label="Edit your profile"></button></div>
+    <div class="brand"><span><b>m-dash</b> starter</span><span id="who"></span></div>
     <h1>Reaction Rush</h1>
 
-    <section class="card" id="profile" hidden>
-      <form class="profile" id="profileForm">
-        <strong>Your profile</strong>
-        <input id="displayName" maxlength="24" required placeholder="Display name" autocomplete="nickname" aria-label="Display name" />
-        <div class="avatars" id="avatarGrid" role="group" aria-label="Avatar"></div>
-        <p class="muted">Your name and avatar update live for everyone: in rooms, on leaderboards, and in chat.</p>
-        <div class="row"><button class="primary">Save</button><button type="button" id="shuffle">🎲 Shuffle</button><button type="button" id="profileClose">Cancel</button></div>
-      </form>
-    </section>
 
     <section class="card" data-view="setup" hidden>
       <p>This starter needs your game key. Open it from <strong>m-dash Studio → Starter Games</strong>,
@@ -133,7 +117,8 @@
             <p class="muted">Race friends on a private board: start a party and send them the link.</p>
           </div>
           <div id="partyLive" hidden>
-            <div class="row"><input id="shareLink" readonly aria-label="Invite link" /><button id="copy">Copy invite</button><button id="partyLeave">Leave</button></div>
+            <div id="invite"></div>
+            <div class="row"><button id="partyLeave">Leave party</button></div>
             <ol id="standings"></ol>
           </div>
         </div>
@@ -170,8 +155,7 @@
       leaveParty();
       mDash.auth.signOut();
       profile = null;
-      $("#who").hidden = true;
-      $("#profile").hidden = true;
+      chip.hidden = true;
       view("auth");
       say(message);
     }
@@ -181,56 +165,19 @@
     }
 
     // ---- Profile: display name + generated avatar ------------------------
-    // An avatar is a short code ("orbit:3f9a1c2b") that the embed draws as an
-    // inline SVG, so it never loads anything remote. Names go in as text, never HTML.
+    // mDash.ui.profileButton() is the chip and its editor; avatars are local SVGs
+    // and names go in as text, never HTML.
     let profile = null;
-    const avatarImg = (who, size = 24) => mDash.ui.avatar(who, size);
     const nameOf = (who) => who?.displayName || who?.username || "…";
     const tag = (who, suffix = "") => mDash.ui.playerTag(who, { suffix });
-    function renderChip() {
-      $("#who").replaceChildren(avatarImg(profile, 22), profile.displayName);
-      $("#who").hidden = false;
-    }
+    const chip = window.mDash ? mDash.ui.profileButton({ onChange: (card) => {
+      profile = card;
+      say("Saved. Everyone sees your new look live.", "good");
+    } }) : null;
     async function loadProfile() {
-      profile = await mDash.auth.me();
+      profile = await chip.refresh();
+      if (!profile) throw Object.assign(new Error("Signed out"), { status: 401 });
       player = { uid: profile.userId, name: profile.username };
-      renderChip();
-    }
-    let picked = null;
-    // The current pick plus fresh candidates in every style; Shuffle re-rolls them.
-    function renderPicks() {
-      const styles = mDash.avatars.styles;
-      const options = [picked, ...Array.from({ length: 7 }, (_, i) => mDash.avatars.random(styles[i % styles.length]))];
-      $("#avatarGrid").replaceChildren(...options.map((code, i) => {
-        const pick = document.createElement("button");
-        pick.type = "button";
-        pick.setAttribute("aria-label", i ? `Avatar option ${i}` : "Current avatar");
-        pick.setAttribute("aria-pressed", String(code === picked));
-        pick.append(avatarImg({ avatar: code }, 40));
-        pick.onclick = () => {
-          picked = code;
-          $("#avatarGrid").querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(b === pick)));
-        };
-        return pick;
-      }));
-    }
-    function openProfile() {
-      picked = profile.avatar;
-      $("#displayName").value = profile.displayName;
-      renderPicks();
-      $("#profile").hidden = false;
-      $("#displayName").focus();
-    }
-    async function saveProfile(event) {
-      event.preventDefault();
-      try {
-        profile = await mDash.profile.update({ displayName: $("#displayName").value, avatar: picked });
-        $("#profile").hidden = true;
-        renderChip();
-        say("Saved. Everyone sees your new look live.", "good");
-      } catch (err) {
-        fail(err);
-      }
     }
 
     // ---- Live leaderboard + chat -----------------------------------------
@@ -302,7 +249,7 @@
       const members = party.members || [];
       const bests = party.state?.bests || {};
       $("#partyInfo").textContent = `code ${party.code} · ${members.length} in`;
-      $("#shareLink").value = party.inviteUrl();
+      $("#invite").replaceChildren(mDash.ui.invite(party));
       const rows = members
         .map((member) => ({ member, ms: bests[member.username] }))
         .sort((a, b) => (a.ms ?? Infinity) - (b.ms ?? Infinity));
@@ -398,10 +345,7 @@
     }
 
     // ---- Wiring -----------------------------------------------------------
-    $("#who").onclick = openProfile;
-    $("#profileForm").onsubmit = saveProfile;
-    $("#profileClose").onclick = () => ($("#profile").hidden = true);
-    $("#shuffle").onclick = renderPicks;
+    if (chip) $("#who").replaceWith(chip);
     $("#pad").addEventListener("pointerdown", tap);
     document.addEventListener("keydown", (event) => {
       if (event.code === "Space" && document.activeElement?.tagName !== "INPUT" && !$("#pad").closest("[hidden]")) {
@@ -432,14 +376,6 @@
       joinParty(() => mDash.rooms.join(code));
     };
     $("#partyLeave").onclick = leaveParty;
-    $("#copy").onclick = async () => {
-      try {
-        await navigator.clipboard.writeText($("#shareLink").value);
-        say("Invite link copied.", "good");
-      } catch {
-        $("#shareLink").select();
-      }
-    };
 
     if (!window.mDash) view("setup");
     else {

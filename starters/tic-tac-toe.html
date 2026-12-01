@@ -14,6 +14,8 @@
     :root {
       --bg: #07080d; --panel: rgba(255, 255, 255, 0.045); --line: rgba(255, 255, 255, 0.09);
       --text: #eef1f7; --muted: #8b93a7; --pink: #ff4fd8; --cyan: #22d3ee; --mint: #00ed64; --sun: #ffb547;
+      /* The drop-in lobby picks these up. */
+      --mdash-accent: var(--pink); --mdash-accent-2: var(--cyan); --mdash-panel: var(--panel); --mdash-line: var(--line);
     }
     * { box-sizing: border-box; }
     body {
@@ -25,7 +27,7 @@
       color: var(--text); font: 15px/1.5 Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
     }
     .app { width: min(460px, 100%); display: grid; gap: 16px; }
-    .brand { display: flex; align-items: center; justify-content: space-between; color: var(--muted); font-size: 13px; }
+    .brand { color: var(--muted); font-size: 13px; }
     .brand b { color: var(--mint); font-weight: 600; letter-spacing: 0.02em; }
     h1 {
       margin: 0; font-size: 30px; letter-spacing: -0.02em;
@@ -39,9 +41,6 @@
     button:disabled { opacity: 0.45; cursor: default; }
     .primary { border: 0; font-weight: 700; color: #07080d; background: linear-gradient(135deg, var(--pink), var(--cyan)); }
     .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-    input { font: inherit; width: 100%; padding: 11px 13px; border-radius: 12px; border: 1px solid var(--line); background: rgba(0, 0, 0, 0.3); color: var(--text); }
-    details { color: var(--muted); margin-top: 14px; }
-    details form { display: grid; gap: 10px; margin-top: 12px; }
     .board { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 18px 0; }
     .cell {
       aspect-ratio: 1; font-size: 46px; font-weight: 800; border-radius: 16px;
@@ -55,84 +54,31 @@
     .players strong { color: var(--text); }
     .players span { display: inline-flex; align-items: center; gap: 6px; }
     .muted { color: var(--muted); font-size: 13px; }
-    .lobby { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-    .join { display: flex; gap: 8px; margin-top: 12px; }
-    .join input { text-transform: uppercase; letter-spacing: 0.2em; }
-    .share { display: grid; gap: 8px; padding: 14px; margin-bottom: 16px; border: 1px dashed var(--line); border-radius: 14px; }
-    .share .row { flex-wrap: nowrap; }
-    .share input { flex: 1; font-size: 13px; }
-    .share strong { color: var(--text); letter-spacing: 0.15em; }
-    .link { border: 0; padding: 0; margin-top: 14px; background: none; color: var(--muted); text-decoration: underline; font-size: 13px; }
-    .me-chip { display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px 4px 4px; border-radius: 999px; font-size: 13px; background: var(--panel); }
-    .avatar { border-radius: 50%; vertical-align: middle; flex: none; }
-    .tag { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
-    .profile { display: grid; gap: 12px; }
-    .avatars { display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; }
-    @media (max-width: 420px) { .avatars { grid-template-columns: repeat(4, 1fr); } }
-    .avatars button { padding: 3px; border-radius: 50%; line-height: 0; }
-    .avatars button[aria-pressed="true"] { border-color: var(--cyan); box-shadow: 0 0 0 2px var(--cyan); }
-    .avatars img { width: 100%; height: auto; }
+    #invite:not(:empty) { margin-bottom: 16px; }
     [hidden] { display: none !important; }
   </style>
 </head>
 <body>
   <main class="app">
-    <div class="brand"><span><b>m-dash</b> starter</span><button class="me-chip" id="who" type="button" hidden aria-label="Edit your profile"></button></div>
+    <div class="brand"><b>m-dash</b> starter</div>
     <h1>Neon Tic-Tac-Toe</h1>
 
-    <section class="card" id="profile" hidden>
-      <form class="profile" id="profileForm">
-        <strong>Your profile</strong>
-        <input id="displayName" maxlength="24" required placeholder="Display name" autocomplete="nickname" aria-label="Display name" />
-        <div class="avatars" id="avatarGrid" role="group" aria-label="Avatar"></div>
-        <p class="muted">Your name and avatar update live for everyone: in rooms, on leaderboards, and in chat.</p>
-        <div class="row"><button class="primary">Save</button><button type="button" id="shuffle">🎲 Shuffle</button><button type="button" id="profileClose">Cancel</button></div>
-      </form>
-    </section>
-
-    <section class="card" data-view="setup" hidden>
+    <section class="card" id="setup" hidden>
       <p>This starter needs your game key. Open it from <strong>m-dash Studio → Starter Games</strong>,
         or set <code>src</code> and <code>data-app-key</code> on the m-dash script tag.</p>
     </section>
 
-    <section class="card" data-view="auth" hidden>
-      <p class="muted">Every move is checked by a WebAssembly referee on the server, so nobody can cheat from devtools.</p>
-      <button class="primary" id="guest">Play as guest</button>
-      <details>
-        <summary>Sign in with an account</summary>
-        <form id="login">
-          <input id="email" type="email" placeholder="Email" required autocomplete="email" />
-          <input id="password" type="password" placeholder="Password" required minlength="12" autocomplete="current-password" />
-          <button>Sign in</button>
-        </form>
-      </details>
-    </section>
+    <!-- mDash.ui.lobby renders sign-in, profile, quick match, private rooms, and invites here. -->
+    <div id="lobby"></div>
 
-    <section class="card" data-view="lobby" hidden>
-      <div class="lobby">
-        <button class="primary" id="quick">⚡ Quick match</button>
-        <button id="create">＋ Private room</button>
-      </div>
-      <form class="join" id="joinForm">
-        <input id="code" placeholder="Room code" maxlength="8" autocomplete="off" required />
-        <button>Join</button>
-      </form>
-      <p class="muted">A private room gives you a link to send a friend.</p>
-      <button class="link" id="signout">Sign out</button>
-    </section>
-
-    <section class="card" data-view="game" hidden>
-      <div class="share" id="share" hidden>
-        <span>Invite a friend: send this link</span>
-        <div class="row"><input id="shareLink" readonly aria-label="Invite link" /><button id="copy">Copy</button></div>
-        <span class="muted">or have them join with code <strong id="shareCode"></strong></span>
-      </div>
+    <section class="card" id="game" hidden>
+      <div id="invite"></div>
       <div class="players"><span>You: <strong id="you">…</strong></span><span id="room"></span><span>Them: <strong id="them">…</strong></span></div>
       <div class="board" id="board"></div>
-      <div class="row"><button class="primary" id="again" hidden>Play again</button><button id="lobby">Lobby</button></div>
+      <div class="row"><button class="primary" id="again" hidden>Play again</button><button id="leave">Lobby</button></div>
+      <p class="status" id="status" aria-live="polite"></p>
+      <p class="muted">Every move is checked by a WebAssembly referee on the server, so nobody can cheat from devtools.</p>
     </section>
-
-    <p class="status" id="status" aria-live="polite"></p>
   </main>
 
   <script>
@@ -140,158 +86,25 @@
     const MARKS = ["", "✕", "◯"];
 
     const $ = (sel) => document.querySelector(sel);
-    const view = (name) => document.querySelectorAll("[data-view]").forEach((el) => (el.hidden = el.dataset.view !== name));
+    const nameOf = (who) => who?.displayName || who?.username || "…";
+    const tag = (who, suffix = "") => mDash.ui.playerTag(who, { suffix });
     function say(text, tone = "") {
       $("#status").textContent = text;
       $("#status").dataset.tone = tone;
     }
-
-    // ---- Player identity: mDash.auth.guest() is the whole guest flow -------
-    function signOut(message = "") {
-      leaveRoom();
-      mDash.auth.signOut();
-      profile = null;
-      $("#who").hidden = true;
-      $("#profile").hidden = true;
-      view("auth");
-      say(message);
-    }
-    function fail(err) {
-      if (err.status === 401) return signOut("Your session expired. Sign in again.");
-      say(err.message, "warn");
-    }
-
-    // ---- Profile: display name + generated avatar ------------------------
-    // An avatar is a short code ("orbit:3f9a1c2b") that the embed draws as an
-    // inline SVG, so it never loads anything remote. Names go in as text, never HTML.
-    let profile = null;
-    const avatarImg = (who, size = 24) => mDash.ui.avatar(who, size);
-    const nameOf = (who) => who?.displayName || who?.username || "…";
-    const tag = (who, suffix = "") => mDash.ui.playerTag(who, { suffix });
-    function renderChip() {
-      $("#who").replaceChildren(avatarImg(profile, 22), profile.displayName);
-      $("#who").hidden = false;
-    }
-    async function loadProfile() {
-      profile = await mDash.auth.me();
-      player = { uid: profile.userId, name: profile.username };
-      renderChip();
-    }
-    let picked = null;
-    // The current pick plus fresh candidates in every style; Shuffle re-rolls them.
-    function renderPicks() {
-      const styles = mDash.avatars.styles;
-      const options = [picked, ...Array.from({ length: 7 }, (_, i) => mDash.avatars.random(styles[i % styles.length]))];
-      $("#avatarGrid").replaceChildren(...options.map((code, i) => {
-        const pick = document.createElement("button");
-        pick.type = "button";
-        pick.setAttribute("aria-label", i ? `Avatar option ${i}` : "Current avatar");
-        pick.setAttribute("aria-pressed", String(code === picked));
-        pick.append(avatarImg({ avatar: code }, 40));
-        pick.onclick = () => {
-          picked = code;
-          $("#avatarGrid").querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(b === pick)));
-        };
-        return pick;
-      }));
-    }
-    function openProfile() {
-      picked = profile.avatar;
-      $("#displayName").value = profile.displayName;
-      renderPicks();
-      $("#profile").hidden = false;
-      $("#displayName").focus();
-    }
-    async function saveProfile(event) {
-      event.preventDefault();
-      try {
-        profile = await mDash.profile.update({ displayName: $("#displayName").value, avatar: picked });
-        $("#profile").hidden = true;
-        renderChip();
-        say("Saved. Everyone sees your new look live.", "good");
-      } catch (err) {
-        fail(err);
-      }
-    }
-
-    // ---- Match ------------------------------------------------------------
-    let player = null;
     let room = null;
-    const isMe = (member) => member.userId === player.uid || member.username === player.name;
-
-    async function start() {
-      try {
-        await loadProfile();
-      } catch (err) {
-        return fail(err);
-      }
-      try {
-        await mDash.rooms.hooks.get(MODE);
-      } catch (err) {
-        if (err.status !== 404) return fail(err);
-        view("game");
-        return say(`No referee on mode "${MODE}" yet. In m-dash Studio → Starter Games, press Play: it deploys the referee for you.`, "warn");
-      }
-      // Invite links carry ?room=CODE straight into that room.
-      mDash.rooms.invitedCode() ? enter(() => mDash.rooms.joinInvite()) : showLobby();
-    }
-
-    function showLobby(message = "", tone = "") {
-      leaveRoom();
-      mDash.rooms.clearInvite();
-      view("lobby");
-      say(message, tone);
-    }
-
-    // Opens a room (quick match, private, or by code), then keeps it live.
-    async function enter(open) {
-      leaveRoom();
-      view("game");
-      renderBoard();
-      $("#again").hidden = true;
-      $("#share").hidden = true;
-      say("Connecting…");
-      try {
-        room = await open();
-      } catch (err) {
-        if (err.status === 401) return fail(err);
-        return showLobby(err.status === 404 ? "That room doesn't exist or has already finished." : err.message, "warn");
-      }
-      // A private room's page URL is its invite link.
-      room.visibility === "private" ? room.pinInvite() : mDash.rooms.clearInvite();
-      // Live updates: subscribe, snapshot, drop stale versions, catch up after reconnects.
-      room.stopSync = room.sync(render);
-      await room.stopSync.ready;
-    }
-
-    const quickMatch = () => enter(() => mDash.rooms.quickMatch({ mode: MODE, maxPlayers: 2 }));
-    const privateRoom = () => enter(() => mDash.rooms.create({ mode: MODE, visibility: "private", maxPlayers: 2 }));
-
-    function renderShare(waiting) {
-      const show = waiting && room.visibility === "private";
-      $("#share").hidden = !show;
-      if (!show) return;
-      $("#shareLink").value = room.inviteUrl();
-      $("#shareCode").textContent = room.code;
-    }
-
-    function leaveRoom() {
-      if (!room) return;
-      room.stopSync?.();
-      room.leave().catch(() => {});
-      room = null;
-    }
+    let lobby = null;
 
     async function play(cell) {
       try {
-        await room.act({ cell });
+        await room.act({ cell }); // the referee checks turn, bounds, and occupancy
         render();
       } catch (err) {
-        fail(err);
+        if (err.status === 401) return lobby.signOut("Your session expired. Sign in again.");
+        say(err.message, "warn");
       }
     }
 
-    // ---- Rendering --------------------------------------------------------
     function renderBoard(board = Array(9).fill(0), canPlay = false) {
       $("#board").replaceChildren(...board.map((mark, i) => {
         const cell = document.createElement("button");
@@ -306,64 +119,55 @@
 
     function render() {
       const members = room.members || [];
-      const seat = members.findIndex(isMe);
+      const seat = members.findIndex((m) => m.userId === room.myUid);
       const themSeat = seat === 0 ? 1 : 0;
       const them = members[themSeat];
       const { board = Array(9).fill(0), turn = 0, winner = 0, moves = 0 } = room.state || {};
       const myTurn = !winner && members.length === 2 && turn === seat;
       const abandoned = !winner && members.length < 2 && moves > 0;
+      const waiting = !winner && !abandoned && members.length < 2;
 
       $("#room").textContent = `Room ${room.code}`;
-      $("#you").replaceChildren(tag(members[seat] || profile, ` ${MARKS[seat + 1] || ""}`));
+      $("#you").replaceChildren(tag(members[seat], ` ${MARKS[seat + 1] || ""}`));
       $("#them").replaceChildren(them ? tag(them, ` ${MARKS[themSeat + 1]}`) : "…");
       renderBoard(board, myTurn);
+      $("#invite").replaceChildren(...(waiting && room.visibility === "private" ? [mDash.ui.invite(room)] : []));
       $("#again").hidden = !winner && !abandoned;
       $("#again").textContent = room.visibility === "private" ? "New private room" : "Play again";
-      renderShare(!winner && !abandoned && members.length < 2);
 
       if (winner === 3) say("Draw. Run it back?");
       else if (winner) say(winner === seat + 1 ? "You win! 🌴" : `${them ? nameOf(them) : "They"} won this one.`, winner === seat + 1 ? "good" : "");
       else if (abandoned) say("Your opponent left. Find a new match?");
-      else if (members.length < 2) say(room.visibility === "private" ? "Waiting for your friend to join…" : "Waiting for an opponent… open this page in a second tab to play yourself.");
+      else if (waiting) say(room.visibility === "private" ? "Waiting for your friend to join…" : "Waiting for an opponent… open this page in a second tab to play yourself.");
       else say(myTurn ? "Your move." : `${nameOf(them)} is thinking…`, myTurn ? "good" : "");
     }
 
-    // ---- Wiring -----------------------------------------------------------
-    $("#who").onclick = openProfile;
-    $("#profileForm").onsubmit = saveProfile;
-    $("#profileClose").onclick = () => ($("#profile").hidden = true);
-    $("#shuffle").onclick = renderPicks;
-    $("#guest").onclick = () => mDash.auth.guest().then(start).catch(fail);
-    $("#login").onsubmit = (event) => {
-      event.preventDefault();
-      mStash.login({ email: $("#email").value, password: $("#password").value })
-        .then(start)
-        .catch(fail);
-    };
-    $("#quick").onclick = quickMatch;
-    $("#create").onclick = privateRoom;
-    $("#joinForm").onsubmit = (event) => {
-      event.preventDefault();
-      const code = $("#code").value.trim().toUpperCase();
-      enter(() => mDash.rooms.join(code));
-    };
-    $("#again").onclick = () => (room?.visibility === "private" ? privateRoom() : quickMatch());
-    $("#lobby").onclick = () => showLobby();
-    $("#signout").onclick = () => signOut();
-    $("#copy").onclick = async () => {
-      try {
-        await navigator.clipboard.writeText($("#shareLink").value);
-        say("Invite link copied.", "good");
-      } catch {
-        $("#shareLink").select();
-      }
-    };
-
-    if (!window.mDash) view("setup");
+    if (!window.mDash) $("#setup").hidden = false;
     else {
-      // Studio's 2-player preview panes (?mdash_player=N) skip the sign-in screen.
-      if (mStash.token || mDash.player) mDash.auth.guest().then(start).catch(fail);
-      else view("auth");
+      lobby = mDash.ui.lobby($("#lobby"), {
+        title: "Find a match",
+        mode: MODE,
+        maxPlayers: 2,
+        async onEnter(joined) {
+          room = joined;
+          $("#game").hidden = false;
+          renderBoard();
+          const stopSync = room.sync(render);
+          await stopSync.ready;
+          try {
+            await mDash.rooms.hooks.get(MODE);
+          } catch (err) {
+            if (err.status === 404) say(`No referee on mode "${MODE}" yet. In m-dash Studio → Starter Games, press Play: it deploys the referee for you.`, "warn");
+          }
+          return () => {
+            stopSync();
+            room = null;
+            $("#game").hidden = true;
+          };
+        },
+      });
+      $("#again").onclick = () => lobby.again();
+      $("#leave").onclick = () => lobby.leave();
     }
   </script>
 </body>

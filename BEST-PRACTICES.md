@@ -68,6 +68,7 @@ In `host` rooms the host's tab runs the rules, so a host that closes the tab, cr
 - **Every player registers the same rules** with `room.host(rules)`. Only the current host's copy runs.
 - **`room.dispatch(action)` is durable.** The action is stored on the server first, then handed to the host in arrival order. A reconnect never loses it, and the sender's promise resolves with what the rules returned (or rejects with `reject("Not your turn")`'s message).
 - **The host heartbeats; the next player watches.** If the heartbeat goes quiet for `MDASH_HOST_STALE` (15 s by default), the next player in join order becomes host, picks up the waiting actions, and keeps going. The old host keeps their seat and plays on as a guest if they come back.
+- **Background tabs are safe.** The host pulses over its WebSocket, and while that socket answers the server's pings (browsers do this without running page JavaScript), the server keeps the heartbeat fresh itself. A host who switches tabs for an hour stays host; a closed tab or a dead connection is replaced within about `MDASH_HOST_STALE` plus two pings.
 - **Resume a stalled turn** on `room.on("host.changed", ({ previousHostId }) => …)`. Blackjack stands the vanished host's hand so the table never waits on someone who left.
 - Across a takeover an action can run twice (the old host may have applied it just before vanishing). Turn checks like `callerSeat !== state.turn` absorb that; for anything else, record `ctx.intentId` in state and skip repeats.
 

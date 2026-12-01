@@ -1,7 +1,10 @@
 use std::{
     collections::HashSet,
-    sync::{Arc, atomic::Ordering},
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -25,6 +28,7 @@ use crate::{
         AppState, MAX_SIGNAL_BYTES, MAX_SUBS_PER_CONN, MAX_WS_FRAME_BYTES, bson_after, bson_now,
     },
     error::ApiError,
+    host,
     hub::{ConnId, Frame, FrameSender},
     presence::upsert_presence,
     profiles,
@@ -140,6 +144,10 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, query_app: Str
     state.metrics.active_ws.fetch_add(1, Ordering::Relaxed);
     let (tx, mut rx) = mpsc::channel::<Frame>(256);
     let subs = Arc::new(Mutex::new(HashSet::<String>::new()));
+    // Rooms this connection hosts (learned from its pulses), kept alive by the
+    // beat task below for as long as the browser keeps answering pings.
+    let hosted = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let last_seen = Arc::new(AtomicU64::new(now_ms()));
 
     // Auto-subscribe user inbox for direct signaling and kicks
     let user_ch = format!("user:{}", player.uid);
@@ -167,8 +175,13 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, query_app: Str
         .await;
 
     let mut shutdown_rx = state.shutdown_tx.subscribe();
+    let ping_every = state.cfg.ws_ping_every.max(Duration::from_millis(200));
+    // Beat often enough to stay well inside the stale threshold; dead after two missed pings.
+    let beat_every =
+        (state.cfg.host_stale / 3).clamp(Duration::from_millis(200), Duration::from_secs(5));
+    let alive_within = ping_every * 2 + Duration::from_secs(5);
     let writer = tokio::spawn(async move {
-        let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
+        let mut ping_interval = tokio::time::interval(ping_every);
         loop {
             tokio::select! {
                 Some(frame) = rx.recv() => {
@@ -189,7 +202,25 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, query_app: Str
         }
     });
 
+    let beater = {
+        let (state, hosted, last_seen) = (state.clone(), hosted.clone(), last_seen.clone());
+        let (app_id, uid) = (player.app_id.clone(), player.uid.clone());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(beat_every);
+            loop {
+                tick.tick().await;
+                let codes: Vec<String> = hosted.lock().await.iter().cloned().collect();
+                let alive = now_ms().saturating_sub(last_seen.load(Ordering::Relaxed))
+                    < alive_within.as_millis() as u64;
+                if alive && !codes.is_empty() {
+                    host::beat_hosted_rooms(&state, &app_id, &uid, &codes).await;
+                }
+            }
+        })
+    };
+
     while let Some(Ok(frame)) = ws_rx.next().await {
+        last_seen.store(now_ms(), Ordering::Relaxed);
         match frame {
             Message::Text(text) => {
                 if player.is_expired() {
@@ -206,7 +237,16 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, query_app: Str
                     send_ws_err(&tx, Value::Null, "bad_json", "Invalid JSON frame", None);
                     continue;
                 };
-                dispatch_ws_frame(&state, &player, &identity, conn_id, &tx, &subs, msg).await;
+                dispatch_ws_frame(
+                    &state,
+                    &player,
+                    &identity,
+                    conn_id,
+                    &tx,
+                    (&subs, &hosted),
+                    msg,
+                )
+                .await;
             }
             Message::Close(_) => break,
             _ => {}
@@ -218,7 +258,21 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, query_app: Str
         .hub
         .unregister_conn(&player.app_id, &player.uid, conn_id, &final_subs);
     state.metrics.active_ws.fetch_sub(1, Ordering::Relaxed);
+    beater.abort();
     writer.abort();
+}
+
+type SharedSet = Arc<Mutex<HashSet<String>>>;
+
+// Server pings (MDASH_WS_PING) are answered by the browser itself, without
+// running page JavaScript, so they prove a host's tab is alive even while its
+// timers are throttled in the background.
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn send_ws_err(tx: &FrameSender, id: Value, code: &str, error: &str, data: Option<Value>) {
@@ -252,7 +306,8 @@ async fn dispatch_ws_frame(
     identity: &Identity,
     conn_id: ConnId,
     tx: &FrameSender,
-    subs: &Arc<Mutex<HashSet<String>>>,
+    // This connection's channel subscriptions and the rooms it hosts.
+    (subs, hosted): (&SharedSet, &SharedSet),
     msg: Value,
 ) {
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
@@ -325,6 +380,30 @@ async fn dispatch_ws_frame(
                 ),
                 Err(err) => send_ws_err(tx, id, err.code, &err.message, err.data),
             }
+        }
+        "room.pulse" => {
+            let code = msg["code"].as_str().unwrap_or("").to_uppercase();
+            match host::pulse_room(state, player, &code).await {
+                Ok(res) => {
+                    let mut set = hosted.lock().await;
+                    if res["isHost"] == true {
+                        set.insert(code);
+                    } else {
+                        set.remove(&code);
+                    }
+                    drop(set);
+                    send_ws_ack(tx, id, res);
+                }
+                Err(err) => {
+                    hosted.lock().await.remove(&code);
+                    send_ws_err(tx, id, err.code, &err.message, err.data);
+                }
+            }
+        }
+        "room.unhost" => {
+            let code = msg["code"].as_str().unwrap_or("").to_uppercase();
+            hosted.lock().await.remove(&code);
+            send_ws_ack(tx, id, json!({}));
         }
         "room.action" => {
             let code = msg["code"].as_str().unwrap_or("").to_uppercase();
