@@ -219,7 +219,10 @@ async fn functions_cannot_escape_their_game_or_their_budget() {
     let client = reqwest::Client::new();
     let base = ctx.base.as_str();
 
-    // A function trying to move its document into another game is refused.
+    // A function can write any user field, run `$expr` filters, and use pipeline
+    // updates — but it can never move its document into another game, reach for
+    // code operators, replace the whole document, rename over `_id`, or escape
+    // its collection. The envelope's `a`/`c` stay host-controlled.
     deploy(
         &client,
         base,
@@ -249,12 +252,15 @@ async fn functions_cannot_escape_their_game_or_their_budget() {
     let r = &body["result"];
     assert_eq!(
         r["setA"], "allowed",
-        "a top-level 'a' lands inside the body"
+        "a top-level 'a' lands inside the body, not on the envelope"
     );
-    assert_eq!(r["doc"], json!({ "_id": "k", "v": 1, "a": "other" }));
-    for key in [
-        "where", "expr", "pipeline", "replace", "renameId", "badColl",
-    ] {
+    // `$expr` filters and pipeline updates are first-class now — scoped to this
+    // game's documents, not refused. The pipeline runs after `setA`, so the
+    // user field `a` ends up 'y', still inside the body.
+    assert_eq!(r["expr"], "allowed", "{r}");
+    assert_eq!(r["pipeline"], "allowed", "{r}");
+    assert_eq!(r["doc"], json!({ "_id": "k", "v": 1, "a": "y" }));
+    for key in ["where", "replace", "renameId", "badColl"] {
         assert_eq!(r[key], "bad_request", "{key}: {r}");
     }
     let raw = ctx
@@ -265,7 +271,9 @@ async fn functions_cannot_escape_their_game_or_their_budget() {
         .await
         .unwrap()
         .unwrap();
+    // Neither the `$set` nor the pipeline update escaped to the envelope's `a`.
     assert_ne!(raw.get_str("a").unwrap(), "other");
+    assert_ne!(raw.get_str("a").unwrap(), "y");
 
     // Documents are capped by MongoDB itself, even when grown by updates.
     deploy(
@@ -788,9 +796,11 @@ async fn studio_runs_the_full_mql_surface_and_shows_the_query_trace() {
         agg["explain"]["docsExamined"].is_number(),
         "the aggregate explain reports docsExamined: {agg}"
     );
+    // The scoped filter pins the game (`a`/`c`) and wraps the builder's filter
+    // in `$and`, so the `$expr` lives at `filter.$and[0].$expr`, not the top.
     let expr = queries
         .iter()
-        .find(|q| q["op"] == "find" && q["filter"].get("$expr").is_some())
+        .find(|q| q["op"] == "find" && q["filter"].to_string().contains("$expr"))
         .expect("the $expr find is in the trace");
     assert!(
         expr["explain"]["docsExamined"].is_number(),
@@ -814,7 +824,7 @@ async fn studio_runs_the_full_mql_surface_and_shows_the_query_trace() {
     .await;
     assert_eq!(status, 200, "{q}");
     assert_eq!(q["data"]["ok"], true, "{q}");
-    assert_eq!(q["data"]["result"], json!([{ "_id": "a", "coins": 60 }]));
+    assert_eq!(q["data"]["result"], json!([{ "_id": "b", "coins": 70 }]));
     assert_eq!(q["data"]["queries"][0]["op"], "aggregate");
     assert_eq!(q["data"]["queries"][0]["scoped"], true, "{q}");
     assert!(
